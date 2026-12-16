@@ -12,7 +12,7 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 
 ## NFS server
 
-- **Not yet verified with a Linux client.** `scripts/linux-client-test.sh` is written and has not been run; the server is only tested with the client in the tests of `internal/nfs4`. This is the completion condition of M2.
+- **The Linux client test is not automated.** `make test-linux-client` passed once by hand with Ubuntu 24.04 (kernel 6.8); it is not in CI, and no other kernel version has been tried.
 - **The state of a client never expires.** There is no lease expiry: clients, sessions and opens of a client that vanishes stay in memory until the server restarts (M3).
 - **Nothing is reclaimed after a restart.** Opens are gone, `CLAIM_PREVIOUS` gets `NFS4ERR_NO_GRACE`, and a Linux client reports I/O errors on files it had open (M3, M4).
 - **Share reservations are recorded and not enforced** (M3).

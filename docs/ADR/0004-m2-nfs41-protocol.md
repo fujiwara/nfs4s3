@@ -76,4 +76,4 @@ PUTFH verifies the MAC of a handle and does not look the inode up; a handle of a
 ### 10. Tests
 
 - `internal/nfs4` has a small NFSv4.1 client in its tests, which talks to the server over TCP: sessions, the reply cache, every operation and its errors.
-- `scripts/linux-client-test.sh` boots an Ubuntu cloud image in QEMU, mounts the server with `vers=4.1` through QEMU's user-mode network, and runs file operations, `tar` and `git clone` on the mount. It needs KVM and no root. It is not part of `go test` or CI. At the time of this ADR the script had not been run yet, so the completion condition of M2 is still open; see [known issues](../known-issues.md).
+- `scripts/linux-client-test.sh` boots an Ubuntu cloud image in QEMU, mounts the server with `vers=4.1` through QEMU's user-mode network, and runs file operations, `tar` and `git clone` on the mount. It needs KVM and no root. It is not part of `go test` or CI. It passes with Ubuntu 24.04 (kernel 6.8), which negotiates `rsize` and `wsize` of 1 MiB; that is the completion condition of M2.

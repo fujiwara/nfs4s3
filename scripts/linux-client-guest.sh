@@ -91,7 +91,7 @@ test -z "$(git -C $mnt/clone status --porcelain)"
 diff -r --exclude=.git $src $mnt/clone
 echo change >>$mnt/clone/f1.txt
 git -C $mnt/clone -c user.email=test@example.org -c user.name=test commit -q -am "on nfs"
-git -C $mnt/clone log --oneline | head -n 2
+git -C $mnt/clone log --oneline -n 2
 
 # Everything is still there after the cache of the client is gone.
 sum_before=$(cd $mnt && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)

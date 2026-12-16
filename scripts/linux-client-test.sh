@@ -118,7 +118,7 @@ write_files:
     encoding: b64
     content: $(base64 --wrap=0 "$guest_script")
 runcmd:
-  - [bash, -c, "NFS_PORT=$nfs_port /root/guest.sh >/dev/ttyS0 2>&1; echo NFS4S3-TEST-EXIT=\$? >/dev/ttyS0; poweroff -f"]
+  - [bash, -c, "NFS_PORT=$nfs_port /root/guest.sh >/root/guest.log 2>&1; rc=\$?; (cat /root/guest.log; dmesg | grep -i nfs | tail -n 20; echo NFS4S3-TEST-EXIT=\$rc) >/dev/ttyS0; poweroff -f"]
 YAML
 } >"$seed/user-data"
 touch "$seed/vendor-data"
