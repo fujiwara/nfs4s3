@@ -868,3 +868,100 @@ func TestChangeInfo(t *testing.T) {
 		t.Errorf("change of the untouched directory = %d, want %d", got, ca)
 	}
 }
+
+func TestRemoveWhileOpen(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	fs := env.fs
+	f := env.create(alice, RootIno, "f", 0o644)
+	env.write(alice, f.Ino, 0, pattern(20_000, 1))
+	env.commit(f.Ino)
+	wantErr(t, fs.Hold(ctx, 999_999), ErrStale)
+	if err := fs.Hold(ctx, f.Ino); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Hold(ctx, f.Ino); err != nil {
+		t.Fatal(err)
+	}
+
+	// Removed, the file has no name and no links, but still works.
+	if err := tRemove(fs, ctx, alice, RootIno, "f"); err != nil {
+		t.Fatal(err)
+	}
+	_, err := fs.Lookup(ctx, alice, RootIno, "f")
+	wantErr(t, err, ErrNotExist)
+	if a := env.attr(f.Ino); a.Nlink != 0 || a.Size != 20_000 || a.Change <= f.Change {
+		t.Errorf("removed open file: %+v", a)
+	}
+	env.write(alice, f.Ino, 20_000, pattern(5000, 2))
+	env.commit(f.Ino)
+	wantContent(t, env.readAll(alice, f.Ino), append(pattern(20_000, 1), pattern(5000, 2)...))
+	// It cannot get a name again.
+	wantErr(t, tLink(fs, ctx, alice, f.Ino, RootIno, "back"), ErrNotExist)
+	// The name is free for another file.
+	g := env.create(alice, RootIno, "f", 0o644)
+	if g.Ino == f.Ino {
+		t.Error("the new file reuses the inode of the removed one")
+	}
+
+	// It goes with the last release, not before.
+	if err := fs.Release(ctx, f.Ino); err != nil {
+		t.Fatal(err)
+	}
+	if a := env.attr(f.Ino); a.Nlink != 0 {
+		t.Errorf("after the first release: %+v", a)
+	}
+	env.write(alice, f.Ino, 0, pattern(100, 3)) // still buffered at the end
+	if err := fs.Release(ctx, f.Ino); err != nil {
+		t.Fatal(err)
+	}
+	_, err = fs.GetAttr(ctx, f.Ino)
+	wantErr(t, err, ErrStale)
+	if n := len(env.scanAll(extentPrefix(f.Ino))) + len(env.scanAll([]byte{kindOrphan})); n != 0 {
+		t.Errorf("%d keys left of the removed file", n)
+	}
+	if err := fs.Sync(ctx); err != nil {
+		t.Errorf("Sync: %v", err)
+	}
+	env.checkInvariants()
+
+	// A file that keeps a name survives its release; so does one that
+	// was replaced by a rename while open, until then.
+	if err := fs.Hold(ctx, g.Ino); err != nil {
+		t.Fatal(err)
+	}
+	h := env.create(alice, RootIno, "h", 0o644)
+	if err := tRename(fs, ctx, alice, RootIno, "h", RootIno, "f"); err != nil {
+		t.Fatal(err)
+	}
+	if a := env.attr(g.Ino); a.Nlink != 0 {
+		t.Errorf("file replaced by a rename while open: %+v", a)
+	}
+	if err := fs.Hold(ctx, h.Ino); err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.Release(ctx, h.Ino); err != nil {
+		t.Fatal(err)
+	}
+	if a := env.attr(h.Ino); a.Nlink != 1 {
+		t.Errorf("released file with a name: %+v", a)
+	}
+	// Releasing more often than holding does nothing.
+	if err := fs.Release(ctx, h.Ino); err != nil {
+		t.Fatal(err)
+	}
+
+	// A restart deletes what was still open and removed.
+	env.write(alice, g.Ino, 0, pattern(9000, 4))
+	env.commit(g.Ino)
+	env.crash()
+	_, err = env.fs.GetAttr(ctx, g.Ino)
+	wantErr(t, err, ErrStale)
+	if n := len(env.scanAll(extentPrefix(g.Ino))) + len(env.scanAll([]byte{kindOrphan})); n != 0 {
+		t.Errorf("%d keys left of the orphan after a restart", n)
+	}
+	if a := env.attr(h.Ino); a.Nlink != 1 {
+		t.Errorf("file with a name after a restart: %+v", a)
+	}
+	env.checkInvariants()
+}

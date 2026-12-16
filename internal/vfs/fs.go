@@ -183,6 +183,10 @@ type FS struct {
 
 	lastChange atomic.Uint64
 
+	// holds counts, per inode, those who have the file open.
+	holdMu sync.Mutex
+	holds  map[uint64]int
+
 	bufMu    sync.Mutex
 	bufs     map[uint64]*fileBuf
 	buffered atomic.Int64
@@ -222,7 +226,14 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 		meta: meta, objs: objs, opts: opts,
 		id: id, handles: handles,
 		bufs:     make(map[uint64]*fileBuf),
+		holds:    make(map[uint64]int),
 		inoBatch: inoBatch, scanPageSize: scanPageSize,
+	}
+
+	// Files that were removed while open have lost whoever had them
+	// open with the previous instance.
+	if err := fs.reclaimOrphans(ctx); err != nil {
+		return nil, err
 	}
 
 	bg, cancel := context.WithCancel(context.Background())

@@ -285,14 +285,20 @@ func (c *testClient) exchangeID(owner string, v verifier, flags uint32, clientID
 	}
 }
 
+var defaultBack = channelAttrs{maxRequestSize: 4096, maxResponseSize: 4096, maxOperations: 2, maxRequests: 1}
+
 func createSession(clientID uint64, seq uint32, fore channelAttrs, session *sessionID, gotFore *channelAttrs) op {
+	return createSessionWith(clientID, seq, createSessionFlagConnBackChan, fore, defaultBack, session, gotFore)
+}
+
+func createSessionWith(clientID uint64, seq, flags uint32, fore, back channelAttrs, session *sessionID, gotFore *channelAttrs) op {
 	return op{num: opCreateSession,
 		args: func(e *xdr.Encoder) {
 			e.Uint64(clientID)
 			e.Uint32(seq)
-			e.Uint32(createSessionFlagConnBackChan)
+			e.Uint32(flags)
 			encodeChannelAttrs(e, fore)
-			encodeChannelAttrs(e, channelAttrs{maxRequestSize: 4096, maxResponseSize: 4096, maxOperations: 2, maxRequests: 1})
+			encodeChannelAttrs(e, back)
 			e.Uint32(0x40000000)
 			e.Uint32(1)
 			e.Uint32(rpc.AuthSys)
@@ -312,7 +318,7 @@ func createSession(clientID uint64, seq uint32, fore channelAttrs, session *sess
 	}
 }
 
-var defaultFore = channelAttrs{maxRequestSize: 4 << 20, maxResponseSize: 4 << 20, maxResponseSizeCached: 4096, maxOperations: 16, maxRequests: 8}
+var defaultFore = channelAttrs{maxRequestSize: 4 << 20, maxResponseSize: 4 << 20, maxResponseSizeCached: 4 << 20, maxOperations: 16, maxRequests: 8}
 
 // newSession registers a client owner and creates a session for it.
 func (c *testClient) newSession(owner string, v verifier) {
@@ -617,6 +623,7 @@ func readlink(target *string) op {
 // openArgs describes an OPEN.
 type openArgs struct {
 	access     uint32
+	deny       uint32
 	owner      string
 	create     bool
 	createMode uint32
@@ -639,7 +646,7 @@ func open(a openArgs, r *openResult) op {
 		args: func(e *xdr.Encoder) {
 			e.Uint32(0)
 			e.Uint32(a.access)
-			e.Uint32(0)
+			e.Uint32(a.deny)
 			e.Uint64(0)
 			owner := a.owner
 			if owner == "" {

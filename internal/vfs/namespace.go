@@ -251,6 +251,10 @@ func (fs *FS) Link(ctx context.Context, cred Cred, ino, dir uint64, name string)
 	} else if found {
 		return ChangeInfo{}, ErrExist
 	}
+	if n.Nlink == 0 {
+		// Removed, and only kept for those who have it open.
+		return ChangeInfo{}, ErrNotExist
+	}
 	if n.Nlink >= MaxLinks {
 		return ChangeInfo{}, ErrTooManyLink
 	}
@@ -396,6 +400,19 @@ func (fs *FS) unlink(ctx context.Context, b *metastore.Batch, d, n *inode) error
 		putInode(b, n)
 		return nil
 	}
+	if fs.held(n.Ino) {
+		// Someone has the file open: it lives on without a name until
+		// they are done. The mark lets a restart find it.
+		fs.touch(n)
+		putInode(b, n)
+		b.Put(orphanKey(n.Ino), []byte{1})
+		return nil
+	}
+	return fs.deleteInode(ctx, b, n)
+}
+
+// deleteInode adds the removal of an inode and what it holds to the batch.
+func (fs *FS) deleteInode(ctx context.Context, b *metastore.Batch, n *inode) error {
 	b.Delete(inodeKey(n.Ino))
 	if n.Type == TypeRegular {
 		// Writes still buffered for the file are discarded by their

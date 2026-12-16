@@ -21,6 +21,7 @@ const (
 	opLookup            = 15
 	opLookupp           = 16
 	opOpen              = 18
+	opNverify           = 17
 	opOpenDowngrade     = 21
 	opPutfh             = 22
 	opPutpubfh          = 23
@@ -34,13 +35,16 @@ const (
 	opSavefh            = 32
 	opSecinfo           = 33
 	opSetattr           = 34
+	opVerify            = 37
 	opWrite             = 38
 	opBindConnToSession = 41
 	opExchangeID        = 42
 	opCreateSession     = 43
 	opDestroySession    = 44
+	opFreeStateid       = 45
 	opSecinfoNoName     = 52
 	opSequence          = 53
+	opTestStateid       = 55
 	opDestroyClientid   = 57
 	opReclaimComplete   = 58
 
@@ -60,6 +64,7 @@ var opNames = map[uint32]string{
 	opCreateSession: "CREATE_SESSION", opDestroySession: "DESTROY_SESSION",
 	opSecinfoNoName: "SECINFO_NO_NAME", opSequence: "SEQUENCE",
 	opDestroyClientid: "DESTROY_CLIENTID", opReclaimComplete: "RECLAIM_COMPLETE",
+	opNverify: "NVERIFY", opVerify: "VERIFY", opFreeStateid: "FREE_STATEID", opTestStateid: "TEST_STATEID",
 	opIllegal: "ILLEGAL",
 }
 
@@ -115,6 +120,16 @@ const (
 	ErrWrongType            uint32 = 10083
 	ErrEncrAlgUnsupp        uint32 = 10079
 	ErrConnNotBoundToSesson uint32 = 10055
+	ErrSame                 uint32 = 10009
+	ErrLocked               uint32 = 10012
+	ErrGrace                uint32 = 10013
+	ErrShareDenied          uint32 = 10015
+	ErrClidInuse            uint32 = 10017
+	ErrLocksHeld            uint32 = 10037
+	ErrCompleteAlready      uint32 = 10054
+	ErrReqTooBig            uint32 = 10065
+	ErrRepTooBig            uint32 = 10066
+	ErrRepTooBigToCache     uint32 = 10067
 )
 
 // File types (nfs_ftype4).
@@ -192,6 +207,11 @@ const (
 	shareAccessRead  = 1
 	shareAccessWrite = 2
 	shareAccessBoth  = 3
+
+	shareDenyNone  = 0
+	shareDenyRead  = 1
+	shareDenyWrite = 2
+	shareDenyBoth  = 3
 	// The upper bits of share_access say what delegation the client
 	// wants.
 	shareAccessWantMask    = 0xff00
@@ -234,9 +254,12 @@ const (
 	exchgidFlagUpdConfirmedRecA = 0x40000000
 	exchgidFlagConfirmedR       = 0x80000000
 
-	sp4None = 0
+	sp4None   = 0
+	rpcsecGSS = 6
 
+	createSessionFlagPersist      = 1
 	createSessionFlagConnBackChan = 2
+	createSessionFlagConnRDMA     = 4
 
 	cdfc4Fore       = 1
 	cdfc4Back       = 2

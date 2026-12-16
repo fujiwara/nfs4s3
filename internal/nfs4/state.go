@@ -3,6 +3,7 @@ package nfs4
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"sync"
 	"time"
 )
@@ -44,12 +45,23 @@ type channelAttrs struct {
 	rdmaIRD               []uint32
 }
 
+// principal is who sent a request, as far as AUTH_SYS tells.
+type principal struct {
+	flavor uint32
+	uid    uint32
+	gid    uint32
+}
+
 // client is a client ID.
 type client struct {
 	id        uint64
 	owner     string
 	verifier  verifier
+	principal principal
 	confirmed bool
+	// reclaimComplete is whether the client has sent RECLAIM_COMPLETE,
+	// which it must before it opens files.
+	reclaimComplete bool
 
 	// seq is the sequence ID of the next CREATE_SESSION, and
 	// createSessionReply the reply to the previous one.
@@ -84,6 +96,11 @@ type openState struct {
 	ino    uint64
 	access uint32
 	deny   uint32
+	// accessSeen and denySeen have bit n set if the owner has opened
+	// the file with an access or deny value of n. OPEN_DOWNGRADE may
+	// only go back to such values.
+	accessSeen uint8
+	denySeen   uint8
 }
 
 type openKey struct {
@@ -121,7 +138,11 @@ type stateTable struct {
 	sessions    map[sessionID]*session
 	opens       map[stateOther]*openState
 	opensByKey  map[openKey]*openState
+	opensByIno  map[uint64][]*openState
 	exclCreates map[exclKey]exclCreate
+	// released collects the files whose open state was removed. The
+	// VFS is told once the lock is given up; see Server.unlockState.
+	released []uint64
 }
 
 func newStateTable(now time.Time) *stateTable {
@@ -133,6 +154,7 @@ func newStateTable(now time.Time) *stateTable {
 		sessions:    make(map[sessionID]*session),
 		opens:       make(map[stateOther]*openState),
 		opensByKey:  make(map[openKey]*openState),
+		opensByIno:  make(map[uint64][]*openState),
 		exclCreates: make(map[exclKey]exclCreate),
 	}
 }
@@ -142,15 +164,16 @@ func (t *stateTable) next() uint64 {
 	return t.counter
 }
 
-func (t *stateTable) newClient(owner string, v verifier, now time.Time) *client {
+func (t *stateTable) newClient(owner string, v verifier, p principal, now time.Time) *client {
 	c := &client{
-		id:       uint64(t.epoch)<<32 | t.next()&0xffffffff,
-		owner:    owner,
-		verifier: v,
-		seq:      1,
-		sessions: make(map[sessionID]*session),
-		opens:    make(map[stateOther]*openState),
-		lastSeen: now,
+		id:        uint64(t.epoch)<<32 | t.next()&0xffffffff,
+		owner:     owner,
+		verifier:  v,
+		principal: p,
+		seq:       1,
+		sessions:  make(map[sessionID]*session),
+		opens:     make(map[stateOther]*openState),
+		lastSeen:  now,
 	}
 	t.clients[c.id] = c
 	return c
@@ -187,29 +210,86 @@ func (t *stateTable) removeSession(s *session) {
 	delete(s.client.sessions, s.id)
 }
 
+// shareConflict reports whether an open with the given access and deny
+// conflicts with the share reservation of an open by someone else. mine is
+// the state of the one who asks, nil if it has none.
+func (t *stateTable) shareConflict(ino uint64, mine *openState, access, deny uint32) bool {
+	for _, o := range t.opensByIno[ino] {
+		if o != mine && (access&o.deny != 0 || deny&o.access != 0) {
+			return true
+		}
+	}
+	return false
+}
+
 // open returns the state of an open-owner on a file with the given access
-// added, creating it if there is none.
-func (t *stateTable) open(c *client, owner string, ino uint64, access, deny uint32) *openState {
+// added, and whether it is new. It returns nil if the share reservation of
+// another open forbids it.
+func (t *stateTable) open(c *client, owner string, ino uint64, access, deny uint32) (o *openState, created bool) {
 	key := openKey{c.id, owner, ino}
-	o := t.opensByKey[key]
+	o = t.opensByKey[key]
+	if t.shareConflict(ino, o, access, deny) {
+		return nil, false
+	}
 	if o == nil {
+		created = true
 		o = &openState{client: c, owner: owner, ino: ino}
 		binary.BigEndian.PutUint32(o.id.other[:], t.epoch)
 		binary.BigEndian.PutUint64(o.id.other[4:], t.next())
 		t.opens[o.id.other] = o
 		t.opensByKey[key] = o
+		t.opensByIno[ino] = append(t.opensByIno[ino], o)
 		c.opens[o.id.other] = o
 	}
 	o.access |= access
 	o.deny |= deny
+	o.accessSeen |= 1 << access
+	o.denySeen |= 1 << deny
 	o.id.seqid++
-	return o
+	return o, created
 }
 
 func (t *stateTable) removeOpen(o *openState) {
 	delete(t.opens, o.id.other)
 	delete(t.opensByKey, openKey{o.client.id, o.owner, o.ino})
 	delete(o.client.opens, o.id.other)
+	rest := slices.DeleteFunc(t.opensByIno[o.ino], func(x *openState) bool { return x == o })
+	if len(rest) == 0 {
+		delete(t.opensByIno, o.ino)
+	} else {
+		t.opensByIno[o.ino] = rest
+	}
+	t.released = append(t.released, o.ino)
+}
+
+// expire discards the clients whose lease has run out, and returns how
+// many. A client with a request in progress is alive.
+func (t *stateTable) expire(now time.Time, lease time.Duration) int {
+	n := 0
+	for _, c := range t.clients {
+		if now.Sub(c.lastSeen) <= lease || c.busy() {
+			continue
+		}
+		t.removeClient(c)
+		n++
+	}
+	return n
+}
+
+func (c *client) busy() bool {
+	for _, s := range c.sessions {
+		for i := range s.slots {
+			if s.slots[i].busy {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasState reports whether discarding the client would lose anything.
+func (c *client) hasState() bool {
+	return len(c.opens) > 0 || len(c.sessions) > 0
 }
 
 // lookupOpen finds the open state a stateid names and checks that it

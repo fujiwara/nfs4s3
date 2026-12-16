@@ -1,0 +1,22 @@
+# pynfs tests that are expected to fail, one test code per line, with the
+# reason. scripts/pynfs-test.sh fails when any other test fails, and when one
+# of these passes.
+
+# Byte-range locks are not implemented yet (M4).
+COUR2
+CSID2
+CSID4
+
+# The server never grants delegations, which is allowed: they need a
+# callback channel that it does not use.
+DELEG1
+DELEG2
+DELEG3
+DELEG5
+DELEG6
+DELEG7
+DELEG8
+DELEG23
+DELEG24
+DELEG25
+DELEG26

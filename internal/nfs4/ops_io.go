@@ -6,9 +6,10 @@ import (
 	"github.com/fujiwara/nfs4s3/internal/vfs"
 )
 
-// checkStateid checks that a stateid lets the client read or write a file.
-// The special stateids always do: permissions are checked by the VFS in any
-// case, and share reservations are not enforced.
+// checkStateid checks that a stateid lets the client read or write a file,
+// and that no share reservation of another open forbids it. The special
+// stateids stand for no open at all; permissions are checked by the VFS in
+// any case.
 func (c *compound) checkStateid(id stateid, ino uint64, access uint32) uint32 {
 	if id == currentStateid {
 		if !c.hasStateid {
@@ -16,17 +17,23 @@ func (c *compound) checkStateid(id stateid, ino uint64, access uint32) uint32 {
 		}
 		id = c.stateid
 	}
-	if id.special() {
-		return OK
-	}
 	c.state.mu.Lock()
 	defer c.state.mu.Unlock()
+	if id.special() {
+		if c.state.shareConflict(ino, nil, access, 0) {
+			return ErrLocked
+		}
+		return OK
+	}
 	o, st := c.state.lookupOpen(c.client, id)
 	if st != OK {
 		return st
 	}
 	if o.ino != ino {
 		return ErrBadStateid
+	}
+	if c.state.shareConflict(ino, o, access, 0) {
+		return ErrLocked
 	}
 	// An open for writing may also read: clients read to fill in the
 	// rest of a block they write partially.
@@ -101,8 +108,15 @@ func (c *compound) opOpen() uint32 {
 	if share == 0 || share > shareAccessBoth || deny > shareAccessBoth {
 		return ErrInval
 	}
+	c.state.mu.Lock()
+	reclaimComplete := c.client.reclaimComplete
+	c.state.mu.Unlock()
 	switch claim {
 	case claimNull, claimFH:
+		if !reclaimComplete {
+			// The client has not said that it is done reclaiming.
+			return ErrGrace
+		}
 	case claimPrevious:
 		// Opens are not kept across a restart, so there is never
 		// anything to reclaim.
@@ -116,11 +130,12 @@ func (c *compound) opOpen() uint32 {
 	}
 
 	var (
-		a       vfs.Attr
-		cinfo   vfs.ChangeInfo
-		created bool
-		attrset bitmap
-		err     error
+		a        vfs.Attr
+		cinfo    vfs.ChangeInfo
+		created  bool
+		attrset  bitmap
+		truncate bool
+		err      error
 	)
 	dir := c.fh.ino
 	switch {
@@ -211,18 +226,36 @@ func (c *compound) opOpen() uint32 {
 		if perm != need {
 			return ErrAccess
 		}
-		if openType == openCreate && createMode == createUnchecked && attrs.Size != nil && *attrs.Size == 0 {
-			// O_TRUNC on an existing file.
-			if _, err := c.fs.SetAttr(c.ctx, c.cred, a.Ino, vfs.SetAttr{Size: attrs.Size}); err != nil {
-				return c.status(err)
-			}
-			attrset = newBitmap(attrSize)
-		}
+		// Truncation waits until the share reservations allow the
+		// open.
+		truncate = openType == openCreate && createMode == createUnchecked && attrs.Size != nil && *attrs.Size == 0
 	}
 
+	// The file must outlive its names for as long as it is open.
+	if err := c.fs.Hold(c.ctx, a.Ino); err != nil {
+		return c.status(err)
+	}
 	c.state.mu.Lock()
-	id := c.state.open(c.client, owner, a.Ino, share, deny).id
-	c.state.mu.Unlock()
+	o, isNew := c.state.open(c.client, owner, a.Ino, share, deny)
+	var id stateid
+	if o != nil {
+		id = o.id
+	}
+	if o == nil || !isNew {
+		// One hold per open state: this one was not needed.
+		c.state.released = append(c.state.released, a.Ino)
+	}
+	c.unlockState()
+	if o == nil {
+		return ErrShareDenied
+	}
+	if truncate {
+		// O_TRUNC on an existing file.
+		if _, err := c.fs.SetAttr(c.ctx, c.cred, a.Ino, vfs.SetAttr{Size: attrs.Size}); err != nil {
+			return c.status(err)
+		}
+		attrset = newBitmap(attrSize)
+	}
 	c.setFH(&a)
 	c.stateid, c.hasStateid = id, true
 
@@ -280,8 +313,11 @@ func (c *compound) opOpenDowngrade() uint32 {
 	if st != OK {
 		return st
 	}
-	// The new access must be some of what the open has.
-	if access == 0 || access&^o.access != 0 || deny&^o.deny != 0 {
+	// The new access and deny must be some of what the open has, and
+	// values the owner has opened the file with before.
+	if access == 0 || access > shareAccessBoth || deny > shareDenyBoth ||
+		access&^o.access != 0 || deny&^o.deny != 0 ||
+		o.accessSeen&(1<<access) == 0 || o.denySeen&(1<<deny) == 0 {
 		return ErrInval
 	}
 	o.access, o.deny = access, deny
@@ -301,7 +337,7 @@ func (c *compound) opClose() uint32 {
 		return ErrNofilehandle
 	}
 	c.state.mu.Lock()
-	defer c.state.mu.Unlock()
+	defer c.unlockState()
 	o, st := c.lookupStateid(id)
 	if st != OK {
 		return st

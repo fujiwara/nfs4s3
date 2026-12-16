@@ -93,6 +93,16 @@ echo change >>$mnt/clone/f1.txt
 git -C $mnt/clone -c user.email=test@example.org -c user.name=test commit -q -am "on nfs"
 git -C $mnt/clone log --oneline -n 2
 
+# A file that is removed while open stays usable until it is closed.
+echo before >$mnt/unlinked
+exec 3>>$mnt/unlinked 4<$mnt/unlinked
+rm $mnt/unlinked
+test ! -e $mnt/unlinked
+echo after >&3
+test "$(cat <&4)" = "$(printf 'before\nafter')"
+exec 3>&- 4<&-
+test -z "$(ls -A $mnt | grep -v -e '^clone$' -e '^many$' -e '^dir$' -e '^private$' -e '^big$' || true)"
+
 # Everything is still there after the cache of the client is gone.
 sum_before=$(cd $mnt && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)
 umount $mnt

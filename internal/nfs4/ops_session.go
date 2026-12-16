@@ -95,10 +95,12 @@ func (c *compound) opExchangeID() uint32 {
 
 	t := c.state
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	defer c.unlockState()
+	now := c.cfg.Now()
 	conf := t.confirmed[owner]
 	var cl *client
 	replyFlags := uint32(exchgidFlagUseNonPNFS)
+	// The cases of RFC 8881, section 18.35.4.
 	switch {
 	case flags&exchgidFlagUpdConfirmedRecA != 0:
 		// An update of a confirmed client ID.
@@ -107,22 +109,33 @@ func (c *compound) opExchangeID() uint32 {
 			return ErrNoent
 		case conf.verifier != v:
 			return ErrNotSame
+		case conf.principal != c.principal:
+			return ErrPerm
 		}
 		cl = conf
 		replyFlags |= exchgidFlagConfirmedR
-	case conf != nil && conf.verifier == v:
-		// The client asks for its client ID again.
-		cl = conf
-		replyFlags |= exchgidFlagConfirmedR
-	default:
+	case conf != nil && conf.principal != c.principal:
+		// Someone else uses the owner. They get it only if the one
+		// who has it holds nothing, or has let its lease run out.
+		if conf.hasState() && now.Sub(conf.lastSeen) <= c.cfg.LeaseTime {
+			return ErrClidInuse
+		}
+		t.removeClient(conf)
+		conf = nil
+		fallthrough
+	case conf == nil || conf.verifier != v:
 		// A new client, or one that has restarted. A restarted client
 		// keeps its old client ID and state until it confirms the new
 		// one with CREATE_SESSION.
 		if old := t.unconfirmed[owner]; old != nil {
 			t.removeClient(old)
 		}
-		cl = t.newClient(owner, v, c.cfg.Now())
+		cl = t.newClient(owner, v, c.principal, now)
 		t.unconfirmed[owner] = cl
+	default:
+		// The client asks for its client ID again.
+		cl = conf
+		replyFlags |= exchgidFlagConfirmedR
 	}
 
 	e := c.e
@@ -159,11 +172,12 @@ func (c *compound) opCreateSession() uint32 {
 			for range d.Count(4) {
 				d.Uint32()
 			}
+		case rpcsecGSS:
+			d.Uint32() // service
+			d.Opaque(maxOpaque)
+			d.Opaque(maxOpaque)
 		default:
-			// RPCSEC_GSS, which the server does not offer.
-			if d.Err() == nil {
-				return ErrEncrAlgUnsupp
-			}
+			d.Fail()
 		}
 	}
 	if d.Err() != nil {
@@ -172,7 +186,7 @@ func (c *compound) opCreateSession() uint32 {
 
 	t := c.state
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	defer c.unlockState()
 	cl := t.clients[clientID]
 	if cl == nil {
 		return ErrStaleClientid
@@ -186,7 +200,16 @@ func (c *compound) opCreateSession() uint32 {
 	default:
 		return ErrSeqMisordered
 	}
-	if fore.maxRequests == 0 || fore.maxOperations == 0 || fore.maxRequestSize < 1024 || fore.maxResponseSize < 1024 {
+	if !cl.confirmed && cl.principal != c.principal {
+		// Only who asked for a client ID may confirm it.
+		return ErrClidInuse
+	}
+	if flags&^(createSessionFlagPersist|createSessionFlagConnBackChan|createSessionFlagConnRDMA) != 0 {
+		return ErrInval
+	}
+	if fore.maxRequests == 0 || fore.maxOperations == 0 ||
+		fore.maxRequestSize < minChannelSize || fore.maxResponseSize < minChannelSize ||
+		back.maxRequestSize < minChannelSize || back.maxResponseSize < minChannelSize {
 		return ErrToosmall
 	}
 
@@ -249,12 +272,12 @@ func (c *compound) opDestroyClientid() uint32 {
 	}
 	t := c.state
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	defer c.unlockState()
 	cl := t.clients[id]
 	if cl == nil {
 		return ErrStaleClientid
 	}
-	if len(cl.sessions) > 0 || len(cl.opens) > 0 {
+	if cl.hasState() {
 		return ErrClientidBusy
 	}
 	t.removeClient(cl)
@@ -314,6 +337,9 @@ func (c *compound) opSequence() uint32 {
 	if uint32(c.ops) > s.fore.maxOperations {
 		return ErrTooManyOps
 	}
+	if uint32(c.requestSize) > s.fore.maxRequestSize {
+		return ErrReqTooBig
+	}
 	sl := &s.slots[slotID]
 	switch {
 	case sl.busy:
@@ -346,10 +372,26 @@ func (c *compound) opSequence() uint32 {
 }
 
 func (c *compound) opReclaimComplete() uint32 {
-	c.d.Bool() // whether this is about one file system
+	oneFS := c.d.Bool()
 	if c.d.Err() != nil {
 		return ErrBadxdr
 	}
-	// Nothing can be reclaimed, so there is nothing to complete.
+	if oneFS {
+		// About the file system of the current filehandle only, which
+		// a client says after it has moved to a file system that
+		// migrated. Nothing depends on it here.
+		if !c.fh.set {
+			return ErrNofilehandle
+		}
+		return OK
+	}
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+	if c.client.reclaimComplete {
+		return ErrCompleteAlready
+	}
+	// Nothing can be reclaimed, so there is nothing to wait for: from
+	// now on the client may open files.
+	c.client.reclaimComplete = true
 	return OK
 }

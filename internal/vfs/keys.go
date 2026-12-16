@@ -22,6 +22,7 @@ const (
 	kindExtent  = 'E'
 	kindSegment = 'S'
 	kindConfig  = 'C'
+	kindOrphan  = 'O'
 )
 
 var (

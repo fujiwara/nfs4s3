@@ -43,6 +43,11 @@ const (
 	// requestOverhead is the room a request or reply needs besides the
 	// data of a READ or WRITE.
 	requestOverhead = 64 << 10
+	// replyOverhead is the size of the RPC header of a reply.
+	replyOverhead = 24
+	// minChannelSize is the smallest request and response size of a
+	// channel that the server accepts: less cannot hold a SEQUENCE.
+	minChannelSize = 128
 )
 
 // Server is an NFSv4.1 server for one file system.
@@ -94,8 +99,47 @@ func NewServer(fs *vfs.FS, cfg Config) *Server {
 	return s
 }
 
+// unlockState gives up the lock of the state table, and then tells the VFS
+// about the files that are no longer open, which can take a commit.
+func (s *Server) unlockState() {
+	released := s.state.released
+	s.state.released = nil
+	s.state.mu.Unlock()
+	for _, ino := range released {
+		// This must happen even when the request that caused it is
+		// cancelled.
+		if err := s.fs.Release(context.Background(), ino); err != nil {
+			s.log.Error("failed to release a file", "inode", ino, "error", err)
+		}
+	}
+}
+
+// expireClients discards the clients whose lease has run out.
+func (s *Server) expireClients() {
+	s.state.mu.Lock()
+	n := s.state.expire(s.cfg.Now(), s.cfg.LeaseTime)
+	s.unlockState()
+	if n > 0 {
+		s.log.Info("expired clients", "count", n)
+	}
+}
+
 // Serve serves NFS on a listener until the context is done.
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		ticker := time.NewTicker(min(max(s.cfg.LeaseTime/10, 100*time.Millisecond), 5*time.Second))
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				s.expireClients()
+			}
+		}
+	}()
 	srv := &rpc.Server{
 		Program:       Program,
 		Version:       Version,
@@ -143,9 +187,15 @@ type compound struct {
 
 	fh      fileHandle
 	savedFH fileHandle
-	// stateid is the current stateid: the one the last OPEN returned.
-	stateid    stateid
-	hasStateid bool
+	// stateid is the current stateid: the one the last operation on
+	// the current filehandle returned. It goes when the filehandle
+	// changes, and is saved and restored with it.
+	stateid         stateid
+	hasStateid      bool
+	savedStateid    stateid
+	savedHasStateid bool
+	principal       principal
+	requestSize     int
 
 	ops     int // number of operations in the request
 	index   int // of the operation being executed
@@ -172,7 +222,8 @@ func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.Acce
 	if d.Err() != nil {
 		return nil, rpc.GarbageArgs
 	}
-	c := &compound{Server: s, ctx: ctx, d: d, e: xdr.NewEncoder(make([]byte, 0, 512)), ops: ops}
+	c := &compound{Server: s, ctx: ctx, d: d, e: xdr.NewEncoder(make([]byte, 0, 512)), ops: ops, requestSize: len(call.Args)}
+	c.principal = principal{flavor: call.Cred.Flavor, uid: call.Cred.UID, gid: call.Cred.GID}
 	switch call.Cred.Flavor {
 	case rpc.AuthSys:
 		c.cred = vfs.Cred{UID: call.Cred.UID, GID: call.Cred.GID, Groups: call.Cred.GIDs}
@@ -226,6 +277,16 @@ func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.Acce
 		}
 		if status == OK && d.Err() != nil {
 			status = ErrBadxdr
+		}
+		if status == OK && c.session != nil {
+			// The reply must fit what the session allows. This is
+			// checked after the fact: the results that can be large
+			// are those of operations that change nothing.
+			if size := uint32(e.Len() + replyOverhead); size > c.session.fore.maxResponseSize {
+				status = ErrRepTooBig
+			} else if c.cacheReply && size > c.session.fore.maxResponseSizeCached {
+				status = ErrRepTooBigToCache
+			}
 		}
 		if status != OK {
 			e.Truncate(statusAt + 4)
@@ -412,5 +473,10 @@ func init() {
 		opRead:          (*compound).opRead,
 		opWrite:         (*compound).opWrite,
 		opCommit:        (*compound).opCommit,
+
+		opVerify:      (*compound).opVerify,
+		opNverify:     (*compound).opNverify,
+		opTestStateid: (*compound).opTestStateid,
+		opFreeStateid: (*compound).opFreeStateid,
 	}
 }

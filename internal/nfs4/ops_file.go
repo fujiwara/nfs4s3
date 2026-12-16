@@ -10,6 +10,7 @@ import (
 
 func (c *compound) setFH(a *vfs.Attr) {
 	c.fh = fileHandle{ino: a.Ino, generation: a.Generation, set: true}
+	c.hasStateid = false
 }
 
 // decodeName reads the name of a directory entry.
@@ -55,6 +56,7 @@ func (c *compound) opPutfh() uint32 {
 	// Whether the file still exists shows when it is used. Inode
 	// numbers are not reused, so the handle cannot name another file.
 	c.fh = fileHandle{ino: ino, generation: generation, set: true}
+	c.hasStateid = false
 	return OK
 }
 
@@ -71,6 +73,7 @@ func (c *compound) opSavefh() uint32 {
 		return ErrNofilehandle
 	}
 	c.savedFH = c.fh
+	c.savedStateid, c.savedHasStateid = c.stateid, c.hasStateid
 	return OK
 }
 
@@ -79,6 +82,7 @@ func (c *compound) opRestorefh() uint32 {
 		return ErrRestorefh
 	}
 	c.fh = c.savedFH
+	c.stateid, c.hasStateid = c.savedStateid, c.savedHasStateid
 	return OK
 }
 
@@ -208,6 +212,7 @@ func (c *compound) encodeSecinfo() {
 	c.e.Uint32(0) // AUTH_NONE
 	// SECINFO consumes the current filehandle.
 	c.fh = fileHandle{}
+	c.hasStateid = false
 }
 
 func (c *compound) opSecinfo() uint32 {

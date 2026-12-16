@@ -6,7 +6,7 @@ The design is described in [docs/design.md](docs/design.md) (in Japanese).
 
 ## Status
 
-Work in progress. Milestones M0 (storage foundation), M1 (VFS) and M2 (minimal NFSv4.1) of the design are implemented: the server can be mounted, but it has no byte-range locks, forgets open files when it restarts, and has no garbage collection yet. Do not store data on it that you cannot lose.
+Work in progress. Milestones M0 (storage foundation), M1 (VFS), M2 (minimal NFSv4.1) and M3 (open state, share reservations and leases) of the design are implemented: the server can be mounted, but it has no byte-range locks, forgets open files when it restarts, and has no garbage collection yet. Do not store data on it that you cannot lose.
 
 | Package | Contents |
 | --- | --- |
@@ -21,7 +21,7 @@ Work in progress. Milestones M0 (storage foundation), M1 (VFS) and M2 (minimal N
 | `internal/rpc` | ONC RPC server over TCP with AUTH_SYS |
 | `internal/nfs4` | NFSv4.1 server: COMPOUND, sessions with a reply cache, attributes, and the operations without locks |
 
-The server uses the SQLite metadata store. The SlateDB one is kept as an alternative and is not tested in CI; see [ADR 0001](docs/ADR/0001-m0-storage-foundation.md) and [ADR 0002](docs/ADR/0002-sqlite-fencing-and-compaction.md). The decisions of the VFS are in [ADR 0003](docs/ADR/0003-m1-vfs.md), those of the NFS server in [ADR 0004](docs/ADR/0004-m2-nfs41-protocol.md).
+The server uses the SQLite metadata store. The SlateDB one is kept as an alternative and is not tested in CI; see [ADR 0001](docs/ADR/0001-m0-storage-foundation.md) and [ADR 0002](docs/ADR/0002-sqlite-fencing-and-compaction.md). The decisions of the VFS are in [ADR 0003](docs/ADR/0003-m1-vfs.md), those of the NFS server in [ADR 0004](docs/ADR/0004-m2-nfs41-protocol.md) and [ADR 0005](docs/ADR/0005-m3-open-state-and-leases.md).
 
 ## Usage
 
@@ -53,11 +53,14 @@ $ make test          # everything except the SlateDB metadata store
 $ make test-slatedb  # the SlateDB metadata store
 $ make bench         # commit benchmark of both metadata stores
 $ make test-linux-client  # mount the server from a Linux VM and run git on it
+$ make test-pynfs         # run the pynfs NFSv4.1 protocol tests against the server
 ```
 
 `make test-slatedb` and `make bench` first build the `slatedb_uniffi` shared library from the SlateDB sources into `lib/`, at the version `go.mod` requires. This needs `git` and `rustup`, and takes a few minutes the first time.
 
 `make test-linux-client` boots an Ubuntu cloud image in QEMU, which it downloads into `.cache/` the first time. It needs `docker`, `qemu-system-x86_64` with KVM, `curl` and `python3`, and no root.
+
+`make test-pynfs` builds [pynfs](https://git.linux-nfs.org/?p=cdmackay/pynfs.git) in a container and runs its NFSv4.1 tests. The tests that are expected to fail, with the reasons, are in `scripts/pynfs/expected-failures.txt`; the run fails if any other test fails. Arguments for pynfs go in `PYNFS_ARGS`, for example `make test-pynfs PYNFS_ARGS="open sequence"`.
 
 Tests that need S3 run against an S3 compatible server:
 

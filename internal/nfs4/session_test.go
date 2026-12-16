@@ -121,7 +121,7 @@ func TestExchangeID(t *testing.T) {
 		t.Fatalf("CREATE_SESSION: %d", r.status)
 	}
 	// The limits are the smaller of what the client and the server offer.
-	want := channelAttrs{maxRequestSize: 1<<20 + requestOverhead, maxResponseSize: 1<<20 + requestOverhead, maxResponseSizeCached: 4096, maxOperations: 16, maxRequests: 8}
+	want := channelAttrs{maxRequestSize: 1<<20 + requestOverhead, maxResponseSize: 1<<20 + requestOverhead, maxResponseSizeCached: 1<<20 + requestOverhead, maxOperations: 16, maxRequests: 8}
 	if fore.maxRequestSize != want.maxRequestSize || fore.maxResponseSize != want.maxResponseSize ||
 		fore.maxResponseSizeCached != want.maxResponseSizeCached || fore.maxOperations != want.maxOperations || fore.maxRequests != want.maxRequests {
 		t.Errorf("fore channel = %+v, want %+v", fore, want)
