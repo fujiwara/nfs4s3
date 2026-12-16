@@ -6,7 +6,7 @@ The design is described in [docs/design.md](docs/design.md) (in Japanese).
 
 ## Status
 
-Work in progress. The server does not serve NFS yet. Milestones M0 (storage foundation) and M1 (VFS) of the design are implemented:
+Work in progress. Milestones M0 (storage foundation), M1 (VFS) and M2 (minimal NFSv4.1) of the design are implemented: the server can be mounted, but it has no byte-range locks, forgets open files when it restarts, and has no garbage collection yet. Do not store data on it that you cannot lose.
 
 | Package | Contents |
 | --- | --- |
@@ -17,8 +17,34 @@ Work in progress. The server does not serve NFS yet. Milestones M0 (storage foun
 | `internal/metastore/metastoretest` | Conformance suite and benchmark that both metadata stores run |
 | `internal/segment` | Format of the data segments: writer, range reads, checksums |
 | `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads, permission checks, file handles |
+| `internal/xdr` | XDR encoder and decoder |
+| `internal/rpc` | ONC RPC server over TCP with AUTH_SYS |
+| `internal/nfs4` | NFSv4.1 server: COMPOUND, sessions with a reply cache, attributes, and the operations without locks |
 
-The server uses the SQLite metadata store. The SlateDB one is kept as an alternative and is not tested in CI; see [ADR 0001](docs/ADR/0001-m0-storage-foundation.md) and [ADR 0002](docs/ADR/0002-sqlite-fencing-and-compaction.md). The decisions of the VFS are in [ADR 0003](docs/ADR/0003-m1-vfs.md).
+The server uses the SQLite metadata store. The SlateDB one is kept as an alternative and is not tested in CI; see [ADR 0001](docs/ADR/0001-m0-storage-foundation.md) and [ADR 0002](docs/ADR/0002-sqlite-fencing-and-compaction.md). The decisions of the VFS are in [ADR 0003](docs/ADR/0003-m1-vfs.md), those of the NFS server in [ADR 0004](docs/ADR/0004-m2-nfs41-protocol.md).
+
+## Usage
+
+The bucket must exist, and the S3 server must support conditional writes (`If-None-Match`, `If-Match`). Credentials come from the usual AWS configuration.
+
+```console
+$ nfs4s3 --bucket my-bucket --fs-id fs1 init
+$ nfs4s3 --bucket my-bucket --fs-id fs1 serve --listen 0.0.0.0:2049
+```
+
+`init` creates an empty file system under the key prefix `fs1/` of the bucket. `serve` serves it until it gets SIGINT or SIGTERM, and then uploads what clients wrote but did not commit. Every flag can also be set by an environment variable; see `nfs4s3 --help`. `--endpoint` and `--path-style` select an S3 compatible server.
+
+Mount it from Linux with NFS version 4.1:
+
+```console
+# mount -t nfs4 -o vers=4.1 server:/ /mnt
+```
+
+Only one server may serve a file system. A second `serve` for the same bucket and file system ID takes it over, and the first one stops.
+
+Users are identified by the numeric UID and GID the client sends (AUTH_SYS), so restrict who can reach the port. UID 0 is mapped to 65534 unless `--no-root-squash` is given.
+
+`--dir` names a local directory for the working copy of the metadata (default: a directory in the user's cache directory). Its content is replaced from S3 at every start, so it needs no backup.
 
 ## Development
 
@@ -26,9 +52,12 @@ The server uses the SQLite metadata store. The SlateDB one is kept as an alterna
 $ make test          # everything except the SlateDB metadata store
 $ make test-slatedb  # the SlateDB metadata store
 $ make bench         # commit benchmark of both metadata stores
+$ make test-linux-client  # mount the server from a Linux VM and run git on it
 ```
 
 `make test-slatedb` and `make bench` first build the `slatedb_uniffi` shared library from the SlateDB sources into `lib/`, at the version `go.mod` requires. This needs `git` and `rustup`, and takes a few minutes the first time.
+
+`make test-linux-client` boots an Ubuntu cloud image in QEMU, which it downloads into `.cache/` the first time. It needs `docker`, `qemu-system-x86_64` with KVM, `curl` and `python3`, and no root.
 
 Tests that need S3 run against an S3 compatible server:
 

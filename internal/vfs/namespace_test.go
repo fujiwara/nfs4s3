@@ -58,9 +58,9 @@ func TestCreateAndLookup(t *testing.T) {
 	}
 
 	// Exclusive and non-exclusive creation of an existing name.
-	_, _, err := env.fs.Create(ctx, alice, RootIno, "file", 0o600, true)
+	_, _, err := tCreate(env.fs, ctx, alice, RootIno, "file", 0o600, true)
 	wantErr(t, err, ErrExist)
-	got, created, err := env.fs.Create(ctx, bob, RootIno, "file", 0o600, false)
+	got, created, err := tCreate(env.fs, ctx, bob, RootIno, "file", 0o600, false)
 	if err != nil || created || got != f {
 		t.Errorf("non-exclusive create of an existing file = %+v, %v, %v", got, created, err)
 	}
@@ -69,11 +69,11 @@ func TestCreateAndLookup(t *testing.T) {
 	wantErr(t, err, ErrNotExist)
 	_, err = env.fs.Lookup(ctx, alice, f.Ino, "x")
 	wantErr(t, err, ErrNotDir)
-	_, _, err = env.fs.Create(ctx, alice, f.Ino, "x", 0o600, true)
+	_, _, err = tCreate(env.fs, ctx, alice, f.Ino, "x", 0o600, true)
 	wantErr(t, err, ErrNotDir)
 	_, err = env.fs.GetAttr(ctx, 999_999)
 	wantErr(t, err, ErrStale)
-	_, _, err = env.fs.Create(ctx, alice, 999_999, "x", 0o600, true)
+	_, _, err = tCreate(env.fs, ctx, alice, 999_999, "x", 0o600, true)
 	wantErr(t, err, ErrStale)
 }
 
@@ -88,15 +88,15 @@ func TestNames(t *testing.T) {
 		"a\x00b":                 ErrInvalid,
 		strings.Repeat("x", 256): ErrNameTooLong,
 	} {
-		_, _, err := env.fs.Create(ctx, alice, RootIno, name, 0o600, true)
+		_, _, err := tCreate(env.fs, ctx, alice, RootIno, name, 0o600, true)
 		wantErr(t, err, want)
 		_, err = env.fs.Lookup(ctx, alice, RootIno, name)
 		wantErr(t, err, want)
-		_, err = env.fs.Mkdir(ctx, alice, RootIno, name, 0o700)
+		_, err = tMkdir(env.fs, ctx, alice, RootIno, name, 0o700)
 		wantErr(t, err, want)
-		wantErr(t, env.fs.Remove(ctx, alice, RootIno, name), want)
-		wantErr(t, env.fs.Rename(ctx, alice, RootIno, name, RootIno, "ok"), want)
-		wantErr(t, env.fs.Rename(ctx, alice, RootIno, "ok", RootIno, name), want)
+		wantErr(t, tRemove(env.fs, ctx, alice, RootIno, name), want)
+		wantErr(t, tRename(env.fs, ctx, alice, RootIno, name, RootIno, "ok"), want)
+		wantErr(t, tRename(env.fs, ctx, alice, RootIno, "ok", RootIno, name), want)
 	}
 	for _, name := range []string{strings.Repeat("x", 255), "...", "日本語", " ", "a\nb", "\xff\xfe"} {
 		f := env.create(alice, RootIno, name, 0o600)
@@ -124,11 +124,11 @@ func TestMkdirAndRmdir(t *testing.T) {
 	if err != nil || parent.Ino != d.Ino {
 		t.Errorf("parent of sub = %+v, %v", parent, err)
 	}
-	_, err = env.fs.Mkdir(ctx, alice, RootIno, "dir", 0o755)
+	_, err = tMkdir(env.fs, ctx, alice, RootIno, "dir", 0o755)
 	wantErr(t, err, ErrExist)
 
-	wantErr(t, env.fs.Remove(ctx, alice, RootIno, "dir"), ErrNotEmpty)
-	if err := env.fs.Remove(ctx, alice, d.Ino, "sub"); err != nil {
+	wantErr(t, tRemove(env.fs, ctx, alice, RootIno, "dir"), ErrNotEmpty)
+	if err := tRemove(env.fs, ctx, alice, d.Ino, "sub"); err != nil {
 		t.Fatal(err)
 	}
 	if n := env.attr(d.Ino).Nlink; n != 2 {
@@ -137,21 +137,21 @@ func TestMkdirAndRmdir(t *testing.T) {
 	_, err = env.fs.GetAttr(ctx, sub.Ino)
 	wantErr(t, err, ErrStale)
 	// Nothing can be created in a removed directory.
-	_, _, err = env.fs.Create(ctx, alice, sub.Ino, "x", 0o600, true)
+	_, _, err = tCreate(env.fs, ctx, alice, sub.Ino, "x", 0o600, true)
 	wantErr(t, err, ErrStale)
-	if err := env.fs.Remove(ctx, alice, RootIno, "dir"); err != nil {
+	if err := tRemove(env.fs, ctx, alice, RootIno, "dir"); err != nil {
 		t.Fatal(err)
 	}
 	if n := env.attr(RootIno).Nlink; n != 2 {
 		t.Errorf("root nlink = %d, want 2", n)
 	}
-	wantErr(t, env.fs.Remove(ctx, alice, RootIno, "dir"), ErrNotExist)
+	wantErr(t, tRemove(env.fs, ctx, alice, RootIno, "dir"), ErrNotExist)
 }
 
 func TestSymlinkAndMknod(t *testing.T) {
 	env := newEnv(t)
 	ctx := t.Context()
-	l, err := env.fs.Symlink(ctx, alice, RootIno, "link", "../some/target")
+	l, err := tSymlink(env.fs, ctx, alice, RootIno, "link", "../some/target")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,11 +164,11 @@ func TestSymlinkAndMknod(t *testing.T) {
 	}
 	_, err = env.fs.ReadLink(ctx, RootIno)
 	wantErr(t, err, ErrNotSymlink)
-	_, err = env.fs.Symlink(ctx, alice, RootIno, "empty", "")
+	_, err = tSymlink(env.fs, ctx, alice, RootIno, "empty", "")
 	wantErr(t, err, ErrInvalid)
 
 	for i, typ := range []FileType{TypeFIFO, TypeSocket, TypeCharDevice, TypeBlockDevice} {
-		a, err := env.fs.Mknod(ctx, alice, RootIno, fmt.Sprint("node", i), typ, 0o600, 0x0102)
+		a, err := tMknod(env.fs, ctx, alice, RootIno, fmt.Sprint("node", i), typ, 0o600, 0x0102)
 		if err != nil || a.Type != typ || a.Rdev != 0x0102 {
 			t.Errorf("Mknod(%d) = %+v, %v", typ, a, err)
 		}
@@ -178,7 +178,7 @@ func TestSymlinkAndMknod(t *testing.T) {
 		wantErr(t, err, ErrInvalid)
 	}
 	for _, typ := range []FileType{TypeRegular, TypeDirectory, TypeSymlink, 0, 99} {
-		_, err := env.fs.Mknod(ctx, alice, RootIno, "bad", typ, 0o600, 0)
+		_, err := tMknod(env.fs, ctx, alice, RootIno, "bad", typ, 0o600, 0)
 		wantErr(t, err, ErrInvalid)
 	}
 	wantErr(t, env.fs.Write(ctx, alice, RootIno, 0, []byte("x"), false), ErrIsDir)
@@ -192,7 +192,7 @@ func TestLink(t *testing.T) {
 	env.commit(f.Ino)
 	d := env.mkdir(alice, RootIno, "dir", 0o755)
 
-	if err := env.fs.Link(ctx, alice, f.Ino, d.Ino, "b"); err != nil {
+	if err := tLink(env.fs, ctx, alice, f.Ino, d.Ino, "b"); err != nil {
 		t.Fatal(err)
 	}
 	a := env.attr(f.Ino)
@@ -202,20 +202,20 @@ func TestLink(t *testing.T) {
 	if got := env.lookup(alice, d.Ino, "b"); got.Ino != f.Ino {
 		t.Errorf("link points to %d, want %d", got.Ino, f.Ino)
 	}
-	wantErr(t, env.fs.Link(ctx, alice, f.Ino, d.Ino, "b"), ErrExist)
-	wantErr(t, env.fs.Link(ctx, alice, d.Ino, RootIno, "dirlink"), ErrPerm)
-	wantErr(t, env.fs.Link(ctx, alice, f.Ino, f.Ino, "x"), ErrNotDir)
-	wantErr(t, env.fs.Link(ctx, alice, 999_999, d.Ino, "x"), ErrStale)
+	wantErr(t, tLink(env.fs, ctx, alice, f.Ino, d.Ino, "b"), ErrExist)
+	wantErr(t, tLink(env.fs, ctx, alice, d.Ino, RootIno, "dirlink"), ErrPerm)
+	wantErr(t, tLink(env.fs, ctx, alice, f.Ino, f.Ino, "x"), ErrNotDir)
+	wantErr(t, tLink(env.fs, ctx, alice, 999_999, d.Ino, "x"), ErrStale)
 
 	// The data lives until the last link is removed.
-	if err := env.fs.Remove(ctx, alice, RootIno, "a"); err != nil {
+	if err := tRemove(env.fs, ctx, alice, RootIno, "a"); err != nil {
 		t.Fatal(err)
 	}
 	if a := env.attr(f.Ino); a.Nlink != 1 {
 		t.Errorf("nlink = %d, want 1", a.Nlink)
 	}
 	wantContent(t, env.readAll(alice, f.Ino), pattern(10_000, 1))
-	if err := env.fs.Remove(ctx, alice, d.Ino, "b"); err != nil {
+	if err := tRemove(env.fs, ctx, alice, d.Ino, "b"); err != nil {
 		t.Fatal(err)
 	}
 	_, err := env.fs.GetAttr(ctx, f.Ino)
@@ -235,7 +235,7 @@ func TestRename(t *testing.T) {
 	f := env.create(alice, d1.Ino, "f", 0o644)
 
 	// Within a directory.
-	if err := fs.Rename(ctx, alice, d1.Ino, "f", d1.Ino, "g"); err != nil {
+	if err := tRename(fs, ctx, alice, d1.Ino, "f", d1.Ino, "g"); err != nil {
 		t.Fatal(err)
 	}
 	if got := env.names(d1.Ino); !slices.Equal(got, []string{"g"}) {
@@ -245,7 +245,7 @@ func TestRename(t *testing.T) {
 		t.Errorf("renamed file: %+v", a)
 	}
 	// To another directory.
-	if err := fs.Rename(ctx, alice, d1.Ino, "g", d2.Ino, "h"); err != nil {
+	if err := tRename(fs, ctx, alice, d1.Ino, "g", d2.Ino, "h"); err != nil {
 		t.Fatal(err)
 	}
 	if got := env.lookup(alice, d2.Ino, "h"); got.Ino != f.Ino {
@@ -253,13 +253,13 @@ func TestRename(t *testing.T) {
 	}
 	_, err := fs.Lookup(ctx, alice, d1.Ino, "g")
 	wantErr(t, err, ErrNotExist)
-	wantErr(t, fs.Rename(ctx, alice, d1.Ino, "g", d2.Ino, "x"), ErrNotExist)
+	wantErr(t, tRename(fs, ctx, alice, d1.Ino, "g", d2.Ino, "x"), ErrNotExist)
 
 	// Onto an existing file, which is replaced.
 	victim := env.create(alice, d2.Ino, "victim", 0o644)
 	env.write(alice, victim.Ino, 0, pattern(8000, 3))
 	env.commit(victim.Ino)
-	if err := fs.Rename(ctx, alice, d2.Ino, "h", d2.Ino, "victim"); err != nil {
+	if err := tRename(fs, ctx, alice, d2.Ino, "h", d2.Ino, "victim"); err != nil {
 		t.Fatal(err)
 	}
 	if got := env.lookup(alice, d2.Ino, "victim"); got.Ino != f.Ino {
@@ -269,13 +269,13 @@ func TestRename(t *testing.T) {
 	wantErr(t, err, ErrStale)
 
 	// A name onto itself, and onto another link to the same inode.
-	if err := fs.Rename(ctx, alice, d2.Ino, "victim", d2.Ino, "victim"); err != nil {
+	if err := tRename(fs, ctx, alice, d2.Ino, "victim", d2.Ino, "victim"); err != nil {
 		t.Errorf("rename onto itself: %v", err)
 	}
-	if err := fs.Link(ctx, alice, f.Ino, d1.Ino, "hard"); err != nil {
+	if err := tLink(fs, ctx, alice, f.Ino, d1.Ino, "hard"); err != nil {
 		t.Fatal(err)
 	}
-	if err := fs.Rename(ctx, alice, d1.Ino, "hard", d2.Ino, "victim"); err != nil {
+	if err := tRename(fs, ctx, alice, d1.Ino, "hard", d2.Ino, "victim"); err != nil {
 		t.Errorf("rename onto another link of the same inode: %v", err)
 	}
 	if a := env.attr(f.Ino); a.Nlink != 2 {
@@ -283,8 +283,8 @@ func TestRename(t *testing.T) {
 	}
 
 	// Type mismatches.
-	wantErr(t, fs.Rename(ctx, alice, d2.Ino, "victim", RootIno, "d1"), ErrIsDir)
-	wantErr(t, fs.Rename(ctx, alice, RootIno, "d1", d2.Ino, "victim"), ErrNotDir)
+	wantErr(t, tRename(fs, ctx, alice, d2.Ino, "victim", RootIno, "d1"), ErrIsDir)
+	wantErr(t, tRename(fs, ctx, alice, RootIno, "d1", d2.Ino, "victim"), ErrNotDir)
 	env.checkInvariants()
 }
 
@@ -298,12 +298,12 @@ func TestRenameDirectory(t *testing.T) {
 	deep := env.mkdir(alice, sub.Ino, "deep", 0o755)
 
 	// A directory cannot be moved into itself or below itself.
-	wantErr(t, fs.Rename(ctx, alice, RootIno, "a", a.Ino, "x"), ErrInvalid)
-	wantErr(t, fs.Rename(ctx, alice, RootIno, "a", deep.Ino, "x"), ErrInvalid)
-	wantErr(t, fs.Rename(ctx, alice, a.Ino, "sub", deep.Ino, "x"), ErrInvalid)
+	wantErr(t, tRename(fs, ctx, alice, RootIno, "a", a.Ino, "x"), ErrInvalid)
+	wantErr(t, tRename(fs, ctx, alice, RootIno, "a", deep.Ino, "x"), ErrInvalid)
+	wantErr(t, tRename(fs, ctx, alice, a.Ino, "sub", deep.Ino, "x"), ErrInvalid)
 
 	// Moving a directory updates the link counts and its parent.
-	if err := fs.Rename(ctx, alice, a.Ino, "sub", b.Ino, "moved"); err != nil {
+	if err := tRename(fs, ctx, alice, a.Ino, "sub", b.Ino, "moved"); err != nil {
 		t.Fatal(err)
 	}
 	if n := env.attr(a.Ino).Nlink; n != 2 {
@@ -317,7 +317,7 @@ func TestRenameDirectory(t *testing.T) {
 		t.Errorf("parent of the moved directory = %d, %v, want %d", parent.Ino, err, b.Ino)
 	}
 	// Now a is no longer an ancestor of deep.
-	if err := fs.Rename(ctx, alice, RootIno, "a", deep.Ino, "a"); err != nil {
+	if err := tRename(fs, ctx, alice, RootIno, "a", deep.Ino, "a"); err != nil {
 		t.Errorf("moving a below its former child: %v", err)
 	}
 
@@ -326,9 +326,9 @@ func TestRenameDirectory(t *testing.T) {
 	full := env.mkdir(alice, RootIno, "full", 0o755)
 	env.create(alice, full.Ino, "f", 0o644)
 	src := env.mkdir(alice, RootIno, "src", 0o755)
-	wantErr(t, fs.Rename(ctx, alice, RootIno, "src", RootIno, "full"), ErrNotEmpty)
+	wantErr(t, tRename(fs, ctx, alice, RootIno, "src", RootIno, "full"), ErrNotEmpty)
 	rootLinks := env.attr(RootIno).Nlink
-	if err := fs.Rename(ctx, alice, RootIno, "src", RootIno, "empty"); err != nil {
+	if err := tRename(fs, ctx, alice, RootIno, "src", RootIno, "empty"); err != nil {
 		t.Fatal(err)
 	}
 	if got := env.lookup(alice, RootIno, "empty"); got.Ino != src.Ino {
@@ -354,11 +354,11 @@ func TestPermissions(t *testing.T) {
 	wantErr(t, err, ErrAccess)
 	_, _, err = fs.ReadDir(ctx, bob, d.Ino, 0, 10)
 	wantErr(t, err, ErrAccess)
-	_, _, err = fs.Create(ctx, bob, d.Ino, "x", 0o600, true)
+	_, _, err = tCreate(fs, ctx, bob, d.Ino, "x", 0o600, true)
 	wantErr(t, err, ErrAccess)
-	wantErr(t, fs.Remove(ctx, bob, d.Ino, "f"), ErrAccess)
-	wantErr(t, fs.Rename(ctx, bob, d.Ino, "f", RootIno, "stolen"), ErrAccess)
-	wantErr(t, fs.Link(ctx, bob, f.Ino, d.Ino, "l"), ErrAccess)
+	wantErr(t, tRemove(fs, ctx, bob, d.Ino, "f"), ErrAccess)
+	wantErr(t, tRename(fs, ctx, bob, d.Ino, "f", RootIno, "stolen"), ErrAccess)
+	wantErr(t, tLink(fs, ctx, bob, f.Ino, d.Ino, "l"), ErrAccess)
 	_, err = fs.LookupParent(ctx, bob, d.Ino)
 	wantErr(t, err, ErrAccess)
 
@@ -369,10 +369,10 @@ func TestPermissions(t *testing.T) {
 	if _, _, err := fs.ReadDir(ctx, group, d.Ino, 0, 10); err != nil {
 		t.Errorf("ReadDir by a group member: %v", err)
 	}
-	_, _, err = fs.Create(ctx, group, d.Ino, "x", 0o600, true)
+	_, _, err = tCreate(fs, ctx, group, d.Ino, "x", 0o600, true)
 	wantErr(t, err, ErrAccess)
 	// Whether a name exists is not revealed without write permission either.
-	_, _, err = fs.Create(ctx, group, d.Ino, "f", 0o600, true)
+	_, _, err = tCreate(fs, ctx, group, d.Ino, "f", 0o600, true)
 	wantErr(t, err, ErrExist)
 
 	// Reading and writing follow the mode of the file; the owner always may.
@@ -408,7 +408,7 @@ func TestPermissions(t *testing.T) {
 		}
 	}
 	// Root is not held back by modes.
-	if _, _, err := fs.Create(ctx, root, d.Ino, "by-root", 0o600, true); err != nil {
+	if _, _, err := tCreate(fs, ctx, root, d.Ino, "by-root", 0o600, true); err != nil {
 		t.Errorf("Create by root: %v", err)
 	}
 }
@@ -420,26 +420,26 @@ func TestStickyDirectory(t *testing.T) {
 	// The root of the test file system is sticky and world-writable.
 	env.create(alice, RootIno, "alices", 0o666)
 	env.mkdir(alice, RootIno, "alices-dir", 0o777)
-	wantErr(t, fs.Remove(ctx, bob, RootIno, "alices"), ErrPerm)
-	wantErr(t, fs.Remove(ctx, bob, RootIno, "alices-dir"), ErrPerm)
-	wantErr(t, fs.Rename(ctx, bob, RootIno, "alices", RootIno, "bobs"), ErrPerm)
+	wantErr(t, tRemove(fs, ctx, bob, RootIno, "alices"), ErrPerm)
+	wantErr(t, tRemove(fs, ctx, bob, RootIno, "alices-dir"), ErrPerm)
+	wantErr(t, tRename(fs, ctx, bob, RootIno, "alices", RootIno, "bobs"), ErrPerm)
 	// Nor may bob replace alice's file by renaming onto it.
 	env.create(bob, RootIno, "bobs", 0o666)
-	wantErr(t, fs.Rename(ctx, bob, RootIno, "bobs", RootIno, "alices"), ErrPerm)
+	wantErr(t, tRename(fs, ctx, bob, RootIno, "bobs", RootIno, "alices"), ErrPerm)
 
-	if err := fs.Rename(ctx, alice, RootIno, "alices", RootIno, "renamed"); err != nil {
+	if err := tRename(fs, ctx, alice, RootIno, "alices", RootIno, "renamed"); err != nil {
 		t.Errorf("rename by the owner: %v", err)
 	}
-	if err := fs.Remove(ctx, alice, RootIno, "renamed"); err != nil {
+	if err := tRemove(fs, ctx, alice, RootIno, "renamed"); err != nil {
 		t.Errorf("remove by the owner: %v", err)
 	}
 	// The owner of the directory may remove what others put there.
 	d := env.mkdir(alice, RootIno, "shared", 0o1777)
 	env.create(bob, d.Ino, "bobs", 0o600)
-	if err := fs.Remove(ctx, alice, d.Ino, "bobs"); err != nil {
+	if err := tRemove(fs, ctx, alice, d.Ino, "bobs"); err != nil {
 		t.Errorf("remove by the owner of the directory: %v", err)
 	}
-	if err := fs.Remove(ctx, root, RootIno, "alices-dir"); err != nil {
+	if err := tRemove(fs, ctx, root, RootIno, "alices-dir"); err != nil {
 		t.Errorf("remove by root: %v", err)
 	}
 }
@@ -556,7 +556,7 @@ func TestRootSquash(t *testing.T) {
 		t.Errorf("file created by root belongs to %d:%d, want 65534:65534", f.UID, f.GID)
 	}
 	d := env.mkdir(alice, RootIno, "alices", 0o700)
-	_, _, err := env.fs.Create(ctx, root, d.Ino, "x", 0o600, true)
+	_, _, err := tCreate(env.fs, ctx, root, d.Ino, "x", 0o600, true)
 	wantErr(t, err, ErrAccess)
 	_, err = env.fs.SetAttr(ctx, root, d.Ino, SetAttr{UID: new(uint32)})
 	wantErr(t, err, ErrPerm)
@@ -593,7 +593,7 @@ func TestReadDir(t *testing.T) {
 		wg.Go(func() {
 			for i := w; i < n; i += 8 {
 				name := fmt.Sprintf("entry-%04d", i)
-				attr, _, err := fs.Create(ctx, alice, d.Ino, name, 0o644, true)
+				attr, _, err := tCreate(fs, ctx, alice, d.Ino, name, 0o644, true)
 				if err != nil {
 					t.Errorf("Create(%s): %v", name, err)
 					return
@@ -665,7 +665,7 @@ func TestReadDir(t *testing.T) {
 		seen[de.Name] = true
 	}
 	for i := 0; i < n; i += 3 {
-		if err := fs.Remove(ctx, alice, d.Ino, fmt.Sprintf("entry-%04d", i)); err != nil {
+		if err := tRemove(fs, ctx, alice, d.Ino, fmt.Sprintf("entry-%04d", i)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -731,9 +731,9 @@ func TestChangeAttribute(t *testing.T) {
 		t.Errorf("after commit: %+v, before: %+v", a, shown)
 	}
 	last = env.attr(f.Ino).Change
-	step("link", func() error { return fs.Link(ctx, alice, f.Ino, RootIno, "l") })
-	step("rename", func() error { return fs.Rename(ctx, alice, RootIno, "f", RootIno, "g") })
-	step("unlink", func() error { return fs.Remove(ctx, alice, RootIno, "l") })
+	step("link", func() error { return tLink(fs, ctx, alice, f.Ino, RootIno, "l") })
+	step("rename", func() error { return tRename(fs, ctx, alice, RootIno, "f", RootIno, "g") })
+	step("unlink", func() error { return tRemove(fs, ctx, alice, RootIno, "l") })
 	step("truncate", func() error {
 		size := uint64(0)
 		_, err := fs.SetAttr(ctx, alice, f.Ino, SetAttr{Size: &size})
@@ -766,17 +766,17 @@ func TestConcurrentNamespace(t *testing.T) {
 			}
 			for i := range rounds {
 				name := fmt.Sprintf("w%d-%d", w, i)
-				if _, err := fs.Mkdir(ctx, alice, from, name, 0o755); err != nil {
+				if _, err := tMkdir(fs, ctx, alice, from, name, 0o755); err != nil {
 					t.Errorf("Mkdir: %v", err)
 					return
 				}
 				// Directories cross in both directions at once.
-				if err := fs.Rename(ctx, alice, from, name, to, name); err != nil {
+				if err := tRename(fs, ctx, alice, from, name, to, name); err != nil {
 					t.Errorf("Rename: %v", err)
 					return
 				}
 				if i%2 == 0 {
-					if err := fs.Remove(ctx, alice, to, name); err != nil {
+					if err := tRemove(fs, ctx, alice, to, name); err != nil {
 						t.Errorf("Remove: %v", err)
 						return
 					}
@@ -806,7 +806,7 @@ func TestResolve(t *testing.T) {
 	}
 	_, err := env.fs.Resolve(ctx, f.Ino, f.Generation+1)
 	wantErr(t, err, ErrStale)
-	if err := env.fs.Remove(ctx, alice, RootIno, "f"); err != nil {
+	if err := tRemove(env.fs, ctx, alice, RootIno, "f"); err != nil {
 		t.Fatal(err)
 	}
 	_, err = env.fs.Resolve(ctx, f.Ino, f.Generation)
@@ -815,5 +815,56 @@ func TestResolve(t *testing.T) {
 	st, err := env.fs.StatFS(ctx)
 	if err != nil || st.BytesFree == 0 || st.FilesFree == 0 {
 		t.Errorf("StatFS = %+v, %v", st, err)
+	}
+}
+
+func TestChangeInfo(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	fs := env.fs
+	a := env.mkdir(alice, RootIno, "a", 0o755)
+	b := env.mkdir(alice, RootIno, "b", 0o755)
+	check := func(what string, dir uint64, before uint64, cinfo ChangeInfo, err error) uint64 {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		after := env.attr(dir).Change
+		if cinfo.Before != before || cinfo.After != after || after <= before {
+			t.Errorf("%s: change info %+v, want %d -> %d", what, cinfo, before, after)
+		}
+		return after
+	}
+	ca, cb := a.Change, b.Change
+	f, created, cinfo, err := fs.Create(ctx, alice, a.Ino, "f", 0o644, true)
+	ca = check("create", a.Ino, ca, cinfo, err)
+	if !created {
+		t.Error("not created")
+	}
+	// Opening an existing file does not change the directory.
+	_, created, cinfo, err = fs.Create(ctx, alice, a.Ino, "f", 0o644, false)
+	if err != nil || created || cinfo.Before != ca || cinfo.After != ca {
+		t.Errorf("create of an existing file: %v, %+v, %v", created, cinfo, err)
+	}
+	_, cinfo, err = fs.Mkdir(ctx, alice, a.Ino, "d", 0o755)
+	ca = check("mkdir", a.Ino, ca, cinfo, err)
+	_, cinfo, err = fs.Symlink(ctx, alice, a.Ino, "s", "f")
+	ca = check("symlink", a.Ino, ca, cinfo, err)
+	_, cinfo, err = fs.Mknod(ctx, alice, a.Ino, "p", TypeFIFO, 0o644, 0)
+	ca = check("mknod", a.Ino, ca, cinfo, err)
+	cinfo, err = fs.Link(ctx, alice, f.Ino, b.Ino, "l")
+	cb = check("link", b.Ino, cb, cinfo, err)
+	src, dst, err := fs.Rename(ctx, alice, a.Ino, "f", b.Ino, "g")
+	ca = check("rename (source)", a.Ino, ca, src, err)
+	cb = check("rename (target)", b.Ino, cb, dst, err)
+	src, dst, err = fs.Rename(ctx, alice, b.Ino, "g", b.Ino, "h")
+	if src != dst {
+		t.Errorf("rename within a directory: %+v and %+v", src, dst)
+	}
+	cb = check("rename within a directory", b.Ino, cb, src, err)
+	cinfo, err = fs.Remove(ctx, alice, b.Ino, "h")
+	check("remove", b.Ino, cb, cinfo, err)
+	if got := env.attr(a.Ino).Change; got != ca {
+		t.Errorf("change of the untouched directory = %d, want %d", got, ca)
 	}
 }

@@ -117,7 +117,7 @@ func wantErr(t *testing.T, err, want error) {
 
 func (e *testEnv) create(cred Cred, dir uint64, name string, mode uint32) Attr {
 	e.t.Helper()
-	attr, created, err := e.fs.Create(e.t.Context(), cred, dir, name, mode, true)
+	attr, created, err := tCreate(e.fs, e.t.Context(), cred, dir, name, mode, true)
 	if err != nil || !created {
 		e.t.Fatalf("Create(%q) = %v, %v", name, created, err)
 	}
@@ -126,7 +126,7 @@ func (e *testEnv) create(cred Cred, dir uint64, name string, mode uint32) Attr {
 
 func (e *testEnv) mkdir(cred Cred, dir uint64, name string, mode uint32) Attr {
 	e.t.Helper()
-	attr, err := e.fs.Mkdir(e.t.Context(), cred, dir, name, mode)
+	attr, err := tMkdir(e.fs, e.t.Context(), cred, dir, name, mode)
 	if err != nil {
 		e.t.Fatalf("Mkdir(%q): %v", name, err)
 	}
@@ -329,4 +329,41 @@ func newEnvUnformatted(t *testing.T) metastore.Store {
 	}
 	t.Cleanup(func() { _ = meta.Close(context.Background()) })
 	return meta
+}
+
+// The helpers below call the operations and drop the change information.
+
+func tCreate(fs *FS, ctx context.Context, cred Cred, dir uint64, name string, mode uint32, exclusive bool) (Attr, bool, error) {
+	attr, created, _, err := fs.Create(ctx, cred, dir, name, mode, exclusive)
+	return attr, created, err
+}
+
+func tMkdir(fs *FS, ctx context.Context, cred Cred, dir uint64, name string, mode uint32) (Attr, error) {
+	attr, _, err := fs.Mkdir(ctx, cred, dir, name, mode)
+	return attr, err
+}
+
+func tSymlink(fs *FS, ctx context.Context, cred Cred, dir uint64, name, target string) (Attr, error) {
+	attr, _, err := fs.Symlink(ctx, cred, dir, name, target)
+	return attr, err
+}
+
+func tMknod(fs *FS, ctx context.Context, cred Cred, dir uint64, name string, typ FileType, mode uint32, rdev uint64) (Attr, error) {
+	attr, _, err := fs.Mknod(ctx, cred, dir, name, typ, mode, rdev)
+	return attr, err
+}
+
+func tLink(fs *FS, ctx context.Context, cred Cred, ino, dir uint64, name string) error {
+	_, err := fs.Link(ctx, cred, ino, dir, name)
+	return err
+}
+
+func tRemove(fs *FS, ctx context.Context, cred Cred, dir uint64, name string) error {
+	_, err := fs.Remove(ctx, cred, dir, name)
+	return err
+}
+
+func tRename(fs *FS, ctx context.Context, cred Cred, srcDir uint64, srcName string, dstDir uint64, dstName string) error {
+	_, _, err := fs.Rename(ctx, cred, srcDir, srcName, dstDir, dstName)
+	return err
 }

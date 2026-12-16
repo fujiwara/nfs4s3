@@ -22,6 +22,10 @@ import (
 const (
 	formatVersion = 1
 
+	// identitySize is the length of the identity of a file system: its
+	// numeric ID and the key of its file handles.
+	identitySize = 8 + 32
+
 	// inoBatch is how many inode numbers are reserved by one commit.
 	inoBatch = 1024
 
@@ -135,6 +139,10 @@ func Mkfs(ctx context.Context, meta metastore.Store, opts MkfsOptions) error {
 	var b metastore.Batch
 	b.Put(keyFormat, []byte{formatVersion})
 	b.Put(keyNextIno, binary.BigEndian.AppendUint64(nil, RootIno+1))
+	identity := make([]byte, identitySize)
+	// crypto/rand.Read never fails.
+	_, _ = rand.Read(identity)
+	b.Put(keyIdentity, identity)
 	b.Put(inodeKey(RootIno), root.encode())
 	return meta.Commit(ctx, &b)
 }
@@ -155,6 +163,9 @@ type FS struct {
 	meta metastore.Store
 	objs objstore.Store
 	opts Options
+
+	id      uint64
+	handles *HandleCodec
 
 	locks [lockStripes]sync.RWMutex
 
@@ -195,8 +206,21 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 	if len(v) != 1 || v[0] != formatVersion {
 		return nil, fmt.Errorf("vfs: unsupported format version %v", v)
 	}
+	identity, err := meta.Get(ctx, keyIdentity)
+	if err != nil {
+		return nil, err
+	}
+	if len(identity) != identitySize {
+		return nil, fmt.Errorf("%w: identity of the file system", ErrCorrupt)
+	}
+	id := binary.BigEndian.Uint64(identity)
+	handles, err := NewHandleCodec(id, identity[8:])
+	if err != nil {
+		return nil, err
+	}
 	fs := &FS{
 		meta: meta, objs: objs, opts: opts,
+		id: id, handles: handles,
 		bufs:     make(map[uint64]*fileBuf),
 		inoBatch: inoBatch, scanPageSize: scanPageSize,
 	}
@@ -216,6 +240,13 @@ func (fs *FS) Close(ctx context.Context) error {
 	fs.wg.Wait()
 	return fs.Sync(ctx)
 }
+
+// ID returns the numeric ID of the file system, which was chosen at random
+// when it was created.
+func (fs *FS) ID() uint64 { return fs.id }
+
+// Handles returns the codec of the file handles of the file system.
+func (fs *FS) Handles() *HandleCodec { return fs.handles }
 
 func (fs *FS) now() int64 {
 	return fs.opts.Now().UnixNano()

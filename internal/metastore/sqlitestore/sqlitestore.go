@@ -56,6 +56,11 @@ type Options struct {
 	// replica. The zero value uses the defaults.
 	Compaction Compaction
 
+	// OnFenced, if set, is called once, on a goroutine of its own, when
+	// the store finds that another writer has taken over. From then on
+	// every operation fails with ErrFenced.
+	OnFenced func()
+
 	// Logger receives the logs of the store and of Litestream. Nil
 	// discards them.
 	Logger *slog.Logger
@@ -135,7 +140,8 @@ type Store struct {
 	mu     sync.RWMutex
 	closed bool
 
-	fenced atomic.Bool
+	fenced   atomic.Bool
+	onFenced func()
 
 	requests chan *commitRequest
 	done     chan struct{}
@@ -182,6 +188,7 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 	s := &Store{
 		logger:      opts.Logger,
 		objectStore: opts.ObjectStore,
+		onFenced:    opts.OnFenced,
 		headKey:     headKey(opts.Prefix),
 		requests:    make(chan *commitRequest, maxGroupSize),
 		done:        make(chan struct{}),
@@ -328,7 +335,7 @@ func (s *Store) replicate(ctx context.Context) error {
 	err := s.lsdb.SyncAndWait(ctx)
 	if errors.Is(err, objstore.ErrPreconditionFailed) {
 		// Something else wrote into the directory of this generation.
-		s.fenced.Store(true)
+		s.markFenced()
 		return fmt.Errorf("%w: %w", metastore.ErrFenced, err)
 	}
 	if err != nil {
@@ -350,6 +357,16 @@ func (s *Store) sync(ctx context.Context) error {
 	return s.checkHead(ctx)
 }
 
+// markFenced records that another writer has taken over, and tells the
+// owner of the store the first time.
+func (s *Store) markFenced() {
+	if s.fenced.CompareAndSwap(false, true) && s.onFenced != nil {
+		// The owner may close the store in response, which waits for
+		// the goroutine this runs on.
+		go s.onFenced()
+	}
+}
+
 // checkHead reports ErrFenced when another writer has replaced the head.
 func (s *Store) checkHead(ctx context.Context) error {
 	info, err := s.objectStore.Head(ctx, s.headKey)
@@ -357,7 +374,7 @@ func (s *Store) checkHead(ctx context.Context) error {
 		return fmt.Errorf("sqlitestore: check head: %w", err)
 	}
 	if info.ETag != s.headETag {
-		s.fenced.Store(true)
+		s.markFenced()
 		return fmt.Errorf("%w: the head was replaced", metastore.ErrFenced)
 	}
 	return nil

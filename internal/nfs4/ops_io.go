@@ -1,0 +1,400 @@
+package nfs4
+
+import (
+	"errors"
+
+	"github.com/fujiwara/nfs4s3/internal/vfs"
+)
+
+// checkStateid checks that a stateid lets the client read or write a file.
+// The special stateids always do: permissions are checked by the VFS in any
+// case, and share reservations are not enforced.
+func (c *compound) checkStateid(id stateid, ino uint64, access uint32) uint32 {
+	if id == currentStateid {
+		if !c.hasStateid {
+			return ErrBadStateid
+		}
+		id = c.stateid
+	}
+	if id.special() {
+		return OK
+	}
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+	o, st := c.state.lookupOpen(c.client, id)
+	if st != OK {
+		return st
+	}
+	if o.ino != ino {
+		return ErrBadStateid
+	}
+	// An open for writing may also read: clients read to fill in the
+	// rest of a block they write partially.
+	if access == shareAccessWrite && o.access&shareAccessWrite == 0 {
+		return ErrOpenmode
+	}
+	return OK
+}
+
+func (c *compound) opOpen() uint32 {
+	d := c.d
+	d.Uint32() // seqid, unused with sessions
+	access := d.Uint32()
+	deny := d.Uint32()
+	d.Uint64() // client ID of the owner, which the session implies
+	owner := string(d.Opaque(maxOpaque))
+	openType := d.Uint32()
+	var (
+		createMode uint32
+		attrs      newAttrs
+		attrStatus = OK
+		verf       verifier
+	)
+	switch openType {
+	case openNoCreate:
+	case openCreate:
+		createMode = d.Uint32()
+		switch createMode {
+		case createUnchecked, createGuarded:
+			attrs, attrStatus = decodeFattr(d)
+		case createExclusive:
+			verf = decodeVerifier(d)
+		case createExclusive1:
+			verf = decodeVerifier(d)
+			attrs, attrStatus = decodeFattr(d)
+		default:
+			d.Fail()
+		}
+	default:
+		d.Fail()
+	}
+	if d.Err() != nil {
+		return ErrBadxdr
+	}
+	claim := d.Uint32()
+	var name string
+	nameStatus := OK
+	switch claim {
+	case claimNull:
+		name, nameStatus = c.decodeName()
+	case claimFH, claimDelegPrevFH:
+	case claimPrevious:
+		d.Uint32()
+	case claimDelegateCur:
+		decodeStateid(d)
+		d.Opaque(maxNameBytes)
+	case claimDelegatePrev:
+		d.Opaque(maxNameBytes)
+	case claimDelegCurFH:
+		decodeStateid(d)
+	default:
+		d.Fail()
+	}
+	if d.Err() != nil {
+		return ErrBadxdr
+	}
+	if !c.fh.set {
+		return ErrNofilehandle
+	}
+	const wantBits = shareAccessWantMask | 0x30000
+	share := access &^ wantBits
+	if share == 0 || share > shareAccessBoth || deny > shareAccessBoth {
+		return ErrInval
+	}
+	switch claim {
+	case claimNull, claimFH:
+	case claimPrevious:
+		// Opens are not kept across a restart, so there is never
+		// anything to reclaim.
+		return ErrNoGrace
+	default:
+		// Claims of delegations, which the server never grants.
+		return ErrNotsupp
+	}
+	if attrStatus != OK {
+		return attrStatus
+	}
+
+	var (
+		a       vfs.Attr
+		cinfo   vfs.ChangeInfo
+		created bool
+		attrset bitmap
+		err     error
+	)
+	dir := c.fh.ino
+	switch {
+	case claim == claimFH:
+		if openType == openCreate {
+			return ErrInval
+		}
+		a, err = c.fs.GetAttr(c.ctx, c.fh.ino)
+	case nameStatus != OK:
+		return nameStatus
+	case openType == openNoCreate:
+		var da vfs.Attr
+		if da, err = c.fs.GetAttr(c.ctx, dir); err != nil {
+			break
+		}
+		cinfo = vfs.ChangeInfo{Before: da.Change, After: da.Change}
+		a, err = c.fs.Lookup(c.ctx, c.cred, dir, name)
+	default:
+		var mode uint32
+		if attrs.Mode != nil {
+			mode = *attrs.Mode
+		}
+		exclusive := createMode != createUnchecked
+		a, created, cinfo, err = c.fs.Create(c.ctx, c.cred, dir, name, mode, exclusive)
+		byVerifier := createMode == createExclusive || createMode == createExclusive1
+		switch {
+		case err == nil && created:
+			if byVerifier {
+				c.state.mu.Lock()
+				c.state.rememberExclCreate(dir, name, verf, a.Ino)
+				c.state.mu.Unlock()
+			}
+			if st := c.applyAttrs(a.Ino, &attrs); st != OK {
+				return st
+			}
+			attrset = attrs.set
+		case errors.Is(err, vfs.ErrExist) && byVerifier:
+			// A retry of an exclusive create that already
+			// succeeded finds its own file.
+			c.state.mu.Lock()
+			prev, ok := c.state.exclCreates[exclKey{dir, name}]
+			c.state.mu.Unlock()
+			if !ok || prev.verifier != verf {
+				break
+			}
+			existing, lerr := c.fs.Lookup(c.ctx, c.cred, dir, name)
+			if lerr != nil || existing.Ino != prev.ino {
+				break
+			}
+			a, err = existing, nil
+			created = true
+			attrset = attrs.set
+			if da, derr := c.fs.GetAttr(c.ctx, dir); derr == nil {
+				cinfo = vfs.ChangeInfo{Before: da.Change, After: da.Change}
+			}
+		}
+	}
+	if errors.Is(err, vfs.ErrNotDir) && claim == claimNull {
+		return c.notDir(dir)
+	}
+	if err != nil {
+		return c.status(err)
+	}
+	switch a.Type {
+	case vfs.TypeRegular:
+	case vfs.TypeDirectory:
+		return ErrIsdir
+	case vfs.TypeSymlink:
+		return ErrSymlink
+	default:
+		return ErrWrongType
+	}
+	if !created {
+		// The creator of a file may open it whatever its mode, also
+		// when it asks again; anyone else needs the permissions for
+		// what they ask.
+		var need uint32
+		if share&shareAccessRead != 0 {
+			need |= vfs.AccessRead
+		}
+		if share&shareAccessWrite != 0 {
+			need |= vfs.AccessWrite
+		}
+		perm, err := c.fs.Access(c.ctx, c.cred, a.Ino, need)
+		if err != nil {
+			return c.status(err)
+		}
+		if perm != need {
+			return ErrAccess
+		}
+		if openType == openCreate && createMode == createUnchecked && attrs.Size != nil && *attrs.Size == 0 {
+			// O_TRUNC on an existing file.
+			if _, err := c.fs.SetAttr(c.ctx, c.cred, a.Ino, vfs.SetAttr{Size: attrs.Size}); err != nil {
+				return c.status(err)
+			}
+			attrset = newBitmap(attrSize)
+		}
+	}
+
+	c.state.mu.Lock()
+	id := c.state.open(c.client, owner, a.Ino, share, deny).id
+	c.state.mu.Unlock()
+	c.setFH(&a)
+	c.stateid, c.hasStateid = id, true
+
+	e := c.e
+	encodeStateid(e, id)
+	encodeChangeInfo(e, cinfo)
+	e.Uint32(openResultLocktypePosix)
+	encodeBitmap(e, attrset)
+	// The server grants no delegations. A client that said what it
+	// wants is told why it gets none.
+	switch want := access & shareAccessWantMask; want {
+	case 0:
+		e.Uint32(openDelegateNone)
+	case shareAccessWantNoDeleg:
+		e.Uint32(openDelegateNoneExt)
+		e.Uint32(whyNoDelegNotWanted)
+	default:
+		e.Uint32(openDelegateNoneExt)
+		e.Uint32(whyNoDelegResource)
+		e.Bool(false) // the server will not signal when one is available
+	}
+	return OK
+}
+
+// lookupStateid finds the open state of a stateid on the current file.
+// The caller holds the lock of the state table.
+func (c *compound) lookupStateid(id stateid) (*openState, uint32) {
+	if id == currentStateid && c.hasStateid {
+		id = c.stateid
+	}
+	o, st := c.state.lookupOpen(c.client, id)
+	if st != OK {
+		return nil, st
+	}
+	if o.ino != c.fh.ino {
+		return nil, ErrBadStateid
+	}
+	return o, OK
+}
+
+func (c *compound) opOpenDowngrade() uint32 {
+	id := decodeStateid(c.d)
+	c.d.Uint32() // seqid
+	access := c.d.Uint32() &^ (shareAccessWantMask | 0x30000)
+	deny := c.d.Uint32()
+	if c.d.Err() != nil {
+		return ErrBadxdr
+	}
+	if !c.fh.set {
+		return ErrNofilehandle
+	}
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+	o, st := c.lookupStateid(id)
+	if st != OK {
+		return st
+	}
+	// The new access must be some of what the open has.
+	if access == 0 || access&^o.access != 0 || deny&^o.deny != 0 {
+		return ErrInval
+	}
+	o.access, o.deny = access, deny
+	o.id.seqid++
+	c.stateid, c.hasStateid = o.id, true
+	encodeStateid(c.e, o.id)
+	return OK
+}
+
+func (c *compound) opClose() uint32 {
+	c.d.Uint32() // seqid
+	id := decodeStateid(c.d)
+	if c.d.Err() != nil {
+		return ErrBadxdr
+	}
+	if !c.fh.set {
+		return ErrNofilehandle
+	}
+	c.state.mu.Lock()
+	defer c.state.mu.Unlock()
+	o, st := c.lookupStateid(id)
+	if st != OK {
+		return st
+	}
+	c.state.removeOpen(o)
+	c.hasStateid = false
+	encodeStateid(c.e, closedStateid)
+	return OK
+}
+
+func (c *compound) opRead() uint32 {
+	id := decodeStateid(c.d)
+	offset := c.d.Uint64()
+	count := c.d.Uint32()
+	if c.d.Err() != nil {
+		return ErrBadxdr
+	}
+	if !c.fh.set {
+		return ErrNofilehandle
+	}
+	if st := c.checkStateid(id, c.fh.ino, shareAccessRead); st != OK {
+		return st
+	}
+	if offset > vfs.MaxFileSize {
+		// Beyond any file: nothing to read.
+		c.e.Bool(true)
+		c.e.Uint32(0)
+		return OK
+	}
+	data, eof, err := c.fs.Read(c.ctx, c.cred, c.fh.ino, offset, int(min(count, c.cfg.MaxRead)))
+	if err != nil {
+		return c.status(err)
+	}
+	c.e.Bool(eof)
+	c.e.Opaque(data)
+	return OK
+}
+
+func (c *compound) opWrite() uint32 {
+	id := decodeStateid(c.d)
+	offset := c.d.Uint64()
+	stable := c.d.Uint32()
+	data := c.d.Opaque(int(c.cfg.MaxWrite))
+	if c.d.Err() != nil {
+		return ErrBadxdr
+	}
+	if !c.fh.set {
+		return ErrNofilehandle
+	}
+	if stable > fileSync4 {
+		return ErrInval
+	}
+	if st := c.checkStateid(id, c.fh.ino, shareAccessWrite); st != OK {
+		return st
+	}
+	sync := stable != unstable4
+	if err := c.fs.Write(c.ctx, c.cred, c.fh.ino, offset, data, sync); err != nil {
+		return c.status(err)
+	}
+	c.e.Uint32(uint32(len(data)))
+	if sync {
+		// A synchronous write persists data and metadata together.
+		c.e.Uint32(fileSync4)
+	} else {
+		c.e.Uint32(unstable4)
+	}
+	c.e.Fixed(c.writeVerifier[:])
+	return OK
+}
+
+func (c *compound) opCommit() uint32 {
+	c.d.Uint64() // offset and count: the whole file is committed
+	c.d.Uint32()
+	if c.d.Err() != nil {
+		return ErrBadxdr
+	}
+	if !c.fh.set {
+		return ErrNofilehandle
+	}
+	a, err := c.fs.GetAttr(c.ctx, c.fh.ino)
+	if err != nil {
+		return c.status(err)
+	}
+	switch a.Type {
+	case vfs.TypeRegular:
+	case vfs.TypeDirectory:
+		return ErrIsdir
+	default:
+		return ErrWrongType
+	}
+	if err := c.fs.Commit(c.ctx, c.fh.ino); err != nil {
+		return c.status(err)
+	}
+	c.e.Fixed(c.writeVerifier[:])
+	return OK
+}

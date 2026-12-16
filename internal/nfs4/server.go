@@ -1,0 +1,416 @@
+// Package nfs4 implements an NFS version 4.1 server (RFC 8881) on the VFS.
+package nfs4
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/fujiwara/nfs4s3/internal/metastore"
+	"github.com/fujiwara/nfs4s3/internal/rpc"
+	"github.com/fujiwara/nfs4s3/internal/vfs"
+	"github.com/fujiwara/nfs4s3/internal/xdr"
+)
+
+// Config configures a Server. Zero fields take the defaults.
+type Config struct {
+	// MaxRead and MaxWrite are the largest READ and WRITE, in bytes.
+	// Default 1 MiB.
+	MaxRead  uint32
+	MaxWrite uint32
+	// Slots is the number of requests a session may have in progress.
+	// Default 64.
+	Slots uint32
+	// LeaseTime is the lease time announced to clients. Default 90
+	// seconds.
+	LeaseTime time.Duration
+	// OnFenced, if set, is called once when the metadata store reports
+	// that another server has taken over the file system.
+	OnFenced func(error)
+	// Logger receives errors, and at the debug level every operation.
+	Logger *slog.Logger
+	// Now is the clock. Default time.Now.
+	Now func() time.Time
+}
+
+const (
+	maxOperations = 64
+	// requestOverhead is the room a request or reply needs besides the
+	// data of a READ or WRITE.
+	requestOverhead = 64 << 10
+)
+
+// Server is an NFSv4.1 server for one file system.
+type Server struct {
+	fs    *vfs.FS
+	cfg   Config
+	log   *slog.Logger
+	state *stateTable
+
+	// writeVerifier changes with every start of the server, which tells
+	// clients that unstable writes they did not commit may be lost.
+	writeVerifier verifier
+	// owner identifies the server to clients. It is the same for every
+	// instance that serves the file system.
+	owner string
+
+	fenced sync.Once
+}
+
+// NewServer returns a server for a file system.
+func NewServer(fs *vfs.FS, cfg Config) *Server {
+	if cfg.MaxRead == 0 {
+		cfg.MaxRead = 1 << 20
+	}
+	if cfg.MaxWrite == 0 {
+		cfg.MaxWrite = 1 << 20
+	}
+	if cfg.Slots == 0 {
+		cfg.Slots = 64
+	}
+	if cfg.LeaseTime == 0 {
+		cfg.LeaseTime = 90 * time.Second
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	s := &Server{
+		fs:    fs,
+		cfg:   cfg,
+		log:   cfg.Logger,
+		state: newStateTable(cfg.Now()),
+		owner: fmt.Sprintf("nfs4s3-%016x", fs.ID()),
+	}
+	// crypto/rand.Read never fails.
+	_, _ = rand.Read(s.writeVerifier[:])
+	return s
+}
+
+// Serve serves NFS on a listener until the context is done.
+func (s *Server) Serve(ctx context.Context, l net.Listener) error {
+	srv := &rpc.Server{
+		Program:       Program,
+		Version:       Version,
+		Handler:       s.Handle,
+		MaxRecordSize: int(s.maxRequestSize()),
+		MaxConcurrent: int(s.cfg.Slots),
+		Logger:        s.log,
+	}
+	return srv.Serve(ctx, l)
+}
+
+func (s *Server) maxRequestSize() uint32 {
+	return s.cfg.MaxWrite + requestOverhead
+}
+
+func (s *Server) maxResponseSize() uint32 {
+	return s.cfg.MaxRead + requestOverhead
+}
+
+// Handle executes an RPC call of the NFS program.
+func (s *Server) Handle(ctx context.Context, call *rpc.Call) ([]byte, rpc.AcceptStat) {
+	switch call.Procedure {
+	case procNull:
+		return nil, rpc.Success
+	case procCompound:
+		return s.compound(ctx, call)
+	}
+	return nil, rpc.ProcUnavail
+}
+
+// fileHandle is a decoded file handle.
+type fileHandle struct {
+	ino        uint64
+	generation uint32
+	set        bool
+}
+
+// compound is the state of one COMPOUND request.
+type compound struct {
+	*Server
+	ctx  context.Context
+	cred vfs.Cred
+	d    *xdr.Decoder
+	e    *xdr.Encoder
+
+	fh      fileHandle
+	savedFH fileHandle
+	// stateid is the current stateid: the one the last OPEN returned.
+	stateid    stateid
+	hasStateid bool
+
+	ops     int // number of operations in the request
+	index   int // of the operation being executed
+	session *session
+	client  *client
+	slot    *slot
+	// cacheReply is whether the client asked for the reply to be kept
+	// for a retry.
+	cacheReply bool
+	// secondOp is the operation after SEQUENCE, 0 if there is none.
+	secondOp uint32
+	// sequenceEnd is where the result of SEQUENCE ends in the reply.
+	sequenceEnd int
+	// replay is the cached reply of a request that was sent again.
+	replay   []byte
+	replayed bool
+}
+
+func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.AcceptStat) {
+	d := xdr.NewDecoder(call.Args)
+	tag := d.Opaque(maxOpaque)
+	minor := d.Uint32()
+	ops := d.Count(4)
+	if d.Err() != nil {
+		return nil, rpc.GarbageArgs
+	}
+	c := &compound{Server: s, ctx: ctx, d: d, e: xdr.NewEncoder(make([]byte, 0, 512)), ops: ops}
+	switch call.Cred.Flavor {
+	case rpc.AuthSys:
+		c.cred = vfs.Cred{UID: call.Cred.UID, GID: call.Cred.GID, Groups: call.Cred.GIDs}
+	default:
+		c.cred = vfs.Cred{UID: nobody, GID: nobody}
+	}
+	e := c.e
+	e.Uint32(OK)
+	e.Opaque(tag)
+	countAt := e.Len()
+	e.Uint32(0)
+	if minor != 1 {
+		e.SetUint32(0, ErrMinorVersMismatch)
+		return e.Bytes(), rpc.Success
+	}
+
+	status := OK
+	done := 0
+	var names []string
+	for c.index = 0; c.index < ops && status == OK; c.index++ {
+		op := d.Uint32()
+		if d.Err() != nil {
+			// The request ends in the middle of the operations it
+			// announced.
+			if done == 0 {
+				return nil, rpc.GarbageArgs
+			}
+			status = ErrBadxdr
+			e.Uint32(opIllegal)
+			e.Uint32(status)
+			done++
+			break
+		}
+		handler, known := handlers[op]
+		resultOp := op
+		if !known && (op < opFirst || op > opLast) {
+			resultOp = opIllegal
+		}
+		e.Uint32(resultOp)
+		statusAt := e.Len()
+		e.Uint32(OK)
+		switch {
+		case resultOp == opIllegal:
+			status = ErrOpIllegal
+		case !known:
+			status = ErrNotsupp
+		default:
+			if status = c.checkPosition(op); status == OK {
+				status = handler(c)
+			}
+		}
+		if status == OK && d.Err() != nil {
+			status = ErrBadxdr
+		}
+		if status != OK {
+			e.Truncate(statusAt + 4)
+			if op == opSetattr {
+				// SETATTR reports the attributes it set even when
+				// it fails: none.
+				e.Uint32(0)
+			}
+			e.SetUint32(statusAt, status)
+		}
+		done++
+		if s.log.Enabled(ctx, slog.LevelDebug) {
+			name := opNames[resultOp]
+			if name == "" {
+				name = fmt.Sprint(op)
+			}
+			if status != OK {
+				name += fmt.Sprintf("=%d", status)
+			}
+			names = append(names, name)
+		}
+		if op == opSequence && status != OK && c.replayed {
+			// The cached reply of a retried request replaces
+			// everything.
+			return c.replay, rpc.Success
+		}
+	}
+	e.SetUint32(0, status)
+	e.SetUint32(countAt, uint32(done))
+	if names != nil {
+		s.log.Debug("COMPOUND", "uid", c.cred.UID, "ops", names)
+	}
+	reply := e.Bytes()
+	c.finishSlot(reply, countAt)
+	return reply, rpc.Success
+}
+
+// nobody is the user and group of requests without credentials.
+const nobody = 65534
+
+// checkPosition enforces where SEQUENCE and the operations that create and
+// destroy sessions may appear in a COMPOUND.
+func (c *compound) checkPosition(op uint32) uint32 {
+	if c.index == 0 {
+		switch op {
+		case opSequence:
+			return OK
+		case opExchangeID, opCreateSession, opDestroySession, opBindConnToSession, opDestroyClientid:
+			if c.ops > 1 {
+				return ErrNotOnlyOp
+			}
+			return OK
+		}
+		return ErrOpNotInSession
+	}
+	switch op {
+	case opSequence:
+		return ErrSequencePos
+	case opBindConnToSession:
+		return ErrNotOnlyOp
+	case opDestroySession:
+		if c.index != c.ops-1 {
+			return ErrNotOnlyOp
+		}
+	}
+	if c.index == 1 {
+		c.secondOp = op
+	}
+	return OK
+}
+
+// finishSlot records the reply in the slot of the request, for the case
+// that the client sends the request again.
+func (c *compound) finishSlot(reply []byte, countAt int) {
+	if c.slot == nil {
+		return
+	}
+	cached := reply
+	if !c.cacheReply && c.ops > 1 {
+		// The client does not need this reply again. Keep only the
+		// result of SEQUENCE, followed by an error for the next
+		// operation, which is what a retry gets.
+		e := xdr.NewEncoder(make([]byte, 0, c.sequenceEnd+8))
+		e.Raw(reply[:c.sequenceEnd])
+		e.Uint32(c.secondOp)
+		e.Uint32(ErrRetryUncachedRep)
+		e.SetUint32(0, ErrRetryUncachedRep)
+		e.SetUint32(countAt, 2)
+		cached = e.Bytes()
+	}
+	c.state.mu.Lock()
+	c.slot.reply = cached
+	c.slot.busy = false
+	c.state.mu.Unlock()
+}
+
+// status maps an error of the VFS to an NFS status.
+func (c *compound) status(err error) uint32 {
+	switch {
+	case err == nil:
+		return OK
+	case errors.Is(err, vfs.ErrNotExist):
+		return ErrNoent
+	case errors.Is(err, vfs.ErrExist):
+		return ErrExist
+	case errors.Is(err, vfs.ErrNotDir):
+		return ErrNotdir
+	case errors.Is(err, vfs.ErrIsDir):
+		return ErrIsdir
+	case errors.Is(err, vfs.ErrNotEmpty):
+		return ErrNotempty
+	case errors.Is(err, vfs.ErrAccess):
+		return ErrAccess
+	case errors.Is(err, vfs.ErrPerm):
+		return ErrPerm
+	case errors.Is(err, vfs.ErrInvalid):
+		return ErrInval
+	case errors.Is(err, vfs.ErrNameTooLong):
+		return ErrNametoolong
+	case errors.Is(err, vfs.ErrTooManyLink):
+		return ErrMlink
+	case errors.Is(err, vfs.ErrFileTooBig):
+		return ErrFbig
+	case errors.Is(err, vfs.ErrStale):
+		return ErrStale
+	case errors.Is(err, vfs.ErrBadHandle):
+		return ErrBadhandle
+	case errors.Is(err, vfs.ErrNotSymlink):
+		return ErrWrongType
+	case errors.Is(err, vfs.ErrBadCookie):
+		return ErrBadCookie
+	case errors.Is(err, metastore.ErrFenced):
+		c.fenced.Do(func() {
+			c.log.Error("the metadata store is fenced: another server has taken over the file system")
+			if c.cfg.OnFenced != nil {
+				c.cfg.OnFenced(err)
+			}
+		})
+		return ErrServerfault
+	case c.ctx.Err() != nil:
+		// The server is shutting down or the client is gone.
+		return ErrDelay
+	}
+	c.log.Error("operation failed", "error", err)
+	return ErrIO
+}
+
+// handlers are the operations the server implements.
+var handlers map[uint32]func(*compound) uint32
+
+func init() {
+	handlers = map[uint32]func(*compound) uint32{
+		opExchangeID:        (*compound).opExchangeID,
+		opCreateSession:     (*compound).opCreateSession,
+		opDestroySession:    (*compound).opDestroySession,
+		opDestroyClientid:   (*compound).opDestroyClientid,
+		opBindConnToSession: (*compound).opBindConnToSession,
+		opSequence:          (*compound).opSequence,
+		opReclaimComplete:   (*compound).opReclaimComplete,
+
+		opPutrootfh:     (*compound).opPutrootfh,
+		opPutfh:         (*compound).opPutfh,
+		opGetfh:         (*compound).opGetfh,
+		opSavefh:        (*compound).opSavefh,
+		opRestorefh:     (*compound).opRestorefh,
+		opLookup:        (*compound).opLookup,
+		opLookupp:       (*compound).opLookupp,
+		opGetattr:       (*compound).opGetattr,
+		opAccess:        (*compound).opAccess,
+		opSecinfo:       (*compound).opSecinfo,
+		opSecinfoNoName: (*compound).opSecinfoNoName,
+
+		opCreate:   (*compound).opCreate,
+		opRemove:   (*compound).opRemove,
+		opRename:   (*compound).opRename,
+		opLink:     (*compound).opLink,
+		opReaddir:  (*compound).opReaddir,
+		opReadlink: (*compound).opReadlink,
+		opSetattr:  (*compound).opSetattr,
+
+		opOpen:          (*compound).opOpen,
+		opOpenDowngrade: (*compound).opOpenDowngrade,
+		opClose:         (*compound).opClose,
+		opRead:          (*compound).opRead,
+		opWrite:         (*compound).opWrite,
+		opCommit:        (*compound).opCommit,
+	}
+}

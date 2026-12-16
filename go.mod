@@ -3,6 +3,7 @@ module github.com/fujiwara/nfs4s3
 go 1.26.0
 
 require (
+	github.com/alecthomas/kong v1.17.0
 	github.com/aws/aws-sdk-go-v2 v1.51.0
 	github.com/aws/aws-sdk-go-v2/config v1.34.1
 	github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager v0.6.8

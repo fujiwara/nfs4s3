@@ -111,46 +111,46 @@ func (fs *FS) ReadLink(ctx context.Context, ino uint64) (string, error) {
 // Create creates a regular file. When the name already exists, it fails with
 // ErrExist if exclusive is set, and otherwise returns the attributes of the
 // existing entry with created false, whatever its type.
-func (fs *FS) Create(ctx context.Context, cred Cred, dir uint64, name string, mode uint32, exclusive bool) (attr Attr, created bool, err error) {
+func (fs *FS) Create(ctx context.Context, cred Cred, dir uint64, name string, mode uint32, exclusive bool) (attr Attr, created bool, cinfo ChangeInfo, err error) {
 	return fs.create(ctx, cred, dir, name, &inode{Type: TypeRegular, Mode: mode}, exclusive)
 }
 
 // Mkdir creates a directory.
-func (fs *FS) Mkdir(ctx context.Context, cred Cred, dir uint64, name string, mode uint32) (Attr, error) {
-	attr, _, err := fs.create(ctx, cred, dir, name, &inode{Type: TypeDirectory, Mode: mode}, true)
-	return attr, err
+func (fs *FS) Mkdir(ctx context.Context, cred Cred, dir uint64, name string, mode uint32) (Attr, ChangeInfo, error) {
+	attr, _, cinfo, err := fs.create(ctx, cred, dir, name, &inode{Type: TypeDirectory, Mode: mode}, true)
+	return attr, cinfo, err
 }
 
 // Symlink creates a symbolic link to target.
-func (fs *FS) Symlink(ctx context.Context, cred Cred, dir uint64, name, target string) (Attr, error) {
+func (fs *FS) Symlink(ctx context.Context, cred Cred, dir uint64, name, target string) (Attr, ChangeInfo, error) {
 	if target == "" {
-		return Attr{}, ErrInvalid
+		return Attr{}, ChangeInfo{}, ErrInvalid
 	}
 	n := &inode{Type: TypeSymlink, Mode: 0o777, Target: target, Size: uint64(len(target))}
-	attr, _, err := fs.create(ctx, cred, dir, name, n, true)
-	return attr, err
+	attr, _, cinfo, err := fs.create(ctx, cred, dir, name, n, true)
+	return attr, cinfo, err
 }
 
 // Mknod creates a FIFO, a socket or a device file.
-func (fs *FS) Mknod(ctx context.Context, cred Cred, dir uint64, name string, typ FileType, mode uint32, rdev uint64) (Attr, error) {
+func (fs *FS) Mknod(ctx context.Context, cred Cred, dir uint64, name string, typ FileType, mode uint32, rdev uint64) (Attr, ChangeInfo, error) {
 	switch typ {
 	case TypeFIFO, TypeSocket, TypeCharDevice, TypeBlockDevice:
 	default:
-		return Attr{}, ErrInvalid
+		return Attr{}, ChangeInfo{}, ErrInvalid
 	}
-	attr, _, err := fs.create(ctx, cred, dir, name, &inode{Type: typ, Mode: mode, Rdev: rdev}, true)
-	return attr, err
+	attr, _, cinfo, err := fs.create(ctx, cred, dir, name, &inode{Type: typ, Mode: mode, Rdev: rdev}, true)
+	return attr, cinfo, err
 }
 
-func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n *inode, exclusive bool) (Attr, bool, error) {
+func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n *inode, exclusive bool) (Attr, bool, ChangeInfo, error) {
 	cred = fs.squash(cred)
 	if err := validName(name); err != nil {
-		return Attr{}, false, err
+		return Attr{}, false, ChangeInfo{}, err
 	}
 	// Reserve the number before taking the lock: it may need a commit.
 	ino, err := fs.allocIno(ctx)
 	if err != nil {
-		return Attr{}, false, err
+		return Attr{}, false, ChangeInfo{}, err
 	}
 
 	unlock := fs.lock(dir, ino)
@@ -162,25 +162,25 @@ func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n 
 	}()
 	d, err := fs.getDir(ctx, dir)
 	if err != nil {
-		return Attr{}, false, err
+		return Attr{}, false, ChangeInfo{}, err
 	}
 	// Search permission is needed to find out whether the name exists.
 	if err := checkAccess(cred, d, AccessExecute); err != nil {
-		return Attr{}, false, err
+		return Attr{}, false, ChangeInfo{}, err
 	}
 	if de, found, err := fs.getDirent(ctx, dir, name); err != nil {
-		return Attr{}, false, err
+		return Attr{}, false, ChangeInfo{}, err
 	} else if found {
 		if exclusive {
-			return Attr{}, false, ErrExist
+			return Attr{}, false, ChangeInfo{}, ErrExist
 		}
 		unlock()
 		locked = false
 		attr, err := fs.GetAttr(ctx, de.Ino)
-		return attr, false, err
+		return attr, false, ChangeInfo{Before: d.Change, After: d.Change}, err
 	}
 	if err := checkAccess(cred, d, AccessWrite); err != nil {
-		return Attr{}, false, err
+		return Attr{}, false, ChangeInfo{}, err
 	}
 
 	now := fs.now()
@@ -205,62 +205,69 @@ func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n 
 	}
 	if n.Type == TypeDirectory {
 		if d.Nlink >= MaxLinks {
-			return Attr{}, false, ErrTooManyLink
+			return Attr{}, false, ChangeInfo{}, ErrTooManyLink
 		}
 		n.Nlink = 2
 		n.Parent = dir
 		d.Nlink++
 	}
+	cinfo := ChangeInfo{Before: d.Change}
 	fs.touchModified(d)
+	cinfo.After = d.Change
 
 	var b metastore.Batch
 	putInode(&b, n)
 	putInode(&b, d)
 	b.Put(direntKey(dir, name), dirent{Ino: ino, Type: n.Type}.encode())
 	if err := fs.meta.Commit(ctx, &b); err != nil {
-		return Attr{}, false, err
+		return Attr{}, false, ChangeInfo{}, err
 	}
-	return n.attr(), true, nil
+	return n.attr(), true, cinfo, nil
 }
 
 // Link adds the entry name in a directory for an existing inode.
-func (fs *FS) Link(ctx context.Context, cred Cred, ino, dir uint64, name string) error {
+func (fs *FS) Link(ctx context.Context, cred Cred, ino, dir uint64, name string) (ChangeInfo, error) {
 	cred = fs.squash(cred)
 	if err := validName(name); err != nil {
-		return err
+		return ChangeInfo{}, err
 	}
 	defer fs.lock(ino, dir)()
 	d, err := fs.getDir(ctx, dir)
 	if err != nil {
-		return err
+		return ChangeInfo{}, err
 	}
 	n, err := fs.getInode(ctx, ino)
 	if err != nil {
-		return err
+		return ChangeInfo{}, err
 	}
 	if n.Type == TypeDirectory {
-		return ErrPerm
+		return ChangeInfo{}, ErrPerm
 	}
 	if err := checkAccess(cred, d, AccessWrite|AccessExecute); err != nil {
-		return err
+		return ChangeInfo{}, err
 	}
 	if _, found, err := fs.getDirent(ctx, dir, name); err != nil {
-		return err
+		return ChangeInfo{}, err
 	} else if found {
-		return ErrExist
+		return ChangeInfo{}, ErrExist
 	}
 	if n.Nlink >= MaxLinks {
-		return ErrTooManyLink
+		return ChangeInfo{}, ErrTooManyLink
 	}
 	n.Nlink++
 	fs.touch(n)
+	cinfo := ChangeInfo{Before: d.Change}
 	fs.touchModified(d)
+	cinfo.After = d.Change
 
 	var b metastore.Batch
 	putInode(&b, n)
 	putInode(&b, d)
 	b.Put(direntKey(dir, name), dirent{Ino: ino, Type: n.Type}.encode())
-	return fs.meta.Commit(ctx, &b)
+	if err := fs.meta.Commit(ctx, &b); err != nil {
+		return ChangeInfo{}, err
+	}
+	return cinfo, nil
 }
 
 // lockEntries looks up the given entries and locks their directories and the
@@ -322,45 +329,50 @@ func (fs *FS) lockEntries(ctx context.Context, refs ...entryRef) ([]lockedEntry,
 
 // Remove removes the entry name from a directory. The entry may be a file or
 // an empty directory.
-func (fs *FS) Remove(ctx context.Context, cred Cred, dir uint64, name string) error {
+func (fs *FS) Remove(ctx context.Context, cred Cred, dir uint64, name string) (ChangeInfo, error) {
 	cred = fs.squash(cred)
 	if err := validName(name); err != nil {
-		return err
+		return ChangeInfo{}, err
 	}
 	entries, unlock, err := fs.lockEntries(ctx, entryRef{dir, name})
 	if err != nil {
-		return err
+		return ChangeInfo{}, err
 	}
 	defer unlock()
 	d, err := fs.getDir(ctx, dir)
 	if err != nil {
-		return err
+		return ChangeInfo{}, err
 	}
 	if err := checkAccess(cred, d, AccessExecute); err != nil {
-		return err
+		return ChangeInfo{}, err
 	}
 	if !entries[0].found {
-		return ErrNotExist
+		return ChangeInfo{}, ErrNotExist
 	}
 	if err := checkAccess(cred, d, AccessWrite); err != nil {
-		return err
+		return ChangeInfo{}, err
 	}
 	n, err := fs.getInode(ctx, entries[0].Ino)
 	if err != nil {
-		return err
+		return ChangeInfo{}, err
 	}
 	if err := checkSticky(cred, d, n); err != nil {
-		return err
+		return ChangeInfo{}, err
 	}
 
 	var b metastore.Batch
 	b.Delete(direntKey(dir, name))
 	if err := fs.unlink(ctx, &b, d, n); err != nil {
-		return err
+		return ChangeInfo{}, err
 	}
+	cinfo := ChangeInfo{Before: d.Change}
 	fs.touchModified(d)
+	cinfo.After = d.Change
 	putInode(&b, d)
-	return fs.meta.Commit(ctx, &b)
+	if err := fs.meta.Commit(ctx, &b); err != nil {
+		return ChangeInfo{}, err
+	}
+	return cinfo, nil
 }
 
 // unlink adds to the batch what dropping one link to n from the directory d
@@ -400,13 +412,13 @@ func (fs *FS) isEmptyDir(ctx context.Context, ino uint64) (bool, error) {
 
 // Rename moves an entry, replacing an existing entry of a compatible type at
 // the destination.
-func (fs *FS) Rename(ctx context.Context, cred Cred, srcDir uint64, srcName string, dstDir uint64, dstName string) error {
+func (fs *FS) Rename(ctx context.Context, cred Cred, srcDir uint64, srcName string, dstDir uint64, dstName string) (src, dst ChangeInfo, err error) {
 	cred = fs.squash(cred)
 	if err := validName(srcName); err != nil {
-		return err
+		return src, dst, err
 	}
 	if err := validName(dstName); err != nil {
-		return err
+		return src, dst, err
 	}
 	if srcDir != dstDir {
 		fs.renameMu.Lock()
@@ -414,95 +426,105 @@ func (fs *FS) Rename(ctx context.Context, cred Cred, srcDir uint64, srcName stri
 	}
 	entries, unlock, err := fs.lockEntries(ctx, entryRef{srcDir, srcName}, entryRef{dstDir, dstName})
 	if err != nil {
-		return err
+		return src, dst, err
 	}
 	defer unlock()
 
 	sd, err := fs.getDir(ctx, srcDir)
 	if err != nil {
-		return err
+		return src, dst, err
 	}
 	dd := sd
 	if dstDir != srcDir {
 		if dd, err = fs.getDir(ctx, dstDir); err != nil {
-			return err
+			return src, dst, err
 		}
 	}
 	if err := checkAccess(cred, sd, AccessExecute); err != nil {
-		return err
+		return src, dst, err
 	}
 	if !entries[0].found {
-		return ErrNotExist
+		return src, dst, ErrNotExist
 	}
 	if err := checkAccess(cred, sd, AccessWrite); err != nil {
-		return err
+		return src, dst, err
 	}
 	if err := checkAccess(cred, dd, AccessWrite|AccessExecute); err != nil {
-		return err
+		return src, dst, err
 	}
-	src, err := fs.getInode(ctx, entries[0].Ino)
+	n, err := fs.getInode(ctx, entries[0].Ino)
 	if err != nil {
-		return err
+		return src, dst, err
 	}
-	if err := checkSticky(cred, sd, src); err != nil {
-		return err
+	if err := checkSticky(cred, sd, n); err != nil {
+		return src, dst, err
 	}
-	if entries[1].found && entries[1].Ino == src.Ino {
+	if entries[1].found && entries[1].Ino == n.Ino {
 		// Both names are links to the same inode: nothing to do.
-		return nil
+		src = ChangeInfo{Before: sd.Change, After: sd.Change}
+		dst = ChangeInfo{Before: dd.Change, After: dd.Change}
+		return src, dst, nil
 	}
-	movesDir := src.Type == TypeDirectory && srcDir != dstDir
+	movesDir := n.Type == TypeDirectory && srcDir != dstDir
 	if movesDir {
 		// Moving a directory rewrites its "..", which needs write
 		// permission on it.
-		if err := checkAccess(cred, src, AccessWrite); err != nil {
-			return err
+		if err := checkAccess(cred, n, AccessWrite); err != nil {
+			return src, dst, err
 		}
-		if inside, err := fs.isInside(ctx, dstDir, src.Ino); err != nil {
-			return err
+		if inside, err := fs.isInside(ctx, dstDir, n.Ino); err != nil {
+			return src, dst, err
 		} else if inside {
-			return ErrInvalid
+			return src, dst, ErrInvalid
 		}
 		if dd.Nlink >= MaxLinks {
-			return ErrTooManyLink
+			return src, dst, ErrTooManyLink
 		}
 	}
 
 	var b metastore.Batch
 	if entries[1].found {
-		dst, err := fs.getInode(ctx, entries[1].Ino)
+		victim, err := fs.getInode(ctx, entries[1].Ino)
 		if err != nil {
-			return err
+			return src, dst, err
 		}
-		if err := checkSticky(cred, dd, dst); err != nil {
-			return err
+		if err := checkSticky(cred, dd, victim); err != nil {
+			return src, dst, err
 		}
 		switch {
-		case src.Type == TypeDirectory && dst.Type != TypeDirectory:
-			return ErrNotDir
-		case src.Type != TypeDirectory && dst.Type == TypeDirectory:
-			return ErrIsDir
+		case n.Type == TypeDirectory && victim.Type != TypeDirectory:
+			return src, dst, ErrNotDir
+		case n.Type != TypeDirectory && victim.Type == TypeDirectory:
+			return src, dst, ErrIsDir
 		}
-		if err := fs.unlink(ctx, &b, dd, dst); err != nil {
-			return err
+		if err := fs.unlink(ctx, &b, dd, victim); err != nil {
+			return src, dst, err
 		}
 	}
 	b.Delete(direntKey(srcDir, srcName))
-	b.Put(direntKey(dstDir, dstName), dirent{Ino: src.Ino, Type: src.Type}.encode())
+	b.Put(direntKey(dstDir, dstName), dirent{Ino: n.Ino, Type: n.Type}.encode())
 	if movesDir {
-		src.Parent = dstDir
+		n.Parent = dstDir
 		sd.Nlink--
 		dd.Nlink++
 	}
-	fs.touch(src)
-	putInode(&b, src)
+	fs.touch(n)
+	putInode(&b, n)
+	before := ChangeInfo{Before: sd.Change}
 	fs.touchModified(sd)
+	before.After = sd.Change
 	putInode(&b, sd)
+	after := before
 	if dd != sd {
+		after = ChangeInfo{Before: dd.Change}
 		fs.touchModified(dd)
+		after.After = dd.Change
 		putInode(&b, dd)
 	}
-	return fs.meta.Commit(ctx, &b)
+	if err := fs.meta.Commit(ctx, &b); err != nil {
+		return src, dst, err
+	}
+	return before, after, nil
 }
 
 // isInside reports whether the directory dir is ancestor, or is below it.

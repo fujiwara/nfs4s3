@@ -343,7 +343,7 @@ func TestRemoveWithBufferedWrites(t *testing.T) {
 	env.write(alice, f.Ino, 0, pattern(30_000, 1))
 	env.commit(f.Ino)
 	env.write(alice, f.Ino, 10_000, pattern(30_000, 2))
-	if err := env.fs.Remove(ctx, alice, RootIno, "f"); err != nil {
+	if err := tRemove(env.fs, ctx, alice, RootIno, "f"); err != nil {
 		t.Fatal(err)
 	}
 	_, _, err := env.fs.Read(ctx, alice, f.Ino, 0, 10)

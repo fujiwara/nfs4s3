@@ -1,0 +1,117 @@
+package nfs4s3
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/fujiwara/nfs4s3/internal/metastore"
+	"github.com/fujiwara/nfs4s3/internal/nfs4"
+	"github.com/fujiwara/nfs4s3/internal/rpc"
+	"github.com/fujiwara/nfs4s3/internal/testutil/s3test"
+	"github.com/fujiwara/nfs4s3/internal/vfs"
+)
+
+func TestRunArgs(t *testing.T) {
+	ctx := t.Context()
+	if err := RunArgs(ctx, []string{"version"}); err != nil {
+		t.Errorf("version: %v", err)
+	}
+	if err := RunArgs(ctx, []string{"serve"}); err == nil {
+		t.Error("serve without a bucket: expected an error")
+	}
+	if err := RunArgs(ctx, []string{"frobnicate"}); err == nil {
+		t.Error("unknown command: expected an error")
+	}
+	if err := RunArgs(ctx, []string{"--bucket", "b", "--fs-id", "f", "init", "--root-mode", "999"}); err == nil {
+		t.Error("invalid mode: expected an error")
+	}
+}
+
+// startServe runs the serve command and returns its address and a function
+// that waits for it to end.
+func startServe(t *testing.T, ctx context.Context, cli CLI) (string, func() error) {
+	t.Helper()
+	addr := make(chan net.Addr, 1)
+	done := make(chan error, 1)
+	cli.Serve.Listen = "127.0.0.1:0"
+	cli.Serve.FlushInterval = time.Second
+	cli.Serve.onListen = func(a net.Addr) { addr <- a }
+	go func() { done <- cli.serve(ctx, slog.New(slog.DiscardHandler)) }()
+	wait := func() error {
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(30 * time.Second):
+			t.Fatal("serve did not return")
+			return nil
+		}
+	}
+	select {
+	case a := <-addr:
+		return a.String(), wait
+	case err := <-done:
+		t.Fatalf("serve: %v", err)
+	case <-time.After(30 * time.Second):
+		t.Fatal("serve did not start")
+	}
+	return "", nil
+}
+
+func TestInitAndServe(t *testing.T) {
+	s3 := s3test.Start(t)
+	logger := slog.New(slog.DiscardHandler)
+	newCLI := func() CLI {
+		return CLI{Bucket: s3.Bucket, FSID: "fs1", Region: s3.Region, Endpoint: s3.Endpoint, PathStyle: true, Dir: t.TempDir()}
+	}
+
+	// Serving needs a file system, and a file system is created once.
+	cli := newCLI()
+	if err := cli.serve(t.Context(), logger); !errors.Is(err, vfs.ErrNotFormatted) {
+		t.Fatalf("serve before init: %v", err)
+	}
+	cli.Init.RootMode = "1777"
+	if err := cli.init(t.Context(), logger); err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	if err := cli.init(t.Context(), logger); !errors.Is(err, vfs.ErrExist) {
+		t.Fatalf("second init: %v", err)
+	}
+
+	ctx1, stop1 := context.WithCancel(t.Context())
+	defer stop1()
+	addr1, wait1 := startServe(t, ctx1, newCLI())
+	c, err := rpc.Dial(addr1, nfs4.Program, nfs4.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Call(0, nil); err != nil {
+		t.Fatalf("NULL: %v", err)
+	}
+
+	// A second server on the same file system takes it over, and the
+	// first one stops when it notices.
+	ctx2, stop2 := context.WithCancel(t.Context())
+	defer stop2()
+	addr2, wait2 := startServe(t, ctx2, newCLI())
+	if err := wait1(); !errors.Is(err, metastore.ErrFenced) {
+		t.Errorf("the first server ended with %v, want it to be fenced", err)
+	}
+	c2, err := rpc.Dial(addr2, nfs4.Program, nfs4.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	if _, err := c2.Call(0, nil); err != nil {
+		t.Fatalf("NULL on the second server: %v", err)
+	}
+	// A signal stops a server cleanly.
+	stop2()
+	if err := wait2(); err != nil {
+		t.Errorf("the second server ended with %v", err)
+	}
+}

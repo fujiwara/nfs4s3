@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -149,13 +150,27 @@ func TestStaleWriterAfterCompaction(t *testing.T) {
 // still stops serving reads after it has been fenced.
 func TestIdleWriterNoticesFencing(t *testing.T) {
 	mem := objstore.NewMemory()
-	idle := openStore(t, mem, func(o *Options) { o.FenceCheckInterval = 20 * time.Millisecond })
+	var calls atomic.Int32
+	idle := openStore(t, mem, func(o *Options) {
+		o.FenceCheckInterval = 20 * time.Millisecond
+		o.OnFenced = func() { calls.Add(1) }
+	})
 	mustCommit(t, idle, "k")
 	openStore(t, mem)
 	waitFor(t, "the idle writer to notice", func() bool {
 		_, err := idle.Get(t.Context(), []byte("k"))
 		return errors.Is(err, metastore.ErrFenced)
 	})
+	// The owner of the store is told, once, however often the store
+	// runs into it afterwards.
+	waitFor(t, "the callback", func() bool { return calls.Load() == 1 })
+	if err := idle.Commit(t.Context(), new(metastore.Batch)); err != nil && !errors.Is(err, metastore.ErrFenced) {
+		t.Errorf("Commit: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := calls.Load(); n != 1 {
+		t.Errorf("the callback ran %d times", n)
+	}
 }
 
 // TestOldGenerationsAreRemoved checks that a new writer removes the replica

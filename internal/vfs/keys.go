@@ -27,6 +27,9 @@ const (
 var (
 	keyNextIno = []byte{kindConfig, 'n', 'e', 'x', 't', '_', 'i', 'n', 'o'}
 	keyFormat  = []byte{kindConfig, 'f', 'o', 'r', 'm', 'a', 't'}
+	// keyIdentity holds the numeric ID of the file system and the key
+	// that authenticates its file handles.
+	keyIdentity = []byte{kindConfig, 'i', 'd', 'e', 'n', 't', 'i', 't', 'y'}
 )
 
 func inodeKey(ino uint64) []byte {

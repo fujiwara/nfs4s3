@@ -98,6 +98,14 @@ type SetAttr struct {
 	MtimeNow bool
 }
 
+// ChangeInfo is the change attribute of a directory before and after an
+// operation changed it. Both are read under the lock of the directory, so
+// nothing else changed it in between.
+type ChangeInfo struct {
+	Before uint64
+	After  uint64
+}
+
 // DirEntry is one entry returned by FS.ReadDir.
 type DirEntry struct {
 	Name string

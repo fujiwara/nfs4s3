@@ -62,7 +62,7 @@ func TestReadDirWithHashCollisions(t *testing.T) {
 		}
 	}
 	// Removing one of the colliding names leaves the others.
-	if err := env.fs.Remove(ctx, alice, d.Ino, "a00"); err != nil {
+	if err := tRemove(env.fs, ctx, alice, d.Ino, "a00"); err != nil {
 		t.Fatal(err)
 	}
 	if a := env.lookup(alice, d.Ino, "b00"); a.Type != TypeRegular {
