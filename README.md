@@ -36,7 +36,7 @@ Tests that need S3 run against an S3 compatible server:
 - Otherwise they run [versitygw](https://github.com/versity/versitygw) in a container, which needs `docker`.
 - With neither, they are skipped.
 
-Decisions are recorded in [docs/ADR](docs/ADR).
+Decisions are recorded in [docs/ADR](docs/ADR). Open items are listed in [docs/known-issues.md](docs/known-issues.md).
 
 ## LICENSE
 
