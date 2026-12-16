@@ -1,0 +1,290 @@
+package sqlitestore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/fujiwara/nfs4s3/internal/metastore"
+	"github.com/fujiwara/nfs4s3/internal/objstore"
+)
+
+const testPrefix = "fs/meta"
+
+// fastCompaction makes Litestream compact and expire files within seconds.
+var fastCompaction = Compaction{
+	Intervals:                []time.Duration{time.Second},
+	L0Retention:              time.Second,
+	L0RetentionCheckInterval: 200 * time.Millisecond,
+}
+
+func openStore(t *testing.T, store objstore.Store, modify ...func(*Options)) *Store {
+	t.Helper()
+	opts := Options{ObjectStore: store, Prefix: testPrefix, Dir: t.TempDir(), FenceCheckInterval: -1}
+	for _, fn := range modify {
+		fn(&opts)
+	}
+	s, err := Open(t.Context(), opts)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+	return s
+}
+
+func withFastCompaction(o *Options) { o.Compaction = fastCompaction }
+
+func commitKey(t *testing.T, s *Store, key string) error {
+	t.Helper()
+	var b metastore.Batch
+	b.Put([]byte(key), []byte("v"))
+	return s.Commit(t.Context(), &b)
+}
+
+func mustCommit(t *testing.T, s *Store, key string) {
+	t.Helper()
+	if err := commitKey(t, s, key); err != nil {
+		t.Fatalf("Commit(%q): %v", key, err)
+	}
+}
+
+func countObjects(t *testing.T, store objstore.Store, prefix string) int {
+	t.Helper()
+	n := 0
+	for _, err := range store.List(t.Context(), prefix) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		n++
+	}
+	return n
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// waitForCompaction waits until the level 0 files of a writer have been
+// merged into level 1 and removed. Litestream always keeps the newest one.
+func waitForCompaction(t *testing.T, store objstore.Store, s *Store) {
+	t.Helper()
+	waitFor(t, "compaction to remove the level 0 files", func() bool {
+		return countObjects(t, store, s.root+"/ltx/1/") > 0 && countObjects(t, store, s.root+"/ltx/0/") <= 1
+	})
+}
+
+// TestReopenAfterCompaction checks that a database is restored correctly
+// from a replica whose level 0 files have been compacted away.
+func TestReopenAfterCompaction(t *testing.T) {
+	mem := objstore.NewMemory()
+	s := openStore(t, mem, withFastCompaction)
+	for i := range 50 {
+		mustCommit(t, s, fmt.Sprintf("a/%02d", i))
+	}
+	waitForCompaction(t, mem, s)
+	// These stay in level 0, on top of the compacted files.
+	for i := range 5 {
+		mustCommit(t, s, fmt.Sprintf("b/%02d", i))
+	}
+
+	next := openStore(t, mem, withFastCompaction)
+	for prefix, want := range map[string]int{"a/": 50, "b/": 5} {
+		kvs, err := next.Scan(t.Context(), []byte(prefix), nil, 100)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(kvs) != want {
+			t.Errorf("%d keys under %s, want %d", len(kvs), prefix, want)
+		}
+	}
+}
+
+// TestStaleWriterAfterCompaction is the case that conditional writes on the
+// LTX files alone cannot catch: by the time the stale writer commits, the
+// files of its successor have been compacted and removed, so no key collides.
+func TestStaleWriterAfterCompaction(t *testing.T) {
+	ctx := t.Context()
+	mem := objstore.NewMemory()
+	stale := openStore(t, mem, withFastCompaction)
+	mustCommit(t, stale, "before")
+
+	cur := openStore(t, mem, withFastCompaction)
+	for i := range 10 {
+		mustCommit(t, cur, fmt.Sprintf("cur/%02d", i))
+	}
+	waitForCompaction(t, mem, cur)
+
+	if err := commitKey(t, stale, "stale"); !errors.Is(err, metastore.ErrFenced) {
+		t.Fatalf("Commit on the stale writer: got %v, want ErrFenced", err)
+	}
+	if _, err := stale.Get(ctx, []byte("before")); !errors.Is(err, metastore.ErrFenced) {
+		t.Errorf("Get on the stale writer: got %v, want ErrFenced", err)
+	}
+	mustCommit(t, cur, "after")
+
+	next := openStore(t, mem)
+	if v, err := next.Get(ctx, []byte("stale")); err != nil || v != nil {
+		t.Errorf("the stale commit survived: %q, %v", v, err)
+	}
+	for _, key := range []string{"before", "cur/09", "after"} {
+		if v, err := next.Get(ctx, []byte(key)); err != nil || v == nil {
+			t.Errorf("Get(%q) = %v, %v", key, v, err)
+		}
+	}
+}
+
+// TestIdleWriterNoticesFencing checks that a writer which commits nothing
+// still stops serving reads after it has been fenced.
+func TestIdleWriterNoticesFencing(t *testing.T) {
+	mem := objstore.NewMemory()
+	idle := openStore(t, mem, func(o *Options) { o.FenceCheckInterval = 20 * time.Millisecond })
+	mustCommit(t, idle, "k")
+	openStore(t, mem)
+	waitFor(t, "the idle writer to notice", func() bool {
+		_, err := idle.Get(t.Context(), []byte("k"))
+		return errors.Is(err, metastore.ErrFenced)
+	})
+}
+
+// TestOldGenerationsAreRemoved checks that a new writer removes the replica
+// of its predecessor once it has its own.
+func TestOldGenerationsAreRemoved(t *testing.T) {
+	mem := objstore.NewMemory()
+	first := openStore(t, mem)
+	mustCommit(t, first, "k")
+	if countObjects(t, mem, first.root+"/") == 0 {
+		t.Fatal("the first writer has no replica")
+	}
+	second := openStore(t, mem)
+	waitFor(t, "the old generation to be removed", func() bool {
+		return countObjects(t, mem, first.root+"/") == 0
+	})
+	if countObjects(t, mem, second.root+"/") == 0 {
+		t.Error("the replica of the current writer is gone")
+	}
+	if v, err := second.Get(t.Context(), []byte("k")); err != nil || v == nil {
+		t.Errorf("Get = %v, %v", v, err)
+	}
+}
+
+// hookStore runs a function once, right before the first upload below a key
+// prefix.
+type hookStore struct {
+	objstore.Store
+	match string
+	once  sync.Once
+	hook  func()
+}
+
+func (h *hookStore) Put(ctx context.Context, key string, body io.Reader, opts objstore.PutOptions) (string, error) {
+	if strings.Contains(key, h.match) {
+		h.once.Do(h.hook)
+	}
+	return h.Store.Put(ctx, key, body, opts)
+}
+
+// TestFencedWhileOpening lets another writer claim the store while the first
+// is still copying the database into its own directory. The first must not
+// become the writer.
+func TestFencedWhileOpening(t *testing.T) {
+	ctx := t.Context()
+	mem := objstore.NewMemory()
+	mustCommit(t, openStore(t, mem), "k")
+
+	var winner *Store
+	hooked := &hookStore{Store: mem, match: "/ltx/"}
+	hooked.hook = func() { winner = openStore(t, mem) }
+	_, err := Open(ctx, Options{ObjectStore: hooked, Prefix: testPrefix, Dir: t.TempDir()})
+	if !errors.Is(err, metastore.ErrFenced) {
+		t.Fatalf("Open: got %v, want ErrFenced", err)
+	}
+
+	mustCommit(t, winner, "k2")
+	next := openStore(t, mem)
+	for _, key := range []string{"k", "k2"} {
+		if v, err := next.Get(ctx, []byte(key)); err != nil || v == nil {
+			t.Errorf("Get(%q) = %v, %v", key, v, err)
+		}
+	}
+}
+
+// TestOpenFailsWhenReplicaIsMissing checks that a replica that has vanished
+// is reported, instead of silently starting an empty database.
+func TestOpenFailsWhenReplicaIsMissing(t *testing.T) {
+	ctx := t.Context()
+	mem := objstore.NewMemory()
+	s := openStore(t, mem)
+	mustCommit(t, s, "k")
+	if err := s.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for obj, err := range mem.List(ctx, generationsRoot(testPrefix)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := mem.Delete(ctx, obj.Key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Open(ctx, Options{ObjectStore: mem, Prefix: testPrefix, Dir: t.TempDir()}); err == nil {
+		t.Fatal("Open succeeded although the replica is gone")
+	}
+}
+
+// countingStore counts requests by kind.
+type countingStore struct {
+	objstore.Store
+	mu     sync.Mutex
+	counts map[string]int
+}
+
+func (c *countingStore) count(op string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.counts[op]++
+}
+
+func (c *countingStore) Put(ctx context.Context, key string, body io.Reader, opts objstore.PutOptions) (string, error) {
+	c.count("PUT")
+	return c.Store.Put(ctx, key, body, opts)
+}
+
+func (c *countingStore) Head(ctx context.Context, key string) (objstore.ObjectInfo, error) {
+	c.count("HEAD")
+	return c.Store.Head(ctx, key)
+}
+
+// TestRequestsPerCommit pins the cost of a commit: one upload and one check
+// of the head.
+func TestRequestsPerCommit(t *testing.T) {
+	counting := &countingStore{Store: objstore.NewMemory(), counts: map[string]int{}}
+	s := openStore(t, counting, func(o *Options) {
+		// Keep compaction out of the count.
+		o.Compaction.Intervals = []time.Duration{time.Hour}
+	})
+	counting.mu.Lock()
+	clear(counting.counts)
+	counting.mu.Unlock()
+
+	const commits = 20
+	for i := range commits {
+		mustCommit(t, s, fmt.Sprintf("k/%02d", i))
+	}
+	counting.mu.Lock()
+	defer counting.mu.Unlock()
+	if counting.counts["PUT"] != commits || counting.counts["HEAD"] != commits {
+		t.Errorf("%d commits took %v, want %d PUT and %d HEAD", commits, counting.counts, commits, commits)
+	}
+}

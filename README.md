@@ -17,7 +17,7 @@ Work in progress. The server does not serve NFS yet. Milestone M0 of the design,
 | `internal/metastore/metastoretest` | Conformance suite and benchmark that both metadata stores run |
 | `internal/segment` | Format of the data segments: writer, range reads, checksums |
 
-The server uses the SQLite metadata store. The SlateDB one is kept as an alternative; see [ADR 0001](docs/ADR/0001-m0-storage-foundation.md).
+The server uses the SQLite metadata store. The SlateDB one is kept as an alternative and is not tested in CI; see [ADR 0001](docs/ADR/0001-m0-storage-foundation.md) and [ADR 0002](docs/ADR/0002-sqlite-fencing-and-compaction.md).
 
 ## Development
 

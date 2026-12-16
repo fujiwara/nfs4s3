@@ -25,7 +25,7 @@ func TestWriteLTXFileIsIdempotent(t *testing.T) {
 	defer s.Close(ctx)
 
 	// The snapshot that Open has just written is a valid LTX file.
-	client := newReplicaClient(mem, "meta", slog.New(slog.DiscardHandler))
+	client := newReplicaClient(mem, s.root, slog.New(slog.DiscardHandler))
 	rc, err := client.OpenLTXFile(ctx, 9, 1, 1, 0, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -36,12 +36,16 @@ func TestWriteLTXFileIsIdempotent(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := client.WriteLTXFile(ctx, 9, 1, 1, bytes.NewReader(data)); err != nil {
+	// Any valid LTX file will do as the content of a level 0 file.
+	if _, err := client.WriteLTXFile(ctx, 0, 100, 100, bytes.NewReader(data)); err != nil {
+		t.Fatalf("first write: %v", err)
+	}
+	if _, err := client.WriteLTXFile(ctx, 0, 100, 100, bytes.NewReader(data)); err != nil {
 		t.Errorf("rewriting the same content: %v", err)
 	}
 	other := bytes.Clone(data)
 	other[len(other)-1] ^= 0xff
-	if _, err := client.WriteLTXFile(ctx, 9, 1, 1, bytes.NewReader(other)); !errors.Is(err, objstore.ErrPreconditionFailed) {
+	if _, err := client.WriteLTXFile(ctx, 0, 100, 100, bytes.NewReader(other)); !errors.Is(err, objstore.ErrPreconditionFailed) {
 		t.Errorf("writing different content: got %v, want ErrPreconditionFailed", err)
 	}
 }

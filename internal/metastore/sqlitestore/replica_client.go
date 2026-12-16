@@ -22,8 +22,10 @@ const replicaClientType = "nfs4s3"
 
 // replicaClient stores the LTX files of Litestream in an objstore.Store.
 //
-// Every file is written with If-None-Match, so that two writers can never
-// both believe they own the same transaction ID.
+// Only one writer ever writes below root, because each writer generation has
+// its own. Level 0 files are still written with If-None-Match as a second
+// line of defense: such a file holds one transaction and is never rewritten.
+// Higher levels and snapshots may be, when Litestream retries a compaction.
 type replicaClient struct {
 	store  objstore.Store
 	root   string
@@ -92,7 +94,7 @@ func (c *replicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 		return nil, fmt.Errorf("peek ltx header of %s: %w", key, err)
 	}
 
-	_, err = c.store.Put(ctx, key, bytes.NewReader(data), objstore.PutOptions{IfNoneMatch: true})
+	_, err = c.store.Put(ctx, key, bytes.NewReader(data), objstore.PutOptions{IfNoneMatch: level == 0})
 	if errors.Is(err, objstore.ErrPreconditionFailed) && c.sameContent(ctx, key, data) {
 		// Our own earlier attempt reached the store although it was
 		// reported as failed.

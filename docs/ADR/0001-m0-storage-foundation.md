@@ -2,6 +2,7 @@
 
 - Status: Accepted
 - Date: 2026-12-16
+- Decision 3 is superseded by [ADR 0002](0002-sqlite-fencing-and-compaction.md), which also takes the SlateDB store out of CI
 
 This ADR records the decisions made while implementing milestone M0 of [the design](../design.md): the object store abstraction, the metadata store and the data segment format.
 

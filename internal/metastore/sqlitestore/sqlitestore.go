@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/benbjohnson/litestream"
 	_ "modernc.org/sqlite" // the driver Litestream itself uses
@@ -28,9 +29,9 @@ const (
 	// maxGroupSize bounds the batches that share one sync.
 	maxGroupSize = 1024
 
-	// openAttempts bounds how often Open restores again after it lost the
-	// race for the next transaction ID to another writer.
-	openAttempts = 5
+	// DefaultFenceCheckInterval is how often an idle store checks that it
+	// is still the writer.
+	DefaultFenceCheckInterval = 10 * time.Second
 )
 
 // Options configure Open.
@@ -45,17 +46,89 @@ type Options struct {
 	// it contains and restores the database from the object store.
 	Dir string
 
+	// FenceCheckInterval is how often the store checks in the background
+	// that it is still the writer, so that a fenced writer notices even
+	// when it commits nothing. Zero means DefaultFenceCheckInterval, and a
+	// negative value disables the check.
+	FenceCheckInterval time.Duration
+
+	// Compaction tunes how Litestream merges and expires the files of the
+	// replica. The zero value uses the defaults.
+	Compaction Compaction
+
 	// Logger receives the logs of the store and of Litestream. Nil
 	// discards them.
 	Logger *slog.Logger
 }
 
+// Compaction is the schedule on which Litestream maintains the replica.
+// Zero fields take the defaults of DefaultCompaction.
+type Compaction struct {
+	// Intervals are the compaction intervals of level 1 and up. Each
+	// level merges the files of the level below.
+	Intervals []time.Duration
+
+	// L0Retention is how long level 0 files are kept after they have been
+	// merged into level 1.
+	L0Retention time.Duration
+
+	// L0RetentionCheckInterval is how often expired level 0 files are
+	// looked for.
+	L0RetentionCheckInterval time.Duration
+
+	// SnapshotInterval is how often a full snapshot is written.
+	SnapshotInterval time.Duration
+
+	// SnapshotRetention is how long snapshots and the files they
+	// supersede are kept.
+	SnapshotRetention time.Duration
+}
+
+// DefaultCompaction returns the schedule used when Options.Compaction is
+// zero. Nobody reads the replica while the writer runs, so level 0 files are
+// kept only briefly; the fewer files there are, the faster the next start.
+func DefaultCompaction() Compaction {
+	return Compaction{
+		Intervals:                []time.Duration{30 * time.Second, 5 * time.Minute, time.Hour},
+		L0Retention:              time.Minute,
+		L0RetentionCheckInterval: 15 * time.Second,
+		SnapshotInterval:         24 * time.Hour,
+		SnapshotRetention:        24 * time.Hour,
+	}
+}
+
+func (c Compaction) withDefaults() Compaction {
+	d := DefaultCompaction()
+	if len(c.Intervals) == 0 {
+		c.Intervals = d.Intervals
+	}
+	if c.L0Retention == 0 {
+		c.L0Retention = d.L0Retention
+	}
+	if c.L0RetentionCheckInterval == 0 {
+		c.L0RetentionCheckInterval = d.L0RetentionCheckInterval
+	}
+	if c.SnapshotInterval == 0 {
+		c.SnapshotInterval = d.SnapshotInterval
+	}
+	if c.SnapshotRetention == 0 {
+		c.SnapshotRetention = d.SnapshotRetention
+	}
+	return c
+}
+
 // Store is a metastore.Store backed by SQLite and Litestream.
 type Store struct {
-	logger *slog.Logger
-	lsdb   *litestream.DB
-	wdb    *sql.DB // the single write connection
-	rdb    *sql.DB // read connections
+	logger      *slog.Logger
+	objectStore objstore.Store
+	headKey     string
+	headETag    string // of the head this writer published
+	root        string // replica directory of this writer generation
+
+	lsdb    *litestream.DB
+	lsstore *litestream.Store
+	wdb     *sql.DB // the single write connection
+	rdb     *sql.DB // read connections
 
 	// mu is held shared by every operation and exclusively by Close, so
 	// that Close waits for the commits in progress.
@@ -66,6 +139,10 @@ type Store struct {
 
 	requests chan *commitRequest
 	done     chan struct{}
+
+	// background stops the fence check and the cleanup of old generations.
+	background context.CancelFunc
+	wg         sync.WaitGroup
 }
 
 type commitRequest struct {
@@ -75,10 +152,19 @@ type commitRequest struct {
 
 var _ metastore.Store = (*Store)(nil)
 
-// Open restores the database from the object store and becomes its only
-// writer by committing a new writer generation, which fences the previous
-// writer.
-func Open(ctx context.Context, opts Options) (*Store, error) {
+// Open becomes the only writer of the store and restores the database from
+// the object store.
+//
+// It works in this order, which is what makes a commit that the previous
+// writer acknowledged impossible to lose:
+//
+//  1. Replace the head object with a conditional write. The previous writer
+//     checks the head after every sync and no longer acknowledges anything.
+//  2. Restore the database from the replica directory the head points to.
+//  3. Replicate it into a new directory that belongs to this writer alone.
+//  4. Point the head at the new directory, again with a conditional write.
+//     This fails with ErrFenced if yet another writer has claimed the store.
+func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 	if opts.ObjectStore == nil {
 		return nil, errors.New("sqlitestore: object store is required")
 	}
@@ -88,24 +174,25 @@ func Open(ctx context.Context, opts Options) (*Store, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
-	var err error
-	for range openAttempts {
-		var s *Store
-		s, err = open(ctx, opts)
-		if err == nil {
-			return s, nil
-		}
-		if !errors.Is(err, metastore.ErrFenced) {
-			return nil, err
-		}
-		// Another writer took the next transaction ID first. Restore
-		// what it wrote and try again.
-		opts.Logger.Warn("lost the race to open the metadata store, retrying", "error", err)
+	if opts.FenceCheckInterval == 0 {
+		opts.FenceCheckInterval = DefaultFenceCheckInterval
 	}
-	return nil, fmt.Errorf("sqlitestore: open %s: %w", opts.Prefix, err)
-}
+	compaction := opts.Compaction.withDefaults()
 
-func open(ctx context.Context, opts Options) (_ *Store, err error) {
+	s := &Store{
+		logger:      opts.Logger,
+		objectStore: opts.ObjectStore,
+		headKey:     headKey(opts.Prefix),
+		requests:    make(chan *commitRequest, maxGroupSize),
+		done:        make(chan struct{}),
+	}
+	h, etag, err := claimHead(ctx, s.objectStore, s.headKey)
+	if err != nil {
+		return nil, err
+	}
+	s.root = generationRoot(opts.Prefix, h.Generation)
+	opts.Logger.Info("claimed the metadata store", "generation", h.Generation, "data", h.Data)
+
 	// The local files are only a cache of the replica. Starting from the
 	// replica every time keeps a stale local copy from being trusted.
 	if err := os.RemoveAll(opts.Dir); err != nil {
@@ -115,28 +202,36 @@ func open(ctx context.Context, opts Options) (_ *Store, err error) {
 		return nil, fmt.Errorf("sqlitestore: create %s: %w", opts.Dir, err)
 	}
 	dbPath := filepath.Join(opts.Dir, dbFileName)
+	if h.Data != 0 {
+		if err := restore(ctx, opts, generationRoot(opts.Prefix, h.Data), dbPath); err != nil {
+			return nil, err
+		}
+	}
 
-	lsdb := litestream.NewDB(dbPath)
-	lsdb.Logger = opts.Logger
+	// Litestream sees the restored file as a new database and starts the
+	// replica in the new directory with a full snapshot.
+	s.lsdb = litestream.NewDB(dbPath)
 	// Only the commit loop syncs, so that it knows when a commit has
 	// reached the object store.
-	lsdb.MonitorInterval = 0
-	client := newReplicaClient(opts.ObjectStore, opts.Prefix, opts.Logger)
-	replica := litestream.NewReplicaWithClient(lsdb, client)
+	s.lsdb.MonitorInterval = 0
+	replica := litestream.NewReplicaWithClient(s.lsdb, newReplicaClient(s.objectStore, s.root, opts.Logger))
 	replica.MonitorEnabled = false
-	lsdb.Replica = replica
+	s.lsdb.Replica = replica
 
-	if err := lsdb.EnsureExists(ctx); err != nil {
-		return nil, fmt.Errorf("sqlitestore: restore: %w", err)
+	levels := litestream.CompactionLevels{{Level: 0}}
+	for i, interval := range compaction.Intervals {
+		levels = append(levels, &litestream.CompactionLevel{Level: i + 1, Interval: interval})
 	}
-	if err := lsdb.Open(); err != nil {
+	s.lsstore = litestream.NewStore([]*litestream.DB{s.lsdb}, levels)
+	s.lsstore.Logger = opts.Logger
+	s.lsstore.L0Retention = compaction.L0Retention
+	s.lsstore.L0RetentionCheckInterval = compaction.L0RetentionCheckInterval
+	s.lsstore.SnapshotInterval = compaction.SnapshotInterval
+	s.lsstore.SnapshotRetention = compaction.SnapshotRetention
+	s.lsdb.SetLogger(opts.Logger)
+	s.lsdb.L0Retention = compaction.L0Retention
+	if err := s.lsstore.Open(ctx); err != nil {
 		return nil, fmt.Errorf("sqlitestore: open litestream: %w", err)
-	}
-	s := &Store{
-		logger:   opts.Logger,
-		lsdb:     lsdb,
-		requests: make(chan *commitRequest, maxGroupSize),
-		done:     make(chan struct{}),
 	}
 	defer func() {
 		if err != nil {
@@ -154,18 +249,52 @@ func open(ctx context.Context, opts Options) (_ *Store, err error) {
 	if _, err := s.wdb.ExecContext(ctx, schema); err != nil {
 		return nil, fmt.Errorf("sqlitestore: create schema: %w", err)
 	}
-
-	// Claim the next transaction ID. Of the writers that restored the
-	// same state, only one can write it.
-	if _, err := s.wdb.ExecContext(ctx, bumpGeneration); err != nil {
-		return nil, fmt.Errorf("sqlitestore: bump writer generation: %w", err)
+	if _, err := s.wdb.ExecContext(ctx, setGeneration, h.Generation); err != nil {
+		return nil, fmt.Errorf("sqlitestore: record writer generation: %w", err)
 	}
-	if err := s.sync(ctx); err != nil {
+	if err := s.replicate(ctx); err != nil {
+		return nil, err
+	}
+	if _, s.headETag, err = publishHead(ctx, s.objectStore, s.headKey, h, etag); err != nil {
 		return nil, err
 	}
 
+	bg, cancel := context.WithCancel(context.Background())
+	s.background = cancel
+	s.wg.Go(func() {
+		// The directories of earlier generations are garbage now. A
+		// failure only leaves them for the next writer to remove.
+		if err := removeOtherGenerations(bg, s.objectStore, opts.Prefix, h.Generation); err != nil && bg.Err() == nil {
+			s.logger.Warn("failed to remove old replica generations", "error", err)
+		}
+	})
+	if opts.FenceCheckInterval > 0 {
+		s.wg.Go(func() { s.watchHead(bg, opts.FenceCheckInterval) })
+	}
 	go s.commitLoop()
 	return s, nil
+}
+
+// restore downloads the database from the replica directory of an earlier
+// generation.
+func restore(ctx context.Context, opts Options, root, dbPath string) error {
+	src := litestream.NewDB(dbPath)
+	src.Logger = opts.Logger
+	src.Replica = litestream.NewReplicaWithClient(src, newReplicaClient(opts.ObjectStore, root, opts.Logger))
+	if err := src.EnsureExists(ctx); err != nil {
+		return fmt.Errorf("sqlitestore: restore from %s: %w", root, err)
+	}
+	// EnsureExists treats an empty replica as a new database. The head
+	// says there is one, so its absence means lost data.
+	if _, err := os.Stat(dbPath); err != nil {
+		return fmt.Errorf("sqlitestore: restore from %s: the replica holds no database: %w", root, err)
+	}
+	// Drop what the restore left behind, so that Litestream starts the
+	// new replica from scratch.
+	if err := os.RemoveAll(src.MetaPath()); err != nil {
+		return fmt.Errorf("sqlitestore: clear %s: %w", src.MetaPath(), err)
+	}
+	return nil
 }
 
 const schema = `
@@ -173,9 +302,9 @@ CREATE TABLE IF NOT EXISTS kv (key BLOB PRIMARY KEY, value BLOB NOT NULL) WITHOU
 CREATE TABLE IF NOT EXISTS writer (id INTEGER PRIMARY KEY CHECK (id = 1), generation INTEGER NOT NULL);
 `
 
-const bumpGeneration = `
-INSERT INTO writer (id, generation) VALUES (1, 1)
-ON CONFLICT (id) DO UPDATE SET generation = generation + 1
+const setGeneration = `
+INSERT INTO writer (id, generation) VALUES (1, ?1)
+ON CONFLICT (id) DO UPDATE SET generation = ?1
 `
 
 func openSQL(dbPath string, readOnly bool) (*sql.DB, error) {
@@ -194,11 +323,11 @@ func openSQL(dbPath string, readOnly bool) (*sql.DB, error) {
 	return db, nil
 }
 
-// sync replicates the local commits and returns after they have reached the
-// object store.
-func (s *Store) sync(ctx context.Context) error {
+// replicate ships the local commits to the object store.
+func (s *Store) replicate(ctx context.Context) error {
 	err := s.lsdb.SyncAndWait(ctx)
 	if errors.Is(err, objstore.ErrPreconditionFailed) {
+		// Something else wrote into the directory of this generation.
 		s.fenced.Store(true)
 		return fmt.Errorf("%w: %w", metastore.ErrFenced, err)
 	}
@@ -206,6 +335,49 @@ func (s *Store) sync(ctx context.Context) error {
 		return fmt.Errorf("sqlitestore: sync: %w", err)
 	}
 	return nil
+}
+
+// sync replicates the local commits and returns after they have reached the
+// object store and this process is known to have still been the writer then.
+//
+// The check has to come after the upload: a writer that takes over replaces
+// the head before it restores, so if the head is still ours now, the upload
+// was complete before the new writer started to read the replica.
+func (s *Store) sync(ctx context.Context) error {
+	if err := s.replicate(ctx); err != nil {
+		return err
+	}
+	return s.checkHead(ctx)
+}
+
+// checkHead reports ErrFenced when another writer has replaced the head.
+func (s *Store) checkHead(ctx context.Context) error {
+	info, err := s.objectStore.Head(ctx, s.headKey)
+	if err != nil {
+		return fmt.Errorf("sqlitestore: check head: %w", err)
+	}
+	if info.ETag != s.headETag {
+		s.fenced.Store(true)
+		return fmt.Errorf("%w: the head was replaced", metastore.ErrFenced)
+	}
+	return nil
+}
+
+// watchHead lets a writer that commits nothing notice that it was fenced.
+func (s *Store) watchHead(ctx context.Context, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if err := s.checkHead(ctx); errors.Is(err, metastore.ErrFenced) {
+			s.logger.Error("fenced by another writer")
+			return
+		}
+	}
 }
 
 // begin takes the shared lock for one operation.
@@ -417,6 +589,10 @@ func (s *Store) Close(ctx context.Context) error {
 }
 
 func (s *Store) closeDBs() error {
+	if s.background != nil {
+		s.background()
+		s.wg.Wait()
+	}
 	var errs []error
 	if s.rdb != nil {
 		errs = append(errs, s.rdb.Close())
@@ -425,9 +601,9 @@ func (s *Store) closeDBs() error {
 		errs = append(errs, s.wdb.Close())
 	}
 	// Every commit has already been synced. Litestream syncs once more on
-	// close, which a fenced writer can only fail, so do not let it retry.
+	// close, which must not hold up the shutdown.
 	s.lsdb.ShutdownSyncTimeout = 0
-	if err := s.lsdb.Close(context.Background()); err != nil && !s.fenced.Load() {
+	if err := s.lsstore.Close(context.Background()); err != nil && !s.fenced.Load() {
 		errs = append(errs, err)
 	}
 	return errors.Join(errs...)

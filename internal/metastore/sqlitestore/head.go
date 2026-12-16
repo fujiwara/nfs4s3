@@ -1,0 +1,146 @@
+package sqlitestore
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/fujiwara/nfs4s3/internal/metastore"
+	"github.com/fujiwara/nfs4s3/internal/objstore"
+)
+
+// claimAttempts bounds how often a writer retries to replace the head while
+// other writers are replacing it too.
+const claimAttempts = 16
+
+// head is the object that names the writer of a store. Whoever replaced it
+// last is the only writer whose commits count.
+//
+// Every writer generation replicates into a directory of its own, so that
+// nothing a fenced writer still does (uploads, compaction, retention) can
+// touch the files of its successor.
+type head struct {
+	// Generation counts the writers that have claimed the store.
+	Generation uint64 `json:"generation"`
+
+	// Writer is a random ID of the process that wrote the head.
+	Writer string `json:"writer"`
+
+	// Data is the generation whose directory holds the current replica,
+	// or zero while there is none. It lags behind Generation while a new
+	// writer is still copying the database into its own directory.
+	Data uint64 `json:"data"`
+}
+
+func headKey(prefix string) string {
+	return prefix + "/writer"
+}
+
+func generationsRoot(prefix string) string {
+	return prefix + "/gen/"
+}
+
+// generationRoot is the replica directory of one writer generation.
+func generationRoot(prefix string, generation uint64) string {
+	return fmt.Sprintf("%s%016x", generationsRoot(prefix), generation)
+}
+
+func newWriterID() string {
+	var b [16]byte
+	// crypto/rand.Read never fails.
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+func readHead(ctx context.Context, store objstore.Store, key string) (h head, etag string, found bool, err error) {
+	rc, info, err := store.Get(ctx, key)
+	if errors.Is(err, objstore.ErrNotFound) {
+		return head{}, "", false, nil
+	}
+	if err != nil {
+		return head{}, "", false, fmt.Errorf("sqlitestore: read head: %w", err)
+	}
+	defer rc.Close()
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		return head{}, "", false, fmt.Errorf("sqlitestore: read head: %w", err)
+	}
+	if err := json.Unmarshal(data, &h); err != nil {
+		return head{}, "", false, fmt.Errorf("sqlitestore: parse head %s: %w", key, err)
+	}
+	return h, info.ETag, true, nil
+}
+
+func writeHead(ctx context.Context, store objstore.Store, key string, h head, opts objstore.PutOptions) (string, error) {
+	data, err := json.Marshal(h)
+	if err != nil {
+		return "", err
+	}
+	return store.Put(ctx, key, bytes.NewReader(data), opts)
+}
+
+// claimHead makes this process the writer: it replaces the head with the
+// next generation, keeping the pointer to the current replica. From then on
+// the previous writer fails its check after every sync.
+func claimHead(ctx context.Context, store objstore.Store, key string) (h head, etag string, err error) {
+	writer := newWriterID()
+	for range claimAttempts {
+		cur, curETag, found, err := readHead(ctx, store, key)
+		if err != nil {
+			return head{}, "", err
+		}
+		h = head{Generation: cur.Generation + 1, Writer: writer, Data: cur.Data}
+		opts := objstore.PutOptions{IfNoneMatch: true}
+		if found {
+			opts = objstore.PutOptions{IfMatch: curETag}
+		}
+		etag, err = writeHead(ctx, store, key, h, opts)
+		if err == nil {
+			return h, etag, nil
+		}
+		if !errors.Is(err, objstore.ErrPreconditionFailed) {
+			return head{}, "", fmt.Errorf("sqlitestore: claim head: %w", err)
+		}
+		// Another writer replaced the head in between. Claim on top of it.
+	}
+	return head{}, "", fmt.Errorf("sqlitestore: claim head: gave up after %d attempts", claimAttempts)
+}
+
+// publishHead points the head at the directory of this writer, once the
+// database has been copied there. It fails with ErrFenced when another
+// writer has claimed the store since claimHead.
+func publishHead(ctx context.Context, store objstore.Store, key string, h head, etag string) (head, string, error) {
+	h.Data = h.Generation
+	newETag, err := writeHead(ctx, store, key, h, objstore.PutOptions{IfMatch: etag})
+	if errors.Is(err, objstore.ErrPreconditionFailed) {
+		return head{}, "", fmt.Errorf("%w: %w", metastore.ErrFenced, err)
+	}
+	if err != nil {
+		return head{}, "", fmt.Errorf("sqlitestore: publish head: %w", err)
+	}
+	return h, newETag, nil
+}
+
+// removeOtherGenerations deletes the replica directories of every generation
+// but keep.
+func removeOtherGenerations(ctx context.Context, store objstore.Store, prefix string, keep uint64) error {
+	keepRoot := generationRoot(prefix, keep) + "/"
+	for obj, err := range store.List(ctx, generationsRoot(prefix)) {
+		if err != nil {
+			return err
+		}
+		if strings.HasPrefix(obj.Key, keepRoot) {
+			continue
+		}
+		if err := store.Delete(ctx, obj.Key); err != nil {
+			return err
+		}
+	}
+	return nil
+}

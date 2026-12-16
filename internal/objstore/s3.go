@@ -69,9 +69,14 @@ func NewS3FromClient(client *s3.Client, bucket string) *S3 {
 	return &S3{client: client, uploader: transfermanager.New(client), bucket: bucket}
 }
 
-// Put uploads the body. Bodies larger than the uploader's part size are
-// sent as a multipart upload, and the condition then applies when the upload
-// is completed.
+// Put uploads the body. Bodies above the uploader's multipart threshold
+// (16 MiB) are sent as a multipart upload, and the condition then applies
+// when the upload is completed.
+//
+// A server may reject a conditional single-request upload before it has read
+// the whole body and close the connection. For a body of several megabytes
+// the client can then see a connection error instead of the 412, so callers
+// that depend on ErrPreconditionFailed should keep such bodies small.
 func (s *S3) Put(ctx context.Context, key string, body io.Reader, opts PutOptions) (string, error) {
 	if err := opts.validate(); err != nil {
 		return "", err

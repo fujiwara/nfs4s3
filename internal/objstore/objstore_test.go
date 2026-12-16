@@ -32,8 +32,8 @@ func TestS3(t *testing.T) {
 
 	t.Run("MultipartIfNoneMatch", func(t *testing.T) {
 		ctx := t.Context()
-		// Larger than the uploader's part size, so it goes multipart.
-		data := make([]byte, 12<<20)
+		// Above the uploader's multipart threshold of 16 MiB.
+		data := make([]byte, 20<<20)
 		if _, err := rand.Read(data); err != nil {
 			t.Fatal(err)
 		}
