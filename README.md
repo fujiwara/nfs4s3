@@ -6,7 +6,36 @@ The design is described in [docs/design.md](docs/design.md) (in Japanese).
 
 ## Status
 
-Work in progress. The server does not serve NFS yet.
+Work in progress. The server does not serve NFS yet. Milestone M0 of the design, the storage foundation, is implemented:
+
+| Package | Contents |
+| --- | --- |
+| `internal/objstore` | Object store abstraction with conditional writes (`If-None-Match`, `If-Match`), an S3 implementation and an in-memory implementation for tests |
+| `internal/metastore` | Interface of the metadata store: `Get`, `MultiGet`, `Scan`, `Commit`, `Close`, and the `ErrFenced` error |
+| `internal/metastore/sqlitestore` | Metadata store on SQLite, replicated by [Litestream](https://litestream.io/) embedded as a library. Pure Go |
+| `internal/metastore/slatedbstore` | Metadata store on [SlateDB](https://slatedb.io/). Needs cgo and a shared library, so it is only built with the `slatedb` build tag |
+| `internal/metastore/metastoretest` | Conformance suite and benchmark that both metadata stores run |
+| `internal/segment` | Format of the data segments: writer, range reads, checksums |
+
+The server uses the SQLite metadata store. The SlateDB one is kept as an alternative; see [ADR 0001](docs/ADR/0001-m0-storage-foundation.md).
+
+## Development
+
+```console
+$ make test          # everything except the SlateDB metadata store
+$ make test-slatedb  # the SlateDB metadata store
+$ make bench         # commit benchmark of both metadata stores
+```
+
+`make test-slatedb` and `make bench` first build the `slatedb_uniffi` shared library from the SlateDB sources into `lib/`, at the version `go.mod` requires. This needs `git` and `rustup`, and takes a few minutes the first time.
+
+Tests that need S3 run against an S3 compatible server:
+
+- When `NFS4S3_TEST_S3_ENDPOINT` is set, they use that endpoint with the credentials in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. The server must support conditional writes.
+- Otherwise they run [versitygw](https://github.com/versity/versitygw) in a container, which needs `docker`.
+- With neither, they are skipped.
+
+Decisions are recorded in [docs/ADR](docs/ADR).
 
 ## LICENSE
 

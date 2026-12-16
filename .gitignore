@@ -19,3 +19,7 @@
 # Build outputs
 /nfs4s3
 /dist/
+
+# SlateDB native library built by scripts/build-slatedb.sh
+/lib/
+/.cache/

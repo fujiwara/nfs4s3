@@ -1,0 +1,179 @@
+package objstore
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"iter"
+	"net/http"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
+)
+
+// S3Config is the location of a bucket.
+type S3Config struct {
+	Bucket string
+	Region string
+
+	// Endpoint overrides the endpoint URL. Set it for S3 compatible
+	// servers.
+	Endpoint string
+
+	// UsePathStyle forces path-style addressing, which most S3 compatible
+	// servers need.
+	UsePathStyle bool
+}
+
+// S3 is a Store backed by an S3 general purpose bucket. Credentials come
+// from the default AWS credential chain.
+type S3 struct {
+	client   *s3.Client
+	uploader *transfermanager.Client
+	bucket   string
+}
+
+var _ Store = (*S3)(nil)
+
+// NewS3 opens the bucket described by cfg.
+func NewS3(ctx context.Context, cfg S3Config) (*S3, error) {
+	if cfg.Bucket == "" {
+		return nil, errors.New("objstore: bucket is required")
+	}
+	awsCfg, err := awsconfig.LoadDefaultConfig(ctx, func(o *awsconfig.LoadOptions) error {
+		if cfg.Region != "" {
+			o.Region = cfg.Region
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("objstore: load AWS config: %w", err)
+	}
+	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
+		if cfg.Endpoint != "" {
+			o.BaseEndpoint = aws.String(cfg.Endpoint)
+		}
+		o.UsePathStyle = cfg.UsePathStyle
+		// Range reads carry no checksum to validate; do not log each one.
+		o.DisableLogOutputChecksumValidationSkipped = true
+	})
+	return NewS3FromClient(client, cfg.Bucket), nil
+}
+
+// NewS3FromClient wraps an existing client.
+func NewS3FromClient(client *s3.Client, bucket string) *S3 {
+	return &S3{client: client, uploader: transfermanager.New(client), bucket: bucket}
+}
+
+// Put uploads the body. Bodies larger than the uploader's part size are
+// sent as a multipart upload, and the condition then applies when the upload
+// is completed.
+func (s *S3) Put(ctx context.Context, key string, body io.Reader, opts PutOptions) (string, error) {
+	if err := opts.validate(); err != nil {
+		return "", err
+	}
+	in := &transfermanager.UploadObjectInput{Bucket: &s.bucket, Key: &key, Body: body}
+	if opts.IfNoneMatch {
+		in.IfNoneMatch = aws.String("*")
+	}
+	if opts.IfMatch != "" {
+		in.IfMatch = aws.String(opts.IfMatch)
+	}
+	out, err := s.uploader.UploadObject(ctx, in)
+	if err != nil {
+		return "", fmt.Errorf("put %s: %w", key, s3Error(err))
+	}
+	return aws.ToString(out.ETag), nil
+}
+
+func (s *S3) Get(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
+	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &s.bucket, Key: &key})
+	if err != nil {
+		return nil, ObjectInfo{}, fmt.Errorf("get %s: %w", key, s3Error(err))
+	}
+	info := ObjectInfo{
+		Key:          key,
+		Size:         aws.ToInt64(out.ContentLength),
+		ETag:         aws.ToString(out.ETag),
+		LastModified: aws.ToTime(out.LastModified),
+	}
+	return out.Body, info, nil
+}
+
+func (s *S3) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	if offset < 0 || length <= 0 {
+		return nil, fmt.Errorf("objstore: invalid range offset=%d length=%d", offset, length)
+	}
+	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: &s.bucket,
+		Key:    &key,
+		Range:  aws.String(fmt.Sprintf("bytes=%d-%d", offset, offset+length-1)),
+	})
+	if err != nil {
+		return nil, fmt.Errorf("get %s [%d,+%d): %w", key, offset, length, s3Error(err))
+	}
+	return out.Body, nil
+}
+
+func (s *S3) Head(ctx context.Context, key string) (ObjectInfo, error) {
+	out, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &s.bucket, Key: &key})
+	if err != nil {
+		return ObjectInfo{}, fmt.Errorf("head %s: %w", key, s3Error(err))
+	}
+	return ObjectInfo{
+		Key:          key,
+		Size:         aws.ToInt64(out.ContentLength),
+		ETag:         aws.ToString(out.ETag),
+		LastModified: aws.ToTime(out.LastModified),
+	}, nil
+}
+
+func (s *S3) Delete(ctx context.Context, key string) error {
+	if _, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &s.bucket, Key: &key}); err != nil {
+		return fmt.Errorf("delete %s: %w", key, s3Error(err))
+	}
+	return nil
+}
+
+func (s *S3) List(ctx context.Context, prefix string) iter.Seq2[ObjectInfo, error] {
+	return func(yield func(ObjectInfo, error) bool) {
+		p := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{Bucket: &s.bucket, Prefix: &prefix})
+		for p.HasMorePages() {
+			page, err := p.NextPage(ctx)
+			if err != nil {
+				yield(ObjectInfo{}, fmt.Errorf("list %s: %w", prefix, s3Error(err)))
+				return
+			}
+			for _, obj := range page.Contents {
+				info := ObjectInfo{
+					Key:          aws.ToString(obj.Key),
+					Size:         aws.ToInt64(obj.Size),
+					ETag:         aws.ToString(obj.ETag),
+					LastModified: aws.ToTime(obj.LastModified),
+				}
+				if !yield(info, nil) {
+					return
+				}
+			}
+		}
+	}
+}
+
+// s3Error maps the HTTP status of an S3 error to the errors of this package.
+func s3Error(err error) error {
+	var re *smithyhttp.ResponseError
+	if !errors.As(err, &re) {
+		return err
+	}
+	switch re.HTTPStatusCode() {
+	case http.StatusNotFound:
+		return fmt.Errorf("%w: %w", ErrNotFound, err)
+	case http.StatusPreconditionFailed:
+		return fmt.Errorf("%w: %w", ErrPreconditionFailed, err)
+	}
+	return err
+}

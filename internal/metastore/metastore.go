@@ -1,0 +1,105 @@
+// Package metastore defines the ordered key-value store that holds the
+// file system metadata.
+//
+// The interface is deliberately thin so that every implementation keeps the
+// same semantics. Implementation specific features (transactions with
+// conflict detection, merge operators, TTL, snapshots) are not exposed.
+package metastore
+
+import (
+	"context"
+	"errors"
+)
+
+var (
+	// ErrFenced is returned once another writer has taken over the store.
+	// The caller must terminate the process when it sees this error.
+	ErrFenced = errors.New("metastore: fenced by another writer")
+
+	// ErrClosed is returned by operations on a closed store.
+	ErrClosed = errors.New("metastore: closed")
+)
+
+// KV is a key and its value.
+type KV struct {
+	Key   []byte
+	Value []byte
+}
+
+// Store is an ordered key-value store persisted to S3.
+//
+// Implementations must be safe for concurrent use. Only one process may
+// write to a store: opening it fences the previous writer.
+type Store interface {
+	// Get returns the value of a key, or nil when the key does not exist.
+	// The value of an existing key is never nil.
+	Get(ctx context.Context, key []byte) ([]byte, error)
+
+	// MultiGet returns the values of the keys in the same order. The
+	// entry of a missing key is nil.
+	MultiGet(ctx context.Context, keys [][]byte) ([][]byte, error)
+
+	// Scan returns up to limit entries whose key has the prefix and is
+	// not less than start, in ascending bytewise order. A nil start scans
+	// from the beginning of the prefix. It does not give a consistent
+	// view against concurrent commits.
+	Scan(ctx context.Context, prefix, start []byte, limit int) ([]KV, error)
+
+	// Commit applies the batch atomically and returns after it has been
+	// persisted to S3. When it returns an error other than ErrFenced, the
+	// batch may or may not have been applied.
+	Commit(ctx context.Context, batch *Batch) error
+
+	// Close completes the commits in progress and closes the store.
+	Close(ctx context.Context) error
+}
+
+// Op is a single mutation in a Batch.
+type Op struct {
+	Key    []byte
+	Value  []byte
+	Delete bool
+}
+
+// Batch is a set of mutations applied atomically by Store.Commit. When a
+// key is mutated more than once, the last mutation wins.
+type Batch struct {
+	ops []Op
+}
+
+// Put sets the value of a key. A nil value is stored as an empty value.
+func (b *Batch) Put(key, value []byte) {
+	if value == nil {
+		value = []byte{}
+	}
+	b.ops = append(b.ops, Op{Key: key, Value: value})
+}
+
+// Delete removes a key.
+func (b *Batch) Delete(key []byte) {
+	b.ops = append(b.ops, Op{Key: key, Delete: true})
+}
+
+// Len returns the number of mutations.
+func (b *Batch) Len() int {
+	return len(b.ops)
+}
+
+// Ops returns the mutations in the order they were added.
+func (b *Batch) Ops() []Op {
+	return b.ops
+}
+
+// PrefixEnd returns the smallest key greater than every key with the
+// prefix, or nil when there is no such key.
+func PrefixEnd(prefix []byte) []byte {
+	for i := len(prefix) - 1; i >= 0; i-- {
+		if prefix[i] != 0xff {
+			end := make([]byte, i+1)
+			copy(end, prefix)
+			end[i]++
+			return end
+		}
+	}
+	return nil
+}
