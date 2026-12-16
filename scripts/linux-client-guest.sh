@@ -5,8 +5,14 @@ echo NFS4S3-TEST-BEGIN
 uname -r
 
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq
-apt-get install -y -qq nfs-common git >/dev/null
+# A mirror that is being updated fails for a moment.
+for try in 1 2 3 4 5; do
+    if apt-get update -qq && apt-get install -y -qq nfs-common git curl python3 >/dev/null; then
+        break
+    fi
+    test $try != 5
+    sleep 20
+done
 
 mnt=/mnt/nfs
 mkdir -p $mnt
@@ -102,6 +108,35 @@ echo after >&3
 test "$(cat <&4)" = "$(printf 'before\nafter')"
 exec 3>&- 4<&-
 test -z "$(ls -A $mnt | grep -v -e '^clone$' -e '^many$' -e '^dir$' -e '^private$' -e '^big$' || true)"
+
+# An open file and a lock on it survive a restart of the server: the client
+# reclaims both, and the process that holds them notices nothing.
+cat >/root/holder.py <<'PY'
+import fcntl, os, sys, time
+path = sys.argv[1]
+fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+os.write(fd, b"before\n")
+os.fsync(fd)
+fcntl.lockf(fd, fcntl.LOCK_EX, 100, 0)
+open("/tmp/holder-ready", "w").close()
+while not os.path.exists("/tmp/restarted"):
+    time.sleep(0.1)
+os.write(fd, b"after\n")
+os.fsync(fd)
+assert os.pread(fd, 100, 0) == b"before\nafter\n"
+fcntl.lockf(fd, fcntl.LOCK_UN, 100, 0)
+fcntl.lockf(fd, fcntl.LOCK_SH, 10, 200)
+os.close(fd)
+PY
+python3 /root/holder.py $mnt/locked &
+holder=$!
+while [ ! -e /tmp/holder-ready ]; do sleep 0.1; done
+curl --fail --silent --show-error "http://10.0.2.2:$HTTP_PORT/restart"
+touch /tmp/restarted
+wait $holder
+test "$(cat $mnt/locked)" = "$(printf 'before\nafter')"
+ls -la $mnt
+rm $mnt/locked
 
 # Everything is still there after the cache of the client is gone.
 sum_before=$(cd $mnt && find . -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum)

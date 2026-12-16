@@ -233,12 +233,6 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 		inoBatch: inoBatch, scanPageSize: scanPageSize,
 	}
 
-	// Files that were removed while open have lost whoever had them
-	// open with the previous instance.
-	if err := fs.reclaimOrphans(ctx); err != nil {
-		return nil, err
-	}
-
 	bg, cancel := context.WithCancel(context.Background())
 	fs.stop = cancel
 	if opts.FlushInterval > 0 {

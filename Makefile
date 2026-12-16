@@ -1,4 +1,4 @@
-.PHONY: clean test test-slatedb test-linux-client test-pynfs bench install dist
+.PHONY: clean test test-slatedb test-linux-client test-pjdfstest test-pynfs bench install dist
 
 # The SlateDB metadata store links against a shared library through cgo.
 SLATEDB_ENV = CGO_ENABLED=1 CGO_LDFLAGS="-L$(CURDIR)/lib" LD_LIBRARY_PATH="$(CURDIR)/lib" DYLD_LIBRARY_PATH="$(CURDIR)/lib"
@@ -25,6 +25,10 @@ bench: lib/slatedb.version
 # Mounts the server from a Linux virtual machine. Needs docker and QEMU with KVM.
 test-linux-client:
 	scripts/linux-client-test.sh
+
+# Runs pjdfstest on a mount in the Linux virtual machine.
+test-pjdfstest:
+	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-pjdfstest.sh TIMEOUT=3000 scripts/linux-client-test.sh
 
 # Runs the pynfs protocol tests against the server. Needs docker.
 test-pynfs:

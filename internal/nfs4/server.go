@@ -65,6 +65,14 @@ type Server struct {
 	owner string
 
 	fenced sync.Once
+
+	// recMu serializes the changes of the stored client records, and
+	// recorded is the owners that have one.
+	recMu    sync.Mutex
+	recorded map[string]bool
+	// recovered is closed when Serve has read what the previous
+	// instance left.
+	recovered chan struct{}
 }
 
 // NewServer returns a server for a file system.
@@ -88,11 +96,13 @@ func NewServer(fs *vfs.FS, cfg Config) *Server {
 		cfg.Now = time.Now
 	}
 	s := &Server{
-		fs:    fs,
-		cfg:   cfg,
-		log:   cfg.Logger,
-		state: newStateTable(cfg.Now()),
-		owner: fmt.Sprintf("nfs4s3-%016x", fs.ID()),
+		fs:        fs,
+		cfg:       cfg,
+		log:       cfg.Logger,
+		state:     newStateTable(cfg.Now()),
+		recorded:  make(map[string]bool),
+		recovered: make(chan struct{}),
+		owner:     fmt.Sprintf("nfs4s3-%016x", fs.ID()),
 	}
 	// crypto/rand.Read never fails.
 	_, _ = rand.Read(s.writeVerifier[:])
@@ -101,23 +111,115 @@ func NewServer(fs *vfs.FS, cfg Config) *Server {
 
 // unlockState gives up the lock of the state table, and then tells the VFS
 // about the files that are no longer open, which can take a commit.
+// It also writes the client records that changed, before the reply to the
+// request that changed them is sent, and cleans up after the grace period.
 func (s *Server) unlockState() {
-	released := s.state.released
-	s.state.released = nil
-	s.state.mu.Unlock()
+	t := s.state
+	released, owners, graceEnded := t.released, t.changedOwners, t.graceEnded
+	t.released, t.changedOwners, t.graceEnded = nil, nil, false
+	opens, locks := t.reclaimedOpens, t.reclaimedLocks
+	t.mu.Unlock()
+	// This must happen even when the request that caused it is
+	// cancelled.
+	ctx := context.Background()
 	for _, ino := range released {
-		// This must happen even when the request that caused it is
-		// cancelled.
-		if err := s.fs.Release(context.Background(), ino); err != nil {
-			s.log.Error("failed to release a file", "inode", ino, "error", err)
+		if err := s.fs.Release(ctx, ino); err != nil {
+			s.storeFailed("failed to release a file", err)
+		}
+	}
+	for _, owner := range owners {
+		s.syncRecord(ctx, owner)
+	}
+	if graceEnded {
+		s.log.Info("the grace period is over", "reclaimed_opens", opens, "reclaimed_locks", locks)
+		// Nobody can reclaim an open of a file without a name now.
+		if err := s.fs.ReclaimOrphans(ctx); err != nil {
+			s.storeFailed("failed to delete the files that were removed while open", err)
 		}
 	}
 }
 
-// expireClients discards the clients whose lease has run out.
-func (s *Server) expireClients() {
+// syncRecord makes the stored record of a client owner what it should be:
+// there if the owner has a confirmed client or may still reclaim, and not
+// otherwise. Deciding under recMu makes the last write the right one when
+// two changes of an owner race.
+func (s *Server) syncRecord(ctx context.Context, owner string) {
+	s.recMu.Lock()
+	defer s.recMu.Unlock()
 	s.state.mu.Lock()
-	n := s.state.expire(s.cfg.Now(), s.cfg.LeaseTime)
+	want := s.state.confirmed[owner] != nil || s.state.reclaimable[owner]
+	s.state.mu.Unlock()
+	if want == s.recorded[owner] {
+		return
+	}
+	var err error
+	if want {
+		err = s.fs.PutClientRecord(ctx, []byte(owner))
+	} else {
+		err = s.fs.DeleteClientRecord(ctx, []byte(owner))
+	}
+	if err != nil {
+		s.storeFailed("failed to update a client record", err)
+		return
+	}
+	if want {
+		s.recorded[owner] = true
+	} else {
+		delete(s.recorded, owner)
+	}
+}
+
+// storeFailed handles a failure to write state outside an operation.
+func (s *Server) storeFailed(msg string, err error) {
+	if errors.Is(err, metastore.ErrFenced) {
+		s.onFenced(err)
+		return
+	}
+	s.log.Error(msg, "error", err)
+}
+
+func (s *Server) onFenced(err error) {
+	s.fenced.Do(func() {
+		s.log.Error("the metadata store is fenced: another server has taken over the file system")
+		if s.cfg.OnFenced != nil {
+			s.cfg.OnFenced(err)
+		}
+	})
+}
+
+// recover reads what the previous instance of the server left: the
+// clients that may reclaim their state, for whom the grace period starts.
+func (s *Server) recover(ctx context.Context) error {
+	names, err := s.fs.ClientRecords(ctx)
+	if err != nil {
+		return fmt.Errorf("reading the client records: %w", err)
+	}
+	if len(names) == 0 {
+		// Nobody to wait for.
+		return s.fs.ReclaimOrphans(ctx)
+	}
+	owners := make([]string, len(names))
+	s.recMu.Lock()
+	for i, n := range names {
+		owners[i] = string(n)
+		s.recorded[owners[i]] = true
+	}
+	s.recMu.Unlock()
+	s.state.mu.Lock()
+	now := s.cfg.Now()
+	s.state.startGrace(owners, now.Add(s.cfg.LeaseTime), now.Add(2*s.cfg.LeaseTime))
+	s.state.mu.Unlock()
+	s.log.Info("grace period started", "clients", len(owners), "duration", s.cfg.LeaseTime)
+	return nil
+}
+
+// expireClients discards the clients whose lease has run out, and ends the
+// grace period when its time is up.
+func (s *Server) expireClients() {
+	now := s.cfg.Now()
+	s.state.mu.Lock()
+	s.state.inGrace(now)
+	n := s.state.expire(now, s.cfg.LeaseTime)
 	s.unlockState()
 	if n > 0 {
 		s.log.Info("expired clients", "count", n)
@@ -126,6 +228,12 @@ func (s *Server) expireClients() {
 
 // Serve serves NFS on a listener until the context is done.
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
+	err := s.recover(ctx)
+	close(s.recovered)
+	if err != nil {
+		l.Close()
+		return err
+	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -196,6 +304,9 @@ type compound struct {
 	savedHasStateid bool
 	principal       principal
 	requestSize     int
+	// denied is the result of a LOCK or LOCKT that failed with
+	// NFS4ERR_DENIED.
+	denied []byte
 
 	ops     int // number of operations in the request
 	index   int // of the operation being executed
@@ -294,6 +405,10 @@ func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.Acce
 				// SETATTR reports the attributes it set even when
 				// it fails: none.
 				e.Uint32(0)
+			}
+			if status == ErrDenied {
+				// LOCK and LOCKT say who holds the lock.
+				e.Raw(c.denied)
 			}
 			e.SetUint32(statusAt, status)
 		}
@@ -419,12 +534,7 @@ func (c *compound) status(err error) uint32 {
 	case errors.Is(err, vfs.ErrBadCookie):
 		return ErrBadCookie
 	case errors.Is(err, metastore.ErrFenced):
-		c.fenced.Do(func() {
-			c.log.Error("the metadata store is fenced: another server has taken over the file system")
-			if c.cfg.OnFenced != nil {
-				c.cfg.OnFenced(err)
-			}
-		})
+		c.onFenced(err)
 		return ErrServerfault
 	case c.ctx.Err() != nil:
 		// The server is shutting down or the client is gone.
@@ -478,5 +588,9 @@ func init() {
 		opNverify:     (*compound).opNverify,
 		opTestStateid: (*compound).opTestStateid,
 		opFreeStateid: (*compound).opFreeStateid,
+
+		opLock:  (*compound).opLock,
+		opLockt: (*compound).opLockt,
+		opLocku: (*compound).opLocku,
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/metastore/sqlitestore"
 	"github.com/fujiwara/nfs4s3/internal/objstore"
 	"github.com/fujiwara/nfs4s3/internal/rpc"
@@ -20,7 +21,14 @@ type testServer struct {
 	addr string
 }
 
-func newTestFS(t testing.TB) *vfs.FS {
+// testStores is the stores of a file system, which outlive the instances
+// of the file system and of the server that tests start on them.
+type testStores struct {
+	objs objstore.Store
+	meta metastore.Store
+}
+
+func newTestStores(t testing.TB) *testStores {
 	t.Helper()
 	ctx := context.Background()
 	objs := objstore.NewMemory()
@@ -37,12 +45,23 @@ func newTestFS(t testing.TB) *vfs.FS {
 	if err := vfs.Mkfs(ctx, meta, vfs.MkfsOptions{Mode: 0o1777}); err != nil {
 		t.Fatal(err)
 	}
-	fs, err := vfs.Open(ctx, meta, objs, vfs.Options{FSID: "fs-test", FlushInterval: -1})
+	return &testStores{objs: objs, meta: meta}
+}
+
+// open opens the file system, as a start of the server does.
+func (s *testStores) open(t testing.TB) *vfs.FS {
+	t.Helper()
+	fs, err := vfs.Open(context.Background(), s.meta, s.objs, vfs.Options{FSID: "fs-test", FlushInterval: -1})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = fs.Close(context.Background()) })
 	return fs
+}
+
+func newTestFS(t testing.TB) *vfs.FS {
+	t.Helper()
+	return newTestStores(t).open(t)
 }
 
 func startTestServer(t *testing.T, fs *vfs.FS, cfg Config) *testServer {
@@ -55,6 +74,7 @@ func startTestServer(t *testing.T, fs *vfs.FS, cfg Config) *testServer {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- srv.Serve(ctx, l) }()
+	<-srv.recovered
 	t.Cleanup(func() {
 		cancel()
 		select {
@@ -67,6 +87,15 @@ func startTestServer(t *testing.T, fs *vfs.FS, cfg Config) *testServer {
 		}
 	})
 	return &testServer{fs: fs, srv: srv, addr: l.Addr().String()}
+}
+
+// endGrace ends the grace period of the server, if it is in one.
+func (s *testServer) endGrace() {
+	s.srv.state.mu.Lock()
+	if s.srv.state.grace {
+		s.srv.state.endGrace()
+	}
+	s.srv.unlockState()
 }
 
 func newTestServer(t *testing.T) *testServer {
@@ -190,7 +219,8 @@ func (c *testClient) send(request []byte, ops []op) *result {
 	if d.Err() != nil {
 		c.t.Fatalf("malformed reply: %x", reply)
 	}
-	if len(d.Remaining()) != 0 {
+	// A denied lock is followed by who holds the lock; see denied.
+	if len(d.Remaining()) != 0 && r.status != ErrDenied {
 		c.t.Fatalf("%d bytes left in the reply after %d results", len(d.Remaining()), n)
 	}
 	if n > 0 && r.status != r.statuses[n-1] {

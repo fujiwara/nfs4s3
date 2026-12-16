@@ -8,6 +8,7 @@
 #
 # Environment:
 #   GUEST_SCRIPT  script to run in the guest (default: scripts/linux-client-guest.sh)
+#   SERVE_ARGS    more arguments for the serve command
 #   KEEP          set to keep the work directory for inspection
 set -euo pipefail
 
@@ -33,6 +34,7 @@ cleanup() {
     for pid in "${pids[@]}"; do
         kill "$pid" 2>/dev/null || true
     done
+    stop_nfs
     wait 2>/dev/null || true
     if [ -n "$s3_container" ]; then
         docker rm --force "$s3_container" >/dev/null 2>&1 || true
@@ -47,7 +49,8 @@ trap cleanup EXIT
 
 . "$root/scripts/lib-test-server.sh"
 start_s3
-start_nfs --no-root-squash
+# shellcheck disable=SC2086
+start_nfs --no-root-squash ${SERVE_ARGS:-}
 
 # The seed that cloud-init fetches: it runs the guest script and powers off.
 seed=$work/seed
@@ -63,11 +66,14 @@ write_files:
     encoding: b64
     content: $(base64 --wrap=0 "$guest_script")
 runcmd:
-  - [bash, -c, "NFS_PORT=$nfs_port /root/guest.sh >/root/guest.log 2>&1; rc=\$?; (cat /root/guest.log; dmesg | grep -i nfs | tail -n 20; echo NFS4S3-TEST-EXIT=\$rc) >/dev/ttyS0; poweroff -f"]
+  - [bash, -c, "NFS_PORT=$nfs_port HTTP_PORT=$http_port /root/guest.sh >/root/guest.log 2>&1; rc=\$?; (cat /root/guest.log; dmesg | grep -i nfs | tail -n 20; echo NFS4S3-TEST-EXIT=\$rc) >/dev/ttyS0; poweroff -f"]
 YAML
 } >"$seed/user-data"
 touch "$seed/vendor-data"
-python3 -m http.server --bind 127.0.0.1 --directory "$seed" "$http_port" >"$work/http.log" 2>&1 &
+python3 "$root/scripts/test-httpd.py" "$http_port" "$seed" "$work" >"$work/http.log" 2>&1 &
+pids+=($!)
+# The guest restarts the server by asking the HTTP server.
+serve_restarts &
 pids+=($!)
 
 qemu-img create -q -f qcow2 -b "$image" -F qcow2 "$work/disk.qcow2" 8G
@@ -80,7 +86,14 @@ timeout "$timeout" qemu-system-x86_64 -enable-kvm -cpu host -m 2048 -smp 2 \
     || echo "qemu ended with status $?"
 
 sed -n '/NFS4S3-TEST-BEGIN/,$p' "$work/console.log" | tr -d '\r'
-if grep -q 'NFS4S3-TEST-EXIT=0' "$work/console.log"; then
+# The default guest script holds a lock across a restart of the server. The
+# client would not notice if the server forgot it, so ask the server.
+reclaimed=ok
+if [ -z "${GUEST_SCRIPT:-}" ] && ! grep -q 'grace period is over.*reclaimed_locks=[1-9]' "$work/server.log"; then
+    echo "the server did not log that a lock was reclaimed"
+    reclaimed=missing
+fi
+if grep -q 'NFS4S3-TEST-EXIT=0' "$work/console.log" && [ $reclaimed = ok ]; then
     echo "PASS"
 else
     echo "--- server log ---"

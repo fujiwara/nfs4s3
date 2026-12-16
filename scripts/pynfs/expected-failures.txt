@@ -2,11 +2,6 @@
 # reason. scripts/pynfs-test.sh fails when any other test fails, and when one
 # of these passes.
 
-# Byte-range locks are not implemented yet (M4).
-COUR2
-CSID2
-CSID4
-
 # The server never grants delegations, which is allowed: they need a
 # callback channel that it does not use.
 DELEG1
@@ -20,3 +15,11 @@ DELEG23
 DELEG24
 DELEG25
 DELEG26
+
+# Reboot tests with a thousand clients. The clients are created one after
+# the other and do not renew their leases, which takes longer than the 15
+# seconds of lease time the tests run with, so the server has expired the
+# first ones before it is restarted. They pass with LEASE_TIME=200s.
+REBT2c
+REBT3c
+REBT4c

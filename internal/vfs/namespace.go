@@ -585,6 +585,10 @@ func (fs *FS) SetAttr(ctx context.Context, cred Cred, ino uint64, sa SetAttr) (A
 	var b metastore.Batch
 
 	chown := (sa.UID != nil && *sa.UID != n.UID) || (sa.GID != nil && *sa.GID != n.GID)
+	if (sa.UID != nil || sa.GID != nil) && !owner {
+		// Also when the values are those the file has.
+		return Attr{}, ErrPerm
+	}
 	if sa.UID != nil && *sa.UID != n.UID && !cred.isRoot() {
 		return Attr{}, ErrPerm
 	}

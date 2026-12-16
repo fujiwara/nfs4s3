@@ -49,6 +49,7 @@ type ServeCmd struct {
 	Listen        string        `help:"Address to listen on." default:"0.0.0.0:2049" env:"NFS4S3_LISTEN"`
 	NoRootSquash  bool          `help:"Do not map UID 0 and GID 0 to 65534." env:"NFS4S3_NO_ROOT_SQUASH"`
 	FlushInterval time.Duration `help:"How long written data may stay in memory before it is uploaded." default:"5s" env:"NFS4S3_FLUSH_INTERVAL"`
+	LeaseTime     time.Duration `help:"How long a client keeps its state without contact, and how long clients may reclaim state after a restart." default:"90s" env:"NFS4S3_LEASE_TIME"`
 
 	// onListen, if set, is called with the address the server listens on.
 	onListen func(net.Addr)
@@ -166,6 +167,10 @@ func (cli *CLI) init(ctx context.Context, logger *slog.Logger) (err error) {
 }
 
 func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
+	// Zero stands for the default.
+	if cli.Serve.LeaseTime != 0 && cli.Serve.LeaseTime < time.Second {
+		return errors.New("the lease time must be at least a second")
+	}
 	// Shutting down takes requests to S3, which must not be cut short
 	// by the signal that asked for it.
 	shutdown := context.WithoutCancel(ctx)
@@ -205,8 +210,9 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 	}()
 
 	srv := nfs4.NewServer(fs, nfs4.Config{
-		Logger:   logger,
-		OnFenced: func(error) { fenced() },
+		LeaseTime: cli.Serve.LeaseTime,
+		Logger:    logger,
+		OnFenced:  func(error) { fenced() },
 	})
 	l, err := net.Listen("tcp", cli.Serve.Listen)
 	if err != nil {

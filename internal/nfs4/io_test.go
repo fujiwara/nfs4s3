@@ -106,6 +106,7 @@ func TestOpenReadWrite(t *testing.T) {
 	c.ok(putfh(fh), closeOp(res2.stateid))
 	// The data survives a restart of the server; the verifier does not.
 	s2 := startTestServer(t, s.fs, Config{})
+	s2.endGrace()
 	c2 := s2.connect(t, alice)
 	c2.ok(putfh(fh), read(anonymousStateid, 0, 1<<20, &got, &eof), commit(&v))
 	if !bytes.Equal(got, data) {

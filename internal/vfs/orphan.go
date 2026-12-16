@@ -73,9 +73,12 @@ func (fs *FS) Release(ctx context.Context, ino uint64) error {
 	return fs.meta.Commit(ctx, &b)
 }
 
-// reclaimOrphans deletes the files that were removed while open and never
-// released, because the server stopped first.
-func (fs *FS) reclaimOrphans(ctx context.Context) error {
+// ReclaimOrphans deletes the files that were removed while open and never
+// released, because the server stopped first. Files that are held are left
+// to their Release. It is for whoever holds files to call it, once after a
+// start, when those who had files open before had their chance to open
+// them again.
+func (fs *FS) ReclaimOrphans(ctx context.Context) error {
 	var inos []uint64
 	err := fs.scan(ctx, []byte{kindOrphan}, nil, func(kv metastore.KV) (bool, error) {
 		if len(kv.Key) != 9 {
@@ -88,21 +91,29 @@ func (fs *FS) reclaimOrphans(ctx context.Context) error {
 		return err
 	}
 	for _, ino := range inos {
-		var b metastore.Batch
-		n, err := fs.getInode(ctx, ino)
-		switch {
-		case errors.Is(err, ErrStale):
-		case err != nil:
-			return err
-		case n.Nlink == 0:
-			if err := fs.deleteInode(ctx, &b, n); err != nil {
-				return err
-			}
-		}
-		b.Delete(orphanKey(ino))
-		if err := fs.meta.Commit(ctx, &b); err != nil {
+		if err := fs.reclaimOrphan(ctx, ino); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (fs *FS) reclaimOrphan(ctx context.Context, ino uint64) error {
+	defer fs.lock(ino)()
+	if fs.held(ino) {
+		return nil
+	}
+	var b metastore.Batch
+	n, err := fs.getInode(ctx, ino)
+	switch {
+	case errors.Is(err, ErrStale):
+	case err != nil:
+		return err
+	case n.Nlink == 0:
+		if err := fs.deleteInode(ctx, &b, n); err != nil {
+			return err
+		}
+	}
+	b.Delete(orphanKey(ino))
+	return fs.meta.Commit(ctx, &b)
 }

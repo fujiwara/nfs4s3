@@ -5,15 +5,15 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 ## VFS
 
 - **Changes to one directory are serialized on a durable commit.** Creating or removing entries in the same directory holds the directory lock until the commit is durable, about 15 ms each in local tests (a group commit does not help, because the next operation cannot start). Measure in M5; the design's fallback is to release the lock early and delay the reply by commit sequence number. See [ADR 0003](ADR/0003-m1-vfs.md).
-- **Files removed while open are deleted when the server starts**, not after a grace period: nothing can be reclaimed yet, so nobody could use them (M4).
 - **No cache of inodes and directory entries, no `MultiGet`.** Every operation reads with single `Get`s (M5).
 - **Segments are never deleted**, including those a failed flush uploaded without referring to them (M6).
 
 ## NFS server
 
-- **The client tests are not automated.** `make test-linux-client` (Ubuntu 24.04, kernel 6.8) and `make test-pynfs` pass when run by hand; they are not in CI, and no other kernel version has been tried.
-- **Nothing is reclaimed after a restart.** Client records are not stored, opens are gone, `CLAIM_PREVIOUS` gets `NFS4ERR_NO_GRACE`, and a Linux client reports I/O errors on files it had open (M4).
-- **No locks**: LOCK, LOCKT and LOCKU get `NFS4ERR_NOTSUPP` (M4). The pynfs tests that need them are listed in `scripts/pynfs/expected-failures.txt`.
+- **The client tests are not automated.** `make test-linux-client`, `make test-pjdfstest` (both Ubuntu 24.04, kernel 6.8) and `make test-pynfs` pass when run by hand; they are not in CI, and no other kernel version has been tried.
+- **A reclaim is not checked against what the client held.** During the grace period a recorded client may reclaim any open or lock, whether it had it before the restart or not; only the client's name is stored. Of two clients that reclaim conflicting state, the first one gets it. Only well-behaved clients are expected; the design stores no more than the names.
+- **A client that connects for the first time during the grace period waits it out**, up to the lease time (twice that while others keep reclaiming).
+- **Blocking locks are polled.** `READW_LT` and `WRITEW_LT` are answered like the non-blocking kinds, so a waiting client retries on its own schedule and can be overtaken.
 - **A client that misses its lease loses its state at once**, even if nobody else wants what it holds. The server is not "courteous".
 - **Removing a file that the same Linux client has open is not tested with a real client**: Linux renames such a file instead (`.nfsXXXX`). The server's own handling is covered by the Go tests only.
 - **The size of a reply is checked after the operations ran.** `NFS4ERR_REP_TOO_BIG` and `NFS4ERR_REP_TOO_BIG_TO_CACHE` can therefore follow an operation that already took effect. Clients size their sessions so that this does not happen.

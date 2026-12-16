@@ -18,6 +18,9 @@ const (
 	opGetattr           = 9
 	opGetfh             = 10
 	opLink              = 11
+	opLock              = 12
+	opLockt             = 13
+	opLocku             = 14
 	opLookup            = 15
 	opLookupp           = 16
 	opOpen              = 18
@@ -65,6 +68,7 @@ var opNames = map[uint32]string{
 	opSecinfoNoName: "SECINFO_NO_NAME", opSequence: "SEQUENCE",
 	opDestroyClientid: "DESTROY_CLIENTID", opReclaimComplete: "RECLAIM_COMPLETE",
 	opNverify: "NVERIFY", opVerify: "VERIFY", opFreeStateid: "FREE_STATEID", opTestStateid: "TEST_STATEID",
+	opLock: "LOCK", opLockt: "LOCKT", opLocku: "LOCKU",
 	opIllegal: "ILLEGAL",
 }
 
@@ -121,6 +125,7 @@ const (
 	ErrEncrAlgUnsupp        uint32 = 10079
 	ErrConnNotBoundToSesson uint32 = 10055
 	ErrSame                 uint32 = 10009
+	ErrDenied               uint32 = 10010
 	ErrLocked               uint32 = 10012
 	ErrGrace                uint32 = 10013
 	ErrShareDenied          uint32 = 10015
@@ -207,6 +212,11 @@ const (
 	shareAccessRead  = 1
 	shareAccessWrite = 2
 	shareAccessBoth  = 3
+
+	lockRead   = 1
+	lockWrite  = 2
+	lockReadW  = 3
+	lockWriteW = 4
 
 	shareDenyNone  = 0
 	shareDenyRead  = 1

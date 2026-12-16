@@ -498,6 +498,15 @@ func TestSetAttr(t *testing.T) {
 	wantErr(t, err, ErrPerm)
 	_, err = fs.SetAttr(ctx, bob, f.Ino, SetAttr{GID: u32(1001)})
 	wantErr(t, err, ErrPerm)
+	// Someone else may not even set the owner and group the file has;
+	// the owner may.
+	_, err = fs.SetAttr(ctx, bob, f.Ino, SetAttr{UID: u32(1000), GID: u32(7777)})
+	wantErr(t, err, ErrPerm)
+	_, err = fs.SetAttr(ctx, bob, f.Ino, SetAttr{GID: u32(7777)})
+	wantErr(t, err, ErrPerm)
+	if _, err := fs.SetAttr(ctx, alice, f.Ino, SetAttr{UID: u32(1000), GID: u32(7777)}); err != nil {
+		t.Errorf("chown by the owner to what the file has: %v", err)
+	}
 	if a, err := fs.SetAttr(ctx, alice, f.Ino, SetAttr{GID: u32(50)}); err != nil || a.GID != 50 {
 		t.Errorf("chgrp by the owner = %+v, %v", a, err)
 	}
@@ -955,13 +964,76 @@ func TestRemoveWhileOpen(t *testing.T) {
 	env.write(alice, g.Ino, 0, pattern(9000, 4))
 	env.commit(g.Ino)
 	env.crash()
+	// It is there until the reclamation, which spares what is held.
+	if a := env.attr(g.Ino); a.Nlink != 0 || a.Size != 9000 {
+		t.Errorf("orphan after a restart: %+v", a)
+	}
+	if err := env.fs.Hold(ctx, g.Ino); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.fs.ReclaimOrphans(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if a := env.attr(g.Ino); a.Nlink != 0 || a.Size != 9000 {
+		t.Errorf("held orphan after the reclamation: %+v", a)
+	}
+	if err := env.fs.Release(ctx, g.Ino); err != nil {
+		t.Fatal(err)
+	}
 	_, err = env.fs.GetAttr(ctx, g.Ino)
+	wantErr(t, err, ErrStale)
+	// Another one, which nobody holds.
+	o := env.create(alice, RootIno, "o", 0o644)
+	if err := env.fs.Hold(ctx, o.Ino); err != nil {
+		t.Fatal(err)
+	}
+	if err := tRemove(env.fs, ctx, alice, RootIno, "o"); err != nil {
+		t.Fatal(err)
+	}
+	env.crash()
+	if err := env.fs.ReclaimOrphans(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, err = env.fs.GetAttr(ctx, o.Ino)
 	wantErr(t, err, ErrStale)
 	if n := len(env.scanAll(extentPrefix(g.Ino))) + len(env.scanAll([]byte{kindOrphan})); n != 0 {
 		t.Errorf("%d keys left of the orphan after a restart", n)
 	}
 	if a := env.attr(h.Ino); a.Nlink != 1 {
 		t.Errorf("file with a name after a restart: %+v", a)
+	}
+	env.checkInvariants()
+}
+
+func TestClientRecords(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	for _, name := range []string{"client a", "client b", "client a"} {
+		if err := env.fs.PutClientRecord(ctx, []byte(name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := env.fs.DeleteClientRecord(ctx, []byte("unknown")); err != nil {
+		t.Fatal(err)
+	}
+	env.crash()
+	names, err := env.fs.ClientRecords(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, n := range names {
+		got = append(got, string(n))
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"client a", "client b"}) {
+		t.Errorf("records = %q", got)
+	}
+	if err := env.fs.DeleteClientRecord(ctx, []byte("client a")); err != nil {
+		t.Fatal(err)
+	}
+	if names, err = env.fs.ClientRecords(ctx); err != nil || len(names) != 1 || string(names[0]) != "client b" {
+		t.Errorf("records after a delete = %q, %v", names, err)
 	}
 	env.checkInvariants()
 }

@@ -1,7 +1,7 @@
 # Functions for the scripts that test the server with real clients. They
 # expect $root (the repository), $work (a scratch directory) and the array
 # pids, and set s3_container, endpoint and nfs_port. The caller cleans up:
-# kills the pids and removes the container.
+# calls stop_nfs, kills the pids and removes the container.
 
 free_port() {
     python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
@@ -56,21 +56,60 @@ PY
 # start_nfs builds the server, creates a file system and serves it on
 # 127.0.0.1:$nfs_port. Its arguments are passed to the serve command.
 start_nfs() {
-go build -o "$work/nfs4s3" "$root/cmd/nfs4s3"
-nfs_port=$(free_port)
-common=(--bucket nfs4s3-test --fs-id fs1 --endpoint "$endpoint" --path-style --dir "$work/local")
-"$work/nfs4s3" "${common[@]}" init --root-mode 1777
-"$work/nfs4s3" "${common[@]}" --log-level "${LOG_LEVEL:-info}" serve --listen "127.0.0.1:$nfs_port" "$@" \
-    >"$work/server.log" 2>&1 &
-pids+=($!)
-for _ in $(seq 300); do
-    if python3 -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1)' "$nfs_port" 2>/dev/null; then
-        return 0
-    fi
-    sleep 0.1
-done
-echo "the server did not start" >&2
-cat "$work/server.log" >&2
-return 1
+    go build -o "$work/nfs4s3" "$root/cmd/nfs4s3"
+    nfs_port=$(free_port)
+    nfs_common=(--bucket nfs4s3-test --fs-id fs1 --endpoint "$endpoint" --path-style --dir "$work/local")
+    nfs_serve_args=("$@")
+    "$work/nfs4s3" "${nfs_common[@]}" init --root-mode 1777
+    run_nfs
 }
 
+# run_nfs starts the server and waits until it accepts connections.
+run_nfs() {
+    "$work/nfs4s3" "${nfs_common[@]}" --log-level "${LOG_LEVEL:-info}" serve --listen "127.0.0.1:$nfs_port" "${nfs_serve_args[@]}" \
+        >>"$work/server.log" 2>&1 &
+    nfs_pid=$!
+    echo "$nfs_pid" >"$work/nfs.pid"
+    for _ in $(seq 300); do
+        if python3 -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1)' "$nfs_port" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    echo "the server did not start" >&2
+    cat "$work/server.log" >&2
+    return 1
+}
+
+# stop_nfs stops the server, whichever shell started it last.
+stop_nfs() {
+    if [ -e "$work/nfs.pid" ]; then
+        kill "$(cat "$work/nfs.pid")" 2>/dev/null || true
+    fi
+}
+
+# restart_nfs kills the server, as a crash would, and starts it again.
+restart_nfs() {
+    kill -KILL "$nfs_pid"
+    while kill -0 "$nfs_pid" 2>/dev/null; do
+        sleep 0.05
+    done
+    echo "--- the server was killed and starts again ---" >>"$work/server.log"
+    run_nfs
+}
+
+# serve_restarts restarts the server whenever the file $work/restart-request
+# appears, and answers with $work/restart-done. This lets a client that
+# cannot reach the process, in a container or a virtual machine with $work
+# or a way to create files in it, ask for a restart. Run it in the
+# background, in the shell that started the server.
+serve_restarts() {
+    while true; do
+        if [ -e "$work/restart-request" ]; then
+            rm -f "$work/restart-request"
+            restart_nfs
+            touch "$work/restart-done"
+        fi
+        sleep 0.2
+    done
+}

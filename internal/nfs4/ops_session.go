@@ -222,6 +222,10 @@ func (c *compound) opCreateSession() uint32 {
 		delete(t.unconfirmed, cl.owner)
 		t.confirmed[cl.owner] = cl
 		cl.confirmed = true
+		// The client is recorded before it hears of its session, so
+		// that it can reclaim whatever it gets after a restart of
+		// the server.
+		t.changedOwners = append(t.changedOwners, cl.owner)
 	}
 	cl.lastSeen = c.cfg.Now()
 
@@ -386,12 +390,12 @@ func (c *compound) opReclaimComplete() uint32 {
 		return OK
 	}
 	c.state.mu.Lock()
-	defer c.state.mu.Unlock()
+	defer c.unlockState()
 	if c.client.reclaimComplete {
 		return ErrCompleteAlready
 	}
-	// Nothing can be reclaimed, so there is nothing to wait for: from
-	// now on the client may open files.
-	c.client.reclaimComplete = true
+	// From now on the client may get new opens and locks, once the
+	// grace period is over.
+	c.state.reclaimDone(c.client)
 	return OK
 }

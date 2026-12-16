@@ -101,6 +101,8 @@ type openState struct {
 	// only go back to such values.
 	accessSeen uint8
 	denySeen   uint8
+	// locks is the lock states that were created through the open.
+	locks []*lockState
 }
 
 type openKey struct {
@@ -139,10 +141,102 @@ type stateTable struct {
 	opens       map[stateOther]*openState
 	opensByKey  map[openKey]*openState
 	opensByIno  map[uint64][]*openState
+	locks       map[stateOther]*lockState
+	locksByKey  map[lockKey]*lockState
+	locksByIno  map[uint64][]*lockState
 	exclCreates map[exclKey]exclCreate
 	// released collects the files whose open state was removed. The
 	// VFS is told once the lock is given up; see Server.unlockState.
 	released []uint64
+
+	// grace is whether the server is in its grace period: the time
+	// after a start in which the clients of the previous instance
+	// reclaim their opens and locks, and nobody gets new ones.
+	grace    bool
+	graceEnd time.Time
+	// graceLimit is the latest time to which reclaims extend the grace
+	// period.
+	graceLimit time.Time
+	// reclaimable is the owners of the clients that may still reclaim:
+	// those recorded by the previous instance that have not said that
+	// they are done.
+	reclaimable map[string]bool
+	// graceEnded is set when the grace period ends, for unlockState to
+	// clean up.
+	graceEnded bool
+	// reclaimedOpens and reclaimedLocks count the reclaims of the
+	// grace period.
+	reclaimedOpens, reclaimedLocks int
+	// changedOwners collects the client owners whose record may have
+	// to be written or deleted.
+	changedOwners []string
+}
+
+// graceExtension is how long after a reclaim the grace period lasts at
+// least: a client in the middle of reclaiming is not cut off.
+const graceExtension = time.Second
+
+// startGrace begins the grace period for the recorded clients. It lasts
+// until end, and as long as clients keep reclaiming, but not beyond limit.
+func (t *stateTable) startGrace(owners []string, end, limit time.Time) {
+	t.grace, t.graceEnd, t.graceLimit = true, end, limit
+	t.reclaimable = make(map[string]bool)
+	for _, o := range owners {
+		t.reclaimable[o] = true
+	}
+}
+
+// inGrace reports whether the grace period is on, and ends it when its
+// time is up.
+func (t *stateTable) inGrace(now time.Time) bool {
+	if t.grace && !now.Before(t.graceEnd) {
+		t.endGrace()
+	}
+	return t.grace
+}
+
+func (t *stateTable) endGrace() {
+	// The records of the clients that did not come back go.
+	for o := range t.reclaimable {
+		t.changedOwners = append(t.changedOwners, o)
+	}
+	t.grace, t.graceEnded, t.reclaimable = false, true, nil
+}
+
+// reclaimDone notes that a client has nothing more to reclaim. When that
+// was the last one, the grace period ends early.
+func (t *stateTable) reclaimDone(c *client) {
+	c.reclaimComplete = true
+	if !t.grace {
+		return
+	}
+	delete(t.reclaimable, c.owner)
+	if len(t.reclaimable) == 0 {
+		t.endGrace()
+	}
+}
+
+// mayAcquire checks whether a client may get an open or a lock now: a
+// reclaimed one only during the grace period and before the client said it
+// was done, a new one only after both.
+func (t *stateTable) mayAcquire(c *client, reclaim bool, now time.Time) uint32 {
+	grace := t.inGrace(now)
+	if reclaim {
+		if !grace || !t.reclaimable[c.owner] || c.reclaimComplete {
+			return ErrNoGrace
+		}
+		if end := now.Add(graceExtension); end.After(t.graceEnd) {
+			t.graceEnd = end
+			if end.After(t.graceLimit) {
+				t.graceEnd = t.graceLimit
+			}
+		}
+		return OK
+	}
+	if grace || !c.reclaimComplete {
+		return ErrGrace
+	}
+	return OK
 }
 
 func newStateTable(now time.Time) *stateTable {
@@ -155,6 +249,9 @@ func newStateTable(now time.Time) *stateTable {
 		opens:       make(map[stateOther]*openState),
 		opensByKey:  make(map[openKey]*openState),
 		opensByIno:  make(map[uint64][]*openState),
+		locks:       make(map[stateOther]*lockState),
+		locksByKey:  make(map[lockKey]*lockState),
+		locksByIno:  make(map[uint64][]*lockState),
 		exclCreates: make(map[exclKey]exclCreate),
 	}
 }
@@ -190,6 +287,7 @@ func (t *stateTable) removeClient(c *client) {
 	delete(t.clients, c.id)
 	if t.confirmed[c.owner] == c {
 		delete(t.confirmed, c.owner)
+		t.changedOwners = append(t.changedOwners, c.owner)
 	}
 	if t.unconfirmed[c.owner] == c {
 		delete(t.unconfirmed, c.owner)
@@ -249,7 +347,11 @@ func (t *stateTable) open(c *client, owner string, ino uint64, access, deny uint
 	return o, created
 }
 
+// removeOpen discards an open with the locks that were taken through it.
 func (t *stateTable) removeOpen(o *openState) {
+	for len(o.locks) > 0 {
+		t.removeLock(o.locks[0])
+	}
 	delete(t.opens, o.id.other)
 	delete(t.opensByKey, openKey{o.client.id, o.owner, o.ino})
 	delete(o.client.opens, o.id.other)

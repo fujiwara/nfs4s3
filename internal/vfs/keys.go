@@ -23,6 +23,7 @@ const (
 	kindSegment = 'S'
 	kindConfig  = 'C'
 	kindOrphan  = 'O'
+	kindClient  = 'L'
 )
 
 var (

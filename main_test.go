@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -28,6 +29,9 @@ func TestRunArgs(t *testing.T) {
 	}
 	if err := RunArgs(ctx, []string{"--bucket", "b", "--fs-id", "f", "init", "--root-mode", "999"}); err == nil {
 		t.Error("invalid mode: expected an error")
+	}
+	if err := RunArgs(ctx, []string{"--bucket", "b", "--fs-id", "f", "serve", "--lease-time", "10ms"}); err == nil || !strings.Contains(err.Error(), "lease time") {
+		t.Errorf("short lease time: %v", err)
 	}
 }
 

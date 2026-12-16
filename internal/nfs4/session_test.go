@@ -63,8 +63,8 @@ func TestIllegalAndUnsupportedOperations(t *testing.T) {
 			t.Errorf("operation %d: status %d as operation %d", num, r.status, r.ops[2])
 		}
 	}
-	// LOCK, DELEGRETURN, SETCLIENTID, LAYOUTGET.
-	for _, num := range []uint32{12, 8, 35, 50} {
+	// DELEGRETURN, SETCLIENTID, LAYOUTGET.
+	for _, num := range []uint32{8, 35, 50} {
 		r := c.run(putrootfh(), op{num: num})
 		if r.status != ErrNotsupp || r.ops[2] != num {
 			t.Errorf("operation %d: status %d as operation %d", num, r.status, r.ops[2])

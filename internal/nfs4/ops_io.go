@@ -18,14 +18,27 @@ func (c *compound) checkStateid(id stateid, ino uint64, access uint32) uint32 {
 		id = c.stateid
 	}
 	c.state.mu.Lock()
-	defer c.state.mu.Unlock()
+	defer c.unlockState()
 	if id.special() {
+		if c.state.inGrace(c.cfg.Now()) {
+			// An open that is not reclaimed yet could deny this.
+			return ErrGrace
+		}
 		if c.state.shareConflict(ino, nil, access, 0) {
 			return ErrLocked
 		}
 		return OK
 	}
-	o, st := c.state.lookupOpen(c.client, id)
+	var o *openState
+	var st uint32
+	if l := c.state.locks[id.other]; l != nil {
+		// A lock stateid stands for the open it came from.
+		if l, st = c.state.lookupLock(c.client, id); st == OK {
+			o = l.open
+		}
+	} else {
+		o, st = c.state.lookupOpen(c.client, id)
+	}
 	if st != OK {
 		return st
 	}
@@ -108,19 +121,14 @@ func (c *compound) opOpen() uint32 {
 	if share == 0 || share > shareAccessBoth || deny > shareAccessBoth {
 		return ErrInval
 	}
-	c.state.mu.Lock()
-	reclaimComplete := c.client.reclaimComplete
-	c.state.mu.Unlock()
 	switch claim {
-	case claimNull, claimFH:
-		if !reclaimComplete {
-			// The client has not said that it is done reclaiming.
-			return ErrGrace
+	case claimNull, claimFH, claimPrevious:
+		c.state.mu.Lock()
+		st := c.state.mayAcquire(c.client, claim == claimPrevious, c.cfg.Now())
+		c.unlockState()
+		if st != OK {
+			return st
 		}
-	case claimPrevious:
-		// Opens are not kept across a restart, so there is never
-		// anything to reclaim.
-		return ErrNoGrace
 	default:
 		// Claims of delegations, which the server never grants.
 		return ErrNotsupp
@@ -139,7 +147,7 @@ func (c *compound) opOpen() uint32 {
 	)
 	dir := c.fh.ino
 	switch {
-	case claim == claimFH:
+	case claim == claimFH || claim == claimPrevious:
 		if openType == openCreate {
 			return ErrInval
 		}
@@ -208,9 +216,10 @@ func (c *compound) opOpen() uint32 {
 	default:
 		return ErrWrongType
 	}
-	if !created {
+	if !created && claim != claimPrevious {
 		// The creator of a file may open it whatever its mode, also
-		// when it asks again; anyone else needs the permissions for
+		// when it asks again, and a reclaim is of an open that was
+		// allowed before; anyone else needs the permissions for
 		// what they ask.
 		var need uint32
 		if share&shareAccessRead != 0 {
@@ -244,6 +253,9 @@ func (c *compound) opOpen() uint32 {
 	if o == nil || !isNew {
 		// One hold per open state: this one was not needed.
 		c.state.released = append(c.state.released, a.Ino)
+	}
+	if o != nil && claim == claimPrevious {
+		c.state.reclaimedOpens++
 	}
 	c.unlockState()
 	if o == nil {
@@ -341,6 +353,9 @@ func (c *compound) opClose() uint32 {
 	o, st := c.lookupStateid(id)
 	if st != OK {
 		return st
+	}
+	if o.holdsLocks() {
+		return ErrLocksHeld
 	}
 	c.state.removeOpen(o)
 	c.hasStateid = false

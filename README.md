@@ -6,7 +6,7 @@ The design is described in [docs/design.md](docs/design.md) (in Japanese).
 
 ## Status
 
-Work in progress. Milestones M0 (storage foundation), M1 (VFS), M2 (minimal NFSv4.1) and M3 (open state, share reservations and leases) of the design are implemented: the server can be mounted, but it has no byte-range locks, forgets open files when it restarts, and has no garbage collection yet. Do not store data on it that you cannot lose.
+Work in progress. Milestones M0 (storage foundation), M1 (VFS), M2 (minimal NFSv4.1), M3 (open state, share reservations and leases) and M4 (byte-range locks, grace period and reclaim) of the design are implemented: the server can be mounted, and clients keep their open files and locks across a restart of the server, but it is not tuned for a real S3 yet and has no garbage collection. Do not store data on it that you cannot lose.
 
 | Package | Contents |
 | --- | --- |
@@ -21,7 +21,7 @@ Work in progress. Milestones M0 (storage foundation), M1 (VFS), M2 (minimal NFSv
 | `internal/rpc` | ONC RPC server over TCP with AUTH_SYS |
 | `internal/nfs4` | NFSv4.1 server: COMPOUND, sessions with a reply cache, attributes, and the operations without locks |
 
-The server uses the SQLite metadata store. The SlateDB one is kept as an alternative and is not tested in CI; see [ADR 0001](docs/ADR/0001-m0-storage-foundation.md) and [ADR 0002](docs/ADR/0002-sqlite-fencing-and-compaction.md). The decisions of the VFS are in [ADR 0003](docs/ADR/0003-m1-vfs.md), those of the NFS server in [ADR 0004](docs/ADR/0004-m2-nfs41-protocol.md) and [ADR 0005](docs/ADR/0005-m3-open-state-and-leases.md).
+The server uses the SQLite metadata store. The SlateDB one is kept as an alternative and is not tested in CI; see [ADR 0001](docs/ADR/0001-m0-storage-foundation.md) and [ADR 0002](docs/ADR/0002-sqlite-fencing-and-compaction.md). The decisions of the VFS are in [ADR 0003](docs/ADR/0003-m1-vfs.md), those of the NFS server in [ADR 0004](docs/ADR/0004-m2-nfs41-protocol.md) , [ADR 0005](docs/ADR/0005-m3-open-state-and-leases.md) and [ADR 0006](docs/ADR/0006-m4-locks-grace-and-reclaim.md).
 
 ## Usage
 
@@ -40,6 +40,8 @@ Mount it from Linux with NFS version 4.1:
 # mount -t nfs4 -o vers=4.1 server:/ /mnt
 ```
 
+Clients keep their open files and locks across a restart of the server: after a start, the server waits for the clients it knew to reclaim them, for up to the lease time (`--lease-time`, default 90s), and does not grant new opens and locks meanwhile. A client that is silent for longer than the lease time loses its state.
+
 Only one server may serve a file system. A second `serve` for the same bucket and file system ID takes it over, and the first one stops.
 
 Users are identified by the numeric UID and GID the client sends (AUTH_SYS), so restrict who can reach the port. UID 0 is mapped to 65534 unless `--no-root-squash` is given.
@@ -54,13 +56,16 @@ $ make test-slatedb  # the SlateDB metadata store
 $ make bench         # commit benchmark of both metadata stores
 $ make test-linux-client  # mount the server from a Linux VM and run git on it
 $ make test-pynfs         # run the pynfs NFSv4.1 protocol tests against the server
+$ make test-pjdfstest     # run pjdfstest (POSIX semantics) on a mount in the Linux VM
 ```
 
 `make test-slatedb` and `make bench` first build the `slatedb_uniffi` shared library from the SlateDB sources into `lib/`, at the version `go.mod` requires. This needs `git` and `rustup`, and takes a few minutes the first time.
 
 `make test-linux-client` boots an Ubuntu cloud image in QEMU, which it downloads into `.cache/` the first time. It needs `docker`, `qemu-system-x86_64` with KVM, `curl` and `python3`, and no root.
 
-`make test-pynfs` builds [pynfs](https://git.linux-nfs.org/?p=cdmackay/pynfs.git) in a container and runs its NFSv4.1 tests. The tests that are expected to fail, with the reasons, are in `scripts/pynfs/expected-failures.txt`; the run fails if any other test fails. Arguments for pynfs go in `PYNFS_ARGS`, for example `make test-pynfs PYNFS_ARGS="open sequence"`.
+`make test-linux-client` also kills and restarts the server while a process in the VM holds a file open and locked, and checks that the client reclaims both. `make test-pjdfstest` runs [pjdfstest](https://github.com/pjd/pjdfstest) in the same VM.
+
+`make test-pynfs` builds [pynfs](https://git.linux-nfs.org/?p=cdmackay/pynfs.git) in a container and runs its NFSv4.1 tests, including those that restart the server. The tests that are expected to fail, with the reasons, are in `scripts/pynfs/expected-failures.txt`; the run fails if any other test fails. Arguments for pynfs go in `PYNFS_ARGS`, for example `make test-pynfs PYNFS_ARGS="open sequence"`.
 
 Tests that need S3 run against an S3 compatible server:
 

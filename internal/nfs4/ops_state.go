@@ -23,7 +23,11 @@ func (c *compound) opTestStateid() uint32 {
 		st := ErrBadStateid
 		// The special stateids name no state, so they are not valid
 		// here.
-		if !id.special() && id != currentStateid {
+		switch {
+		case id.special() || id == currentStateid:
+		case c.state.locks[id.other] != nil:
+			_, st = c.state.lookupLock(c.client, id)
+		default:
 			_, st = c.state.lookupOpen(c.client, id)
 		}
 		c.e.Uint32(st)
@@ -44,6 +48,13 @@ func (c *compound) opFreeStateid() uint32 {
 	if o := c.state.opens[id.other]; o != nil && o.client == c.client {
 		// The stateid of an open is freed by CLOSE.
 		return ErrLocksHeld
+	}
+	if l := c.state.locks[id.other]; l != nil && l.client == c.client {
+		if len(l.ranges) > 0 {
+			return ErrLocksHeld
+		}
+		c.state.removeLock(l)
+		return OK
 	}
 	return ErrBadStateid
 }
