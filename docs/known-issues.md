@@ -5,7 +5,6 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 ## VFS
 
 - **Changes to one directory are serialized on a durable commit.** Creating or removing entries in the same directory holds the directory lock until the commit is durable, about 15 ms each in local tests (a group commit does not help, because the next operation cannot start). Measure in M5; the design's fallback is to release the lock early and delay the reply by commit sequence number. See [ADR 0003](ADR/0003-m1-vfs.md).
-- **A read concurrent with a truncation can return a mix of both states.** `Read` copies the write buffer before it locks the inode, so a truncation in between leaves buffered data from before it over extents from after it. Fix by tagging the buffer with a truncation epoch and retrying the read when it changed. No milestone assigned; do it before M4 (pynfs, pjdfstest).
 - **Files removed while open are deleted when the server starts**, not after a grace period: nothing can be reclaimed yet, so nobody could use them (M4).
 - **No cache of inodes and directory entries, no `MultiGet`.** Every operation reads with single `Get`s (M5).
 - **Segments are never deleted**, including those a failed flush uploaded without referring to them (M6).

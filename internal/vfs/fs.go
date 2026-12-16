@@ -183,6 +183,9 @@ type FS struct {
 
 	lastChange atomic.Uint64
 
+	// truncations counts the changes of file sizes by SetAttr.
+	truncations atomic.Uint64
+
 	// holds counts, per inode, those who have the file open.
 	holdMu sync.Mutex
 	holds  map[uint64]int

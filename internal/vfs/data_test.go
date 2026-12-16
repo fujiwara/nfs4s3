@@ -615,3 +615,57 @@ func TestConcurrentWrites(t *testing.T) {
 	env.crash()
 	wantContent(t, env.readAll(alice, f.Ino), bytes.Repeat([]byte{rounds}, writers*region))
 }
+
+// A read never returns buffered data from before a truncation on top of
+// what the file holds after it.
+func TestReadDuringTruncate(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	fs := env.fs
+	f := env.create(alice, RootIno, "f", 0o644)
+	const size = 64 << 10
+	const rounds = 60
+
+	var wg sync.WaitGroup
+	done := make(chan struct{})
+	for range 4 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				got, _, err := fs.Read(ctx, alice, f.Ino, 0, size)
+				if err != nil {
+					t.Errorf("Read: %v", err)
+					return
+				}
+				// The file is empty, or holds one round's data,
+				// with or without that round's second write.
+				if len(got) == 0 {
+					continue
+				}
+				round := got[len(got)-1]
+				for i, b := range got {
+					if b != round && !(i < size/2 && b == round+100) {
+						t.Errorf("read %d bytes ending with round %d, with %d at %d", len(got), round, b, i)
+						return
+					}
+				}
+				if len(got) != size || (got[0] != round && got[size/2-1] != got[0]) {
+					t.Errorf("read %d bytes: first %d, last %d", len(got), got[0], round)
+					return
+				}
+			}
+		})
+	}
+	for round := byte(1); round <= rounds; round++ {
+		env.truncate(alice, f.Ino, 0)
+		env.write(alice, f.Ino, 0, bytes.Repeat([]byte{round}, size))
+		env.commit(f.Ino)
+		env.write(alice, f.Ino, 0, bytes.Repeat([]byte{round + 100}, size/2))
+	}
+	close(done)
+	wg.Wait()
+}

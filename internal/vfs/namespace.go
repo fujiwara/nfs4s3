@@ -634,6 +634,9 @@ func (fs *FS) SetAttr(ctx context.Context, cred Cred, ino uint64, sa SetAttr) (A
 	}
 	now := fs.now()
 	if sa.Size != nil {
+		// Tell the reads that copied the buffer of a file before
+		// this to start over; see Read.
+		fs.truncations.Add(1)
 		if buf != nil {
 			fs.truncateBuffer(buf, *sa.Size)
 		}

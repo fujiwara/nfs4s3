@@ -278,35 +278,56 @@ func (fs *FS) Read(ctx context.Context, cred Cred, ino, offset uint64, size int)
 	}
 	end := offset + min(uint64(size), MaxFileSize-offset)
 
-	// Copy the buffered writes before reading the extents. A flush that
-	// completes in between then leaves the data in both, not in neither.
-	var buffered [2][]chunk
-	fs.bufMu.Lock()
-	b := fs.bufs[ino]
-	fs.bufMu.Unlock()
-	if b != nil {
-		b.mu.Lock()
-		buffered = [2][]chunk{slices.Clone(b.flushing), slices.Clone(b.dirty)}
-		b.mu.Unlock()
-	}
+	var (
+		buffered [2][]chunk
+		n        *inode
+		extents  []*extent
+	)
+	for {
+		// Copy the buffered writes before reading the extents. A
+		// flush that completes in between then leaves the data in
+		// both, not in neither.
+		truncations := fs.truncations.Load()
+		buffered = [2][]chunk{}
+		fs.bufMu.Lock()
+		b := fs.bufs[ino]
+		fs.bufMu.Unlock()
+		if b != nil {
+			b.mu.Lock()
+			buffered = [2][]chunk{slices.Clone(b.flushing), slices.Clone(b.dirty)}
+			b.mu.Unlock()
+		}
 
-	n, extents, err := func() (*inode, []*extent, error) {
-		defer fs.rlock(ino)()
-		n, err := fs.getInode(ctx, ino)
+		var err error
+		var truncated bool
+		n, extents, err = func() (*inode, []*extent, error) {
+			defer fs.rlock(ino)()
+			// A truncation in between would leave buffered data
+			// from before it over extents from after it. Sizes
+			// change under the lock of the inode, so from here on
+			// the count stands still for this file.
+			if truncated = fs.truncations.Load() != truncations; truncated {
+				return nil, nil, nil
+			}
+			n, err := fs.getInode(ctx, ino)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := checkFileInode(cred, n, AccessRead); err != nil {
+				return nil, nil, err
+			}
+			if offset >= n.Size {
+				return n, nil, nil
+			}
+			extents, err := fs.extentsFrom(ctx, ino, offset, min(end, n.Size))
+			return n, extents, err
+		}()
 		if err != nil {
-			return nil, nil, err
+			return nil, false, err
 		}
-		if err := checkFileInode(cred, n, AccessRead); err != nil {
-			return nil, nil, err
+		if !truncated {
+			break
 		}
-		if offset >= n.Size {
-			return n, nil, nil
-		}
-		extents, err := fs.extentsFrom(ctx, ino, offset, min(end, n.Size))
-		return n, extents, err
-	}()
-	if err != nil {
-		return nil, false, err
 	}
 
 	fileSize := max(n.Size, chunksEnd(buffered[0]), chunksEnd(buffered[1]))
