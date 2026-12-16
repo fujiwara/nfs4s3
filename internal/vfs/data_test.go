@@ -1,0 +1,617 @@
+package vfs
+
+import (
+	"bytes"
+	"fmt"
+	"math/rand/v2"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestWriteAndRead(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	f := env.create(alice, RootIno, "f", 0o644)
+
+	if data, eof, err := env.fs.Read(ctx, alice, f.Ino, 0, 100); err != nil || !eof || len(data) != 0 {
+		t.Errorf("read of an empty file = %d bytes, %v, %v", len(data), eof, err)
+	}
+	want := pattern(100_000, 1)
+	env.write(alice, f.Ino, 0, want)
+
+	// Buffered data is visible at once, with its size and times.
+	a := env.attr(f.Ino)
+	if a.Size != 100_000 || a.Change <= f.Change || a.Mtime.Before(f.Mtime) {
+		t.Errorf("attributes with a buffered write = %+v", a)
+	}
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	if kvs := env.scanAll(extentPrefix(f.Ino)); len(kvs) != 0 {
+		t.Errorf("%d extents before the commit", len(kvs))
+	}
+
+	env.commit(f.Ino)
+	if got := env.attr(f.Ino); got != a {
+		t.Errorf("attributes changed by the commit: %+v, before: %+v", got, a)
+	}
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	if n := env.fs.buffered.Load(); n != 0 {
+		t.Errorf("%d bytes still buffered after the commit", n)
+	}
+	if len(env.fs.bufs) != 0 {
+		t.Errorf("%d buffers left after the commit", len(env.fs.bufs))
+	}
+
+	// Reads of parts, across the end and beyond it.
+	for _, tc := range []struct {
+		off     uint64
+		size    int
+		wantLen int
+		wantEOF bool
+	}{
+		{0, 10, 10, false},
+		{99_990, 10, 10, true},
+		{99_990, 100, 10, true},
+		{50_000, 1, 1, false},
+		{100_000, 10, 0, true},
+		{200_000, 10, 0, true},
+		{10, 0, 0, false},
+	} {
+		data, eof, err := env.fs.Read(ctx, alice, f.Ino, tc.off, tc.size)
+		if err != nil || len(data) != tc.wantLen || eof != tc.wantEOF {
+			t.Errorf("Read(%d, %d) = %d bytes, eof %v, %v", tc.off, tc.size, len(data), eof, err)
+			continue
+		}
+		wantContent(t, data, want[min(tc.off, 100_000):][:tc.wantLen])
+	}
+	_, _, err := env.fs.Read(ctx, alice, f.Ino, 0, -1)
+	wantErr(t, err, ErrInvalid)
+	wantErr(t, env.fs.Write(ctx, alice, f.Ino, MaxFileSize, []byte("x"), false), ErrFileTooBig)
+	wantErr(t, env.fs.Write(ctx, alice, 999_999, 0, []byte("x"), false), ErrStale)
+	if err := env.fs.Commit(ctx, 999_999); err != nil {
+		t.Errorf("Commit of a file without buffered writes: %v", err)
+	}
+
+	env.reopen()
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	env.checkInvariants()
+}
+
+func TestInlineAndSegmentExtents(t *testing.T) {
+	env := newEnv(t)
+	small := env.create(alice, RootIno, "small", 0o644)
+	env.write(alice, small.Ino, 0, pattern(4096, 1))
+	env.commit(small.Ino)
+	large := env.create(alice, RootIno, "large", 0o644)
+	env.write(alice, large.Ino, 0, pattern(4097, 2))
+	env.commit(large.Ino)
+
+	if puts := env.objs.puts.Load(); puts != 1 {
+		t.Errorf("%d segments uploaded, want 1: data up to the threshold is stored inline", puts)
+	}
+	for ino, wantInline := range map[uint64]bool{small.Ino: true, large.Ino: false} {
+		kvs := env.scanAll(extentPrefix(ino))
+		if len(kvs) != 1 {
+			t.Fatalf("inode %d has %d extents, want 1", ino, len(kvs))
+		}
+		e, err := decodeExtent(0, kvs[0].Value)
+		if err != nil || e.inline() != wantInline {
+			t.Errorf("inode %d: inline = %v, %v, want %v", ino, e.inline(), err, wantInline)
+		}
+	}
+	wantContent(t, env.readAll(alice, small.Ino), pattern(4096, 1))
+	wantContent(t, env.readAll(alice, large.Ino), pattern(4097, 2))
+	env.checkInvariants()
+}
+
+func TestSequentialWritesCoalesce(t *testing.T) {
+	env := newEnv(t)
+	f := env.create(alice, RootIno, "f", 0o644)
+	want := pattern(1<<20, 5)
+	for off := 0; off < len(want); off += 8192 {
+		env.write(alice, f.Ino, uint64(off), want[off:off+8192])
+	}
+	env.commit(f.Ino)
+	if kvs := env.scanAll(extentPrefix(f.Ino)); len(kvs) != 1 {
+		t.Errorf("%d extents for sequential writes, want 1", len(kvs))
+	}
+	if puts := env.objs.puts.Load(); puts != 1 {
+		t.Errorf("%d segments uploaded, want 1", puts)
+	}
+	wantContent(t, env.readAll(alice, f.Ino), want)
+}
+
+func TestLargeWriteSpansExtentsAndSegments(t *testing.T) {
+	env := newEnv(t, func(o *Options) { o.SegmentTargetSize = 5 << 20 })
+	f := env.create(alice, RootIno, "f", 0o644)
+	want := pattern(11<<20+123, 9)
+	env.write(alice, f.Ino, 0, want)
+	env.commit(f.Ino)
+	if kvs := env.scanAll(extentPrefix(f.Ino)); len(kvs) != 3 {
+		t.Errorf("%d extents, want 3 of at most %d bytes", len(kvs), MaxExtentSize)
+	}
+	if puts := env.objs.puts.Load(); puts != 2 {
+		t.Errorf("%d segments uploaded, want 2", puts)
+	}
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	// A read that crosses an extent boundary.
+	data, _, err := env.fs.Read(t.Context(), alice, f.Ino, MaxExtentSize-10, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantContent(t, data, want[MaxExtentSize-10:MaxExtentSize+10])
+	env.checkInvariants()
+}
+
+func TestHoles(t *testing.T) {
+	env := newEnv(t)
+	f := env.create(alice, RootIno, "f", 0o644)
+	want := make([]byte, 9<<20+10_000)
+	// A write far beyond the end leaves a hole that is larger than an extent.
+	copy(want[9<<20:], pattern(10_000, 1))
+	env.write(alice, f.Ino, 9<<20, want[9<<20:])
+	copy(want[1000:], pattern(5000, 2))
+	env.write(alice, f.Ino, 1000, want[1000:6000])
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	env.commit(f.Ino)
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	if a := env.attr(f.Ino); a.Size != uint64(len(want)) {
+		t.Errorf("size = %d, want %d", a.Size, len(want))
+	}
+	if puts := env.objs.puts.Load(); puts != 1 {
+		t.Errorf("%d segments uploaded, want 1: holes take no space", puts)
+	}
+	env.checkInvariants()
+}
+
+func TestOverwrite(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	f := env.create(alice, RootIno, "f", 0o644)
+	want := pattern(300_000, 1)
+	env.write(alice, f.Ino, 0, want)
+	env.commit(f.Ino)
+
+	overwrite := func(off, n int, seed byte) {
+		t.Helper()
+		data := pattern(n, seed)
+		if off+n > len(want) {
+			want = append(want, make([]byte, off+n-len(want))...)
+		}
+		copy(want[off:], data)
+		env.write(alice, f.Ino, uint64(off), data)
+	}
+	// In the middle of an extent, which splits it in two.
+	overwrite(100_000, 50_000, 2)
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	env.commit(f.Ino)
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	if kvs := env.scanAll(extentPrefix(f.Ino)); len(kvs) != 3 {
+		t.Errorf("%d extents after an overwrite in the middle, want 3", len(kvs))
+	}
+	// A slice of a record is read with a range request for just that slice.
+	gets := env.objs.gets.Load()
+	data, _, err := env.fs.Read(ctx, alice, f.Ino, 200_000, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantContent(t, data, want[200_000:200_100])
+	if n := env.objs.gets.Load() - gets; n != 1 {
+		t.Errorf("%d range requests for a read inside one extent, want 1", n)
+	}
+
+	overwrite(0, 10, 3)           // the head of an extent, inline
+	overwrite(149_990, 20, 4)     // across two extents
+	overwrite(90_000, 120_000, 5) // covering an extent entirely
+	overwrite(299_000, 20_000, 6) // across the end of the file
+	overwrite(5, 100, 7)          // across an inline extent and a slice
+	overwrite(120_000, 10, 8)     // buffered twice before the flush
+	overwrite(120_005, 10_000, 9)
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	env.commit(f.Ino)
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	if a := env.attr(f.Ino); a.Size != 319_000 {
+		t.Errorf("size = %d, want 319000", a.Size)
+	}
+	env.checkInvariants()
+
+	env.reopen()
+	wantContent(t, env.readAll(alice, f.Ino), want)
+}
+
+func TestTruncate(t *testing.T) {
+	env := newEnv(t)
+	f := env.create(alice, RootIno, "f", 0o644)
+	want := pattern(200_000, 1)
+	env.write(alice, f.Ino, 0, want)
+	env.commit(f.Ino)
+
+	// Shrinking cuts an extent; growing again must read zeros, not what
+	// was there before.
+	env.truncate(alice, f.Ino, 50_000)
+	wantContent(t, env.readAll(alice, f.Ino), want[:50_000])
+	env.checkInvariants()
+	env.truncate(alice, f.Ino, 120_000)
+	want = append(want[:50_000:50_000], make([]byte, 70_000)...)
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	if a := env.attr(f.Ino); a.Size != 120_000 {
+		t.Errorf("size = %d, want 120000", a.Size)
+	}
+
+	// The same with data that is still buffered.
+	env.write(alice, f.Ino, 100_000, pattern(100_000, 2))
+	env.truncate(alice, f.Ino, 150_000)
+	env.truncate(alice, f.Ino, 180_000)
+	want = append(want[:100_000:100_000], pattern(100_000, 2)[:50_000]...)
+	want = append(want, make([]byte, 30_000)...)
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	env.commit(f.Ino)
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	env.checkInvariants()
+
+	// Buffered data beyond the new size never reaches the store.
+	env.write(alice, f.Ino, 500_000, pattern(10_000, 3))
+	env.truncate(alice, f.Ino, 10)
+	env.commit(f.Ino)
+	wantContent(t, env.readAll(alice, f.Ino), want[:10])
+	if n := env.fs.buffered.Load(); n != 0 {
+		t.Errorf("%d bytes buffered after a truncation and a commit", n)
+	}
+
+	env.truncate(alice, f.Ino, 0)
+	if kvs := env.scanAll(extentPrefix(f.Ino)); len(kvs) != 0 {
+		t.Errorf("%d extents in an empty file", len(kvs))
+	}
+	// A truncation to the current size still counts as a modification.
+	before := env.attr(f.Ino)
+	env.truncate(alice, f.Ino, 0)
+	if a := env.attr(f.Ino); a.Change <= before.Change {
+		t.Error("truncation to the same size did not advance the change attribute")
+	}
+	env.checkInvariants()
+	env.reopen()
+	if got := env.readAll(alice, f.Ino); len(got) != 0 {
+		t.Errorf("%d bytes after reopen, want none", len(got))
+	}
+}
+
+func TestDurability(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	synced := env.create(alice, RootIno, "synced", 0o644)
+	committed := env.create(alice, RootIno, "committed", 0o644)
+	unstable := env.create(alice, RootIno, "unstable", 0o644)
+	if err := env.fs.Write(ctx, alice, synced.Ino, 0, pattern(20_000, 1), true); err != nil {
+		t.Fatal(err)
+	}
+	env.write(alice, committed.Ino, 0, pattern(20_000, 2))
+	env.commit(committed.Ino)
+	env.write(alice, committed.Ino, 5000, pattern(100, 9)) // after the commit
+	env.write(alice, unstable.Ino, 0, pattern(20_000, 3))
+
+	env.crash()
+	wantContent(t, env.readAll(alice, synced.Ino), pattern(20_000, 1))
+	wantContent(t, env.readAll(alice, committed.Ino), pattern(20_000, 2))
+	// An unstable write that was never committed is gone after a crash,
+	// and so is what it did to the attributes.
+	if a := env.attr(unstable.Ino); a.Size != 0 || a.Change != unstable.Change {
+		t.Errorf("uncommitted file after a crash: %+v", a)
+	}
+	env.checkInvariants()
+
+	// Close persists what is buffered.
+	env.write(alice, unstable.Ino, 0, pattern(20_000, 4))
+	env.reopen()
+	wantContent(t, env.readAll(alice, unstable.Ino), pattern(20_000, 4))
+}
+
+func TestFlushFailure(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	f := env.create(alice, RootIno, "f", 0o644)
+	want := pattern(50_000, 1)
+	env.write(alice, f.Ino, 0, want)
+
+	env.objs.failPut.Store(true)
+	wantErr(t, env.fs.Commit(ctx, f.Ino), errInjected)
+	// The data stays buffered and visible, and newer writes stay on top.
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	copy(want[100:], pattern(200, 2))
+	env.write(alice, f.Ino, 100, want[100:300])
+	wantErr(t, env.fs.Write(ctx, alice, f.Ino, 40_000, want[40_000:40_010], true), errInjected)
+	wantErr(t, env.fs.Sync(ctx), errInjected)
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	if n := env.fs.buffered.Load(); n != 50_000 {
+		t.Errorf("%d bytes buffered, want 50000", n)
+	}
+
+	env.objs.failPut.Store(false)
+	env.commit(f.Ino)
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	if n := env.fs.buffered.Load(); n != 0 {
+		t.Errorf("%d bytes buffered after the commit", n)
+	}
+	env.checkInvariants()
+	env.crash()
+	wantContent(t, env.readAll(alice, f.Ino), want)
+}
+
+func TestRemoveWithBufferedWrites(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	f := env.create(alice, RootIno, "f", 0o644)
+	env.write(alice, f.Ino, 0, pattern(30_000, 1))
+	env.commit(f.Ino)
+	env.write(alice, f.Ino, 10_000, pattern(30_000, 2))
+	if err := env.fs.Remove(ctx, alice, RootIno, "f"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err := env.fs.Read(ctx, alice, f.Ino, 0, 10)
+	wantErr(t, err, ErrStale)
+	if err := env.fs.Sync(ctx); err != nil {
+		t.Errorf("Sync after removing a file with buffered writes: %v", err)
+	}
+	if n := env.fs.buffered.Load(); n != 0 || len(env.fs.bufs) != 0 {
+		t.Errorf("%d bytes in %d buffers left", n, len(env.fs.bufs))
+	}
+	if kvs := env.scanAll(extentPrefix(f.Ino)); len(kvs) != 0 {
+		t.Errorf("%d extents of a removed file", len(kvs))
+	}
+	env.checkInvariants()
+}
+
+func TestWriteClearsSetID(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	mode := uint32(0o6777)
+	for i, tc := range []struct {
+		writer Cred
+		want   uint32
+	}{
+		{bob, 0o777},
+		{root, 0o6777},
+	} {
+		f := env.create(alice, RootIno, fmt.Sprint("f", i), 0o777)
+		if _, err := env.fs.SetAttr(ctx, alice, f.Ino, SetAttr{Mode: &mode}); err != nil {
+			t.Fatal(err)
+		}
+		if err := env.fs.Write(ctx, tc.writer, f.Ino, 0, []byte("x"), false); err != nil {
+			t.Fatal(err)
+		}
+		if a := env.attr(f.Ino); a.Mode != tc.want {
+			t.Errorf("mode after a buffered write by uid %d = %o, want %o", tc.writer.UID, a.Mode, tc.want)
+		}
+		env.commit(f.Ino)
+		if a := env.attr(f.Ino); a.Mode != tc.want {
+			t.Errorf("mode after a committed write by uid %d = %o, want %o", tc.writer.UID, a.Mode, tc.want)
+		}
+	}
+	// Without group execute, the set-group-ID bit marks mandatory
+	// locking and is kept. A truncation counts as a write.
+	f := env.create(alice, RootIno, "g", 0o644)
+	mode = 0o6644
+	if _, err := env.fs.SetAttr(ctx, alice, f.Ino, SetAttr{Mode: &mode}); err != nil {
+		t.Fatal(err)
+	}
+	env.truncate(alice, f.Ino, 10)
+	if a := env.attr(f.Ino); a.Mode != 0o2644 {
+		t.Errorf("mode after a truncation = %o, want 2644", a.Mode)
+	}
+}
+
+func TestBufferedWriteTimes(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	f := env.create(alice, RootIno, "f", 0o644)
+	env.write(alice, f.Ino, 0, []byte("data"))
+	written := env.attr(f.Ino)
+	if !written.Mtime.After(f.Mtime) || !written.Ctime.Equal(written.Mtime) {
+		t.Errorf("times after a write: %+v, created: %+v", written, f)
+	}
+	// A chmod between the write and its flush does not hide the write.
+	mode := uint32(0o600)
+	if _, err := env.fs.SetAttr(ctx, alice, f.Ino, SetAttr{Mode: &mode}); err != nil {
+		t.Fatal(err)
+	}
+	env.commit(f.Ino)
+	a := env.attr(f.Ino)
+	if !a.Mtime.Equal(written.Mtime) || !a.Ctime.After(written.Ctime) || a.Mode != 0o600 {
+		t.Errorf("after write, chmod and commit: %+v, after the write: %+v", a, written)
+	}
+
+	// A modification time set after a buffered write wins over it.
+	env.write(alice, f.Ino, 0, []byte("more"))
+	when := time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC)
+	if _, err := env.fs.SetAttr(ctx, alice, f.Ino, SetAttr{Mtime: &when}); err != nil {
+		t.Fatal(err)
+	}
+	if a := env.attr(f.Ino); !a.Mtime.Equal(when) {
+		t.Errorf("mtime = %v, want %v", a.Mtime, when)
+	}
+	env.commit(f.Ino)
+	if a := env.attr(f.Ino); !a.Mtime.Equal(when) {
+		t.Errorf("mtime after the commit = %v, want %v", a.Mtime, when)
+	}
+	// But a write after that moves it again.
+	env.write(alice, f.Ino, 0, []byte("again"))
+	env.commit(f.Ino)
+	if a := env.attr(f.Ino); !a.Mtime.After(when) {
+		t.Errorf("mtime after another write = %v", a.Mtime)
+	}
+}
+
+func TestBackgroundFlush(t *testing.T) {
+	env := newEnv(t, func(o *Options) { o.FlushInterval = 10 * time.Millisecond })
+	f := env.create(alice, RootIno, "f", 0o644)
+	env.write(alice, f.Ino, 0, pattern(10_000, 1))
+	deadline := time.Now().Add(10 * time.Second)
+	for env.fs.buffered.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the write was not flushed in the background")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	env.crash()
+	wantContent(t, env.readAll(alice, f.Ino), pattern(10_000, 1))
+}
+
+func TestBufferLimit(t *testing.T) {
+	env := newEnv(t, func(o *Options) { o.BufferLimit = 100_000 })
+	f := env.create(alice, RootIno, "f", 0o644)
+	env.write(alice, f.Ino, 0, pattern(60_000, 1))
+	if n := env.fs.buffered.Load(); n != 60_000 {
+		t.Errorf("%d bytes buffered, want 60000", n)
+	}
+	// The write that exceeds the limit flushes before it returns.
+	env.write(alice, f.Ino, 60_000, pattern(60_000, 2))
+	if n := env.fs.buffered.Load(); n != 0 {
+		t.Errorf("%d bytes buffered above the limit", n)
+	}
+	want := append(pattern(60_000, 1), pattern(60_000, 2)...)
+	wantContent(t, env.readAll(alice, f.Ino), want)
+}
+
+// TestRandomOperations runs random writes, truncations, commits and restarts
+// against a file and against a byte slice, and compares the two.
+func TestRandomOperations(t *testing.T) {
+	for _, seed := range []uint64{1, 2, 3} {
+		t.Run(fmt.Sprint("seed", seed), func(t *testing.T) {
+			rng := rand.New(rand.NewPCG(seed, 99))
+			// Small limits, so that every kind of extent and every
+			// way to cut one comes up.
+			env := newEnv(t, func(o *Options) {
+				o.InlineThreshold = 64
+				o.SegmentTargetSize = 3000
+			})
+			f := env.create(alice, RootIno, "f", 0o644)
+			var model []byte
+			const maxSize = 20_000
+			for i := range 300 {
+				switch op := rng.IntN(100); {
+				case op < 60:
+					off := rng.IntN(maxSize)
+					n := 1 + rng.IntN(2000)
+					if rng.IntN(4) == 0 {
+						n = 1 + rng.IntN(40)
+					}
+					data := make([]byte, n)
+					for j := range data {
+						data[j] = byte(rng.Uint32())
+					}
+					if off+n > len(model) {
+						model = append(model, make([]byte, off+n-len(model))...)
+					}
+					copy(model[off:], data)
+					env.write(alice, f.Ino, uint64(off), data)
+				case op < 75:
+					size := rng.IntN(maxSize)
+					if size > len(model) {
+						model = append(model, make([]byte, size-len(model))...)
+					}
+					model = model[:size:size]
+					env.truncate(alice, f.Ino, uint64(size))
+				case op < 95:
+					env.commit(f.Ino)
+				default:
+					env.reopen()
+				}
+				if a := env.attr(f.Ino); a.Size != uint64(len(model)) {
+					t.Fatalf("step %d: size = %d, want %d", i, a.Size, len(model))
+				}
+				if rng.IntN(3) == 0 {
+					off := rng.IntN(maxSize)
+					n := rng.IntN(5000)
+					got, _, err := env.fs.Read(t.Context(), alice, f.Ino, uint64(off), n)
+					if err != nil {
+						t.Fatalf("step %d: %v", i, err)
+					}
+					want := model[min(off, len(model)):min(off+n, len(model))]
+					if !bytes.Equal(got, want) {
+						t.Fatalf("step %d: Read(%d, %d) differs from the model", i, off, n)
+					}
+				}
+				if i%50 == 49 {
+					if got := env.readAll(alice, f.Ino); !bytes.Equal(got, model) {
+						t.Fatalf("step %d: the file differs from the model", i)
+					}
+					env.checkInvariants()
+				}
+			}
+			env.commit(f.Ino)
+			wantContent(t, env.readAll(alice, f.Ino), model)
+			env.checkInvariants()
+			env.crash()
+			wantContent(t, env.readAll(alice, f.Ino), model)
+		})
+	}
+}
+
+// TestConcurrentWrites has writers, committers and readers work on the same
+// file at once. Each writer owns a region and rewrites it with a single
+// value, so a reader must never see a region with mixed values.
+func TestConcurrentWrites(t *testing.T) {
+	env := newEnv(t, func(o *Options) { o.InlineThreshold = 100 })
+	ctx := t.Context()
+	fs := env.fs
+	f := env.create(alice, RootIno, "f", 0o644)
+	const writers, region, rounds = 4, 5000, 40
+	env.write(alice, f.Ino, 0, make([]byte, writers*region))
+
+	done := make(chan struct{})
+	var bg sync.WaitGroup
+	bg.Go(func() {
+		for {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if err := fs.Commit(ctx, f.Ino); err != nil {
+				t.Errorf("Commit: %v", err)
+				return
+			}
+		}
+	})
+	for r := range 2 {
+		bg.Go(func() {
+			for {
+				select {
+				case <-done:
+					return
+				default:
+				}
+				w := r % writers
+				data, _, err := fs.Read(ctx, alice, f.Ino, uint64(w*region), region)
+				if err != nil || len(data) != region {
+					t.Errorf("Read = %d bytes, %v", len(data), err)
+					return
+				}
+				if bytes.Count(data, data[:1]) != region {
+					t.Errorf("region %d holds mixed values", w)
+					return
+				}
+				r++
+			}
+		})
+	}
+	var wg sync.WaitGroup
+	for w := range writers {
+		wg.Go(func() {
+			for i := 1; i <= rounds; i++ {
+				data := bytes.Repeat([]byte{byte(i)}, region)
+				if err := fs.Write(ctx, alice, f.Ino, uint64(w*region), data, i%10 == 0); err != nil {
+					t.Errorf("Write: %v", err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	close(done)
+	bg.Wait()
+	env.commit(f.Ino)
+	wantContent(t, env.readAll(alice, f.Ino), bytes.Repeat([]byte{rounds}, writers*region))
+	env.checkInvariants()
+	env.crash()
+	wantContent(t, env.readAll(alice, f.Ino), bytes.Repeat([]byte{rounds}, writers*region))
+}

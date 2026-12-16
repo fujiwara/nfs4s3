@@ -1,0 +1,98 @@
+package vfs
+
+import (
+	"encoding/binary"
+	"hash/fnv"
+
+	"github.com/fujiwara/nfs4s3/internal/segment"
+)
+
+// Keys of the metadata store. The first byte is the kind, and integers are
+// big-endian so that keys sort numerically.
+//
+//	I <ino>                      inode
+//	D <parent ino> <hash> <name> directory entry
+//	E <ino> <file offset>        extent
+//	S <segment ID>               segment: total bytes and creation time
+//	S <segment ID> <free ID>     bytes of the segment that became unreferenced
+//	C <name>                     counter or other file system wide value
+const (
+	kindInode   = 'I'
+	kindDirent  = 'D'
+	kindExtent  = 'E'
+	kindSegment = 'S'
+	kindConfig  = 'C'
+)
+
+var (
+	keyNextIno = []byte{kindConfig, 'n', 'e', 'x', 't', '_', 'i', 'n', 'o'}
+	keyFormat  = []byte{kindConfig, 'f', 'o', 'r', 'm', 'a', 't'}
+)
+
+func inodeKey(ino uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte{kindInode}, ino)
+}
+
+func direntPrefix(parent uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte{kindDirent}, parent)
+}
+
+func direntHashPrefix(parent, hash uint64) []byte {
+	return binary.BigEndian.AppendUint64(direntPrefix(parent), hash)
+}
+
+func direntKey(parent uint64, name string) []byte {
+	return append(direntHashPrefix(parent, nameHash(name)), name...)
+}
+
+// parseDirentKey splits a directory entry key into the hash and the name.
+func parseDirentKey(key []byte) (hash uint64, name string, ok bool) {
+	if len(key) <= 17 || key[0] != kindDirent {
+		return 0, "", false
+	}
+	return binary.BigEndian.Uint64(key[9:]), string(key[17:]), true
+}
+
+func extentPrefix(ino uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte{kindExtent}, ino)
+}
+
+func extentKey(ino, offset uint64) []byte {
+	return binary.BigEndian.AppendUint64(extentPrefix(ino), offset)
+}
+
+func parseExtentKey(key []byte) (offset uint64, ok bool) {
+	if len(key) != 17 || key[0] != kindExtent {
+		return 0, false
+	}
+	return binary.BigEndian.Uint64(key[9:]), true
+}
+
+func segmentKey(id segment.ID) []byte {
+	return append([]byte{kindSegment}, id[:]...)
+}
+
+func segmentFreeKey(id, freeID segment.ID) []byte {
+	return append(segmentKey(id), freeID[:]...)
+}
+
+// Directory cookies 0 to 2 are reserved by NFSv4, and Linux clients cannot
+// handle cookies above 63 bits.
+const (
+	minNameHash uint64 = 3
+	maxNameHash uint64 = 1<<63 - 1
+)
+
+// nameHash is the position of a name in its directory, and the READDIR
+// cookie of its entry.
+var nameHash = fnvNameHash
+
+func fnvNameHash(name string) uint64 {
+	h := fnv.New64a()
+	h.Write([]byte(name))
+	v := h.Sum64() & maxNameHash
+	if v < minNameHash {
+		v += minNameHash
+	}
+	return v
+}

@@ -6,7 +6,7 @@ The design is described in [docs/design.md](docs/design.md) (in Japanese).
 
 ## Status
 
-Work in progress. The server does not serve NFS yet. Milestone M0 of the design, the storage foundation, is implemented:
+Work in progress. The server does not serve NFS yet. Milestones M0 (storage foundation) and M1 (VFS) of the design are implemented:
 
 | Package | Contents |
 | --- | --- |
@@ -16,8 +16,9 @@ Work in progress. The server does not serve NFS yet. Milestone M0 of the design,
 | `internal/metastore/slatedbstore` | Metadata store on [SlateDB](https://slatedb.io/). Needs cgo and a shared library, so it is only built with the `slatedb` build tag |
 | `internal/metastore/metastoretest` | Conformance suite and benchmark that both metadata stores run |
 | `internal/segment` | Format of the data segments: writer, range reads, checksums |
+| `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads, permission checks, file handles |
 
-The server uses the SQLite metadata store. The SlateDB one is kept as an alternative and is not tested in CI; see [ADR 0001](docs/ADR/0001-m0-storage-foundation.md) and [ADR 0002](docs/ADR/0002-sqlite-fencing-and-compaction.md).
+The server uses the SQLite metadata store. The SlateDB one is kept as an alternative and is not tested in CI; see [ADR 0001](docs/ADR/0001-m0-storage-foundation.md) and [ADR 0002](docs/ADR/0002-sqlite-fencing-and-compaction.md). The decisions of the VFS are in [ADR 0003](docs/ADR/0003-m1-vfs.md).
 
 ## Development
 

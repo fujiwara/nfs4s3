@@ -1,0 +1,332 @@
+package vfs
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"io"
+	"sync/atomic"
+	"testing"
+
+	"github.com/fujiwara/nfs4s3/internal/metastore"
+	"github.com/fujiwara/nfs4s3/internal/metastore/sqlitestore"
+	"github.com/fujiwara/nfs4s3/internal/objstore"
+	"github.com/fujiwara/nfs4s3/internal/segment"
+)
+
+// flakyStore is an object store whose writes can be made to fail.
+type flakyStore struct {
+	objstore.Store
+	failPut atomic.Bool
+	puts    atomic.Int64
+	gets    atomic.Int64
+}
+
+var errInjected = errors.New("injected failure")
+
+func (s *flakyStore) Put(ctx context.Context, key string, body io.Reader, opts objstore.PutOptions) (string, error) {
+	if s.failPut.Load() {
+		return "", errInjected
+	}
+	s.puts.Add(1)
+	return s.Store.Put(ctx, key, body, opts)
+}
+
+func (s *flakyStore) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	s.gets.Add(1)
+	return s.Store.GetRange(ctx, key, offset, length)
+}
+
+var (
+	root  = Cred{UID: 0, GID: 0}
+	alice = Cred{UID: 1000, GID: 1000, Groups: []uint32{1000, 50}}
+	bob   = Cred{UID: 1001, GID: 1001}
+)
+
+// testEnv is a file system on an in-memory object store.
+type testEnv struct {
+	t    *testing.T
+	objs *flakyStore
+	meta metastore.Store
+	fs   *FS
+	opts Options
+}
+
+func newEnv(t *testing.T, modify ...func(*Options)) *testEnv {
+	t.Helper()
+	ctx := t.Context()
+	objs := &flakyStore{Store: objstore.NewMemory()}
+	meta, err := sqlitestore.Open(ctx, sqlitestore.Options{
+		ObjectStore:        objs.Store,
+		Prefix:             "fs-test/meta",
+		Dir:                t.TempDir(),
+		FenceCheckInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = meta.Close(context.Background()) })
+	// The root is world-writable and sticky, like /tmp, so that the test
+	// users can work in it.
+	if err := Mkfs(ctx, meta, MkfsOptions{Mode: 0o1777}); err != nil {
+		t.Fatal(err)
+	}
+	// Root squash and the background flush are off unless a test asks.
+	env := &testEnv{t: t, objs: objs, meta: meta, opts: Options{FSID: "fs-test", DisableRootSquash: true, FlushInterval: -1}}
+	for _, fn := range modify {
+		fn(&env.opts)
+	}
+	env.open()
+	return env
+}
+
+func (e *testEnv) open() {
+	e.t.Helper()
+	fs, err := Open(e.t.Context(), e.meta, e.objs, e.opts)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.fs = fs
+	e.t.Cleanup(func() { _ = fs.Close(context.Background()) })
+}
+
+// reopen closes the file system, which flushes it, and opens it again.
+func (e *testEnv) reopen() {
+	e.t.Helper()
+	if err := e.fs.Close(e.t.Context()); err != nil {
+		e.t.Fatal(err)
+	}
+	e.open()
+}
+
+// crash opens the file system again without flushing the old instance.
+func (e *testEnv) crash() {
+	e.t.Helper()
+	e.fs.stop()
+	e.fs.wg.Wait()
+	e.open()
+}
+
+func wantErr(t *testing.T, err, want error) {
+	t.Helper()
+	if !errors.Is(err, want) {
+		t.Errorf("got error %v, want %v", err, want)
+	}
+}
+
+func (e *testEnv) create(cred Cred, dir uint64, name string, mode uint32) Attr {
+	e.t.Helper()
+	attr, created, err := e.fs.Create(e.t.Context(), cred, dir, name, mode, true)
+	if err != nil || !created {
+		e.t.Fatalf("Create(%q) = %v, %v", name, created, err)
+	}
+	return attr
+}
+
+func (e *testEnv) mkdir(cred Cred, dir uint64, name string, mode uint32) Attr {
+	e.t.Helper()
+	attr, err := e.fs.Mkdir(e.t.Context(), cred, dir, name, mode)
+	if err != nil {
+		e.t.Fatalf("Mkdir(%q): %v", name, err)
+	}
+	return attr
+}
+
+func (e *testEnv) attr(ino uint64) Attr {
+	e.t.Helper()
+	attr, err := e.fs.GetAttr(e.t.Context(), ino)
+	if err != nil {
+		e.t.Fatalf("GetAttr(%d): %v", ino, err)
+	}
+	return attr
+}
+
+func (e *testEnv) lookup(cred Cred, dir uint64, name string) Attr {
+	e.t.Helper()
+	attr, err := e.fs.Lookup(e.t.Context(), cred, dir, name)
+	if err != nil {
+		e.t.Fatalf("Lookup(%q): %v", name, err)
+	}
+	return attr
+}
+
+func (e *testEnv) write(cred Cred, ino, off uint64, data []byte) {
+	e.t.Helper()
+	if err := e.fs.Write(e.t.Context(), cred, ino, off, data, false); err != nil {
+		e.t.Fatalf("Write(%d, %d bytes): %v", off, len(data), err)
+	}
+}
+
+func (e *testEnv) commit(ino uint64) {
+	e.t.Helper()
+	if err := e.fs.Commit(e.t.Context(), ino); err != nil {
+		e.t.Fatalf("Commit: %v", err)
+	}
+}
+
+func (e *testEnv) readAll(cred Cred, ino uint64) []byte {
+	e.t.Helper()
+	var out []byte
+	for {
+		data, eof, err := e.fs.Read(e.t.Context(), cred, ino, uint64(len(out)), 300_000)
+		if err != nil {
+			e.t.Fatalf("Read at %d: %v", len(out), err)
+		}
+		out = append(out, data...)
+		if eof {
+			return out
+		}
+		if len(data) == 0 {
+			e.t.Fatalf("Read at %d returned nothing before the end", len(out))
+		}
+	}
+}
+
+func (e *testEnv) truncate(cred Cred, ino, size uint64) {
+	e.t.Helper()
+	if _, err := e.fs.SetAttr(e.t.Context(), cred, ino, SetAttr{Size: &size}); err != nil {
+		e.t.Fatalf("truncate to %d: %v", size, err)
+	}
+}
+
+func (e *testEnv) names(dir uint64) []string {
+	e.t.Helper()
+	var names []string
+	var cookie uint64
+	for {
+		entries, eof, err := e.fs.ReadDir(e.t.Context(), root, dir, cookie, 100)
+		if err != nil {
+			e.t.Fatalf("ReadDir: %v", err)
+		}
+		for _, de := range entries {
+			names = append(names, de.Name)
+			cookie = de.Cookie
+		}
+		if eof {
+			return names
+		}
+	}
+}
+
+func (e *testEnv) scanAll(prefix []byte) []metastore.KV {
+	e.t.Helper()
+	var all []metastore.KV
+	err := e.fs.scan(e.t.Context(), prefix, nil, func(kv metastore.KV) (bool, error) {
+		all = append(all, kv)
+		return true, nil
+	})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return all
+}
+
+// checkInvariants verifies what must hold for the stored metadata whatever
+// operations ran: extents of a file do not overlap and end within its size,
+// every extent belongs to an inode and points into a segment that exists,
+// and the bytes recorded as freed for a segment are exactly those no extent
+// references any more.
+func (e *testEnv) checkInvariants() {
+	e.t.Helper()
+	live := make(map[segment.ID]uint64)
+	var prevIno, prevEnd uint64
+	sizes := make(map[uint64]uint64)
+	for _, kv := range e.scanAll([]byte{kindInode}) {
+		ino := binary.BigEndian.Uint64(kv.Key[1:])
+		n, err := decodeInode(ino, kv.Value)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		sizes[ino] = n.Size
+	}
+	for _, kv := range e.scanAll([]byte{kindExtent}) {
+		ino := binary.BigEndian.Uint64(kv.Key[1:])
+		off, _ := parseExtentKey(kv.Key)
+		ext, err := decodeExtent(off, kv.Value)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		size, ok := sizes[ino]
+		if !ok {
+			e.t.Errorf("extent at %d of inode %d, which does not exist", off, ino)
+		}
+		if ext.end() > size {
+			e.t.Errorf("extent [%d, %d) of inode %d exceeds its size %d", off, ext.end(), ino, size)
+		}
+		if ino == prevIno && off < prevEnd {
+			e.t.Errorf("extent at %d of inode %d overlaps the one ending at %d", off, ino, prevEnd)
+		}
+		prevIno, prevEnd = ino, ext.end()
+		if !ext.inline() {
+			live[ext.Segment] += uint64(ext.Length)
+		}
+	}
+
+	total := make(map[segment.ID]uint64)
+	freed := make(map[segment.ID]uint64)
+	for _, kv := range e.scanAll([]byte{kindSegment}) {
+		var id segment.ID
+		copy(id[:], kv.Key[1:17])
+		if len(kv.Key) == 17 {
+			total[id] = binary.BigEndian.Uint64(kv.Value[1:])
+		} else {
+			freed[id] += binary.BigEndian.Uint64(kv.Value[1:])
+		}
+	}
+	for id, n := range live {
+		if _, ok := total[id]; !ok {
+			e.t.Errorf("extents reference segment %s, which has no record", id)
+		}
+		if _, err := e.objs.Head(e.t.Context(), segment.Key(e.opts.FSID, id)); err != nil {
+			e.t.Errorf("segment %s: %v", id, err)
+		}
+		_ = n
+	}
+	for id, n := range total {
+		if live[id]+freed[id] != n {
+			e.t.Errorf("segment %s: %d live + %d freed bytes, want %d in total", id, live[id], freed[id], n)
+		}
+	}
+}
+
+func pattern(n int, seed byte) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = seed + byte(i*7) + byte(i>>8)
+	}
+	return b
+}
+
+func wantContent(t *testing.T, got, want []byte) {
+	t.Helper()
+	if bytes.Equal(got, want) {
+		return
+	}
+	if len(got) != len(want) {
+		t.Errorf("content is %d bytes long, want %d", len(got), len(want))
+		return
+	}
+	for i := range got {
+		if got[i] != want[i] {
+			t.Errorf("content differs at byte %d: got %#x, want %#x", i, got[i], want[i])
+			return
+		}
+	}
+}
+
+// newEnvUnformatted returns a metadata store without a file system.
+func newEnvUnformatted(t *testing.T) metastore.Store {
+	t.Helper()
+	meta, err := sqlitestore.Open(t.Context(), sqlitestore.Options{
+		ObjectStore:        objstore.NewMemory(),
+		Prefix:             "fs-empty/meta",
+		Dir:                t.TempDir(),
+		FenceCheckInterval: -1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = meta.Close(context.Background()) })
+	return meta
+}

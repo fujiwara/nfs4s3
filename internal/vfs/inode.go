@@ -1,0 +1,118 @@
+package vfs
+
+import (
+	"encoding/binary"
+	"fmt"
+	"time"
+)
+
+const (
+	inodeVersion  = 1
+	direntVersion = 1
+)
+
+// inode is the stored form of an inode.
+type inode struct {
+	Ino        uint64 // from the key, not stored in the value
+	Type       FileType
+	Mode       uint32
+	UID        uint32
+	GID        uint32
+	Nlink      uint32
+	Generation uint32
+	Size       uint64
+	Rdev       uint64
+	Atime      int64 // Unix nanoseconds
+	Mtime      int64
+	Ctime      int64
+	Change     uint64
+	Parent     uint64 // of a directory
+	Target     string // of a symbolic link
+}
+
+const inodeFixedSize = 1 + 1 + 4*5 + 8*7
+
+func (n *inode) encode() []byte {
+	b := make([]byte, 0, inodeFixedSize+4+len(n.Target))
+	b = append(b, inodeVersion, byte(n.Type))
+	b = binary.BigEndian.AppendUint32(b, n.Mode)
+	b = binary.BigEndian.AppendUint32(b, n.UID)
+	b = binary.BigEndian.AppendUint32(b, n.GID)
+	b = binary.BigEndian.AppendUint32(b, n.Nlink)
+	b = binary.BigEndian.AppendUint32(b, n.Generation)
+	b = binary.BigEndian.AppendUint64(b, n.Size)
+	b = binary.BigEndian.AppendUint64(b, n.Rdev)
+	b = binary.BigEndian.AppendUint64(b, uint64(n.Atime))
+	b = binary.BigEndian.AppendUint64(b, uint64(n.Mtime))
+	b = binary.BigEndian.AppendUint64(b, uint64(n.Ctime))
+	b = binary.BigEndian.AppendUint64(b, n.Change)
+	b = binary.BigEndian.AppendUint64(b, n.Parent)
+	b = binary.BigEndian.AppendUint32(b, uint32(len(n.Target)))
+	b = append(b, n.Target...)
+	return b
+}
+
+func decodeInode(ino uint64, b []byte) (*inode, error) {
+	if len(b) < inodeFixedSize+4 || b[0] != inodeVersion {
+		return nil, fmt.Errorf("%w: inode %d", ErrCorrupt, ino)
+	}
+	n := &inode{
+		Ino:        ino,
+		Type:       FileType(b[1]),
+		Mode:       binary.BigEndian.Uint32(b[2:]),
+		UID:        binary.BigEndian.Uint32(b[6:]),
+		GID:        binary.BigEndian.Uint32(b[10:]),
+		Nlink:      binary.BigEndian.Uint32(b[14:]),
+		Generation: binary.BigEndian.Uint32(b[18:]),
+		Size:       binary.BigEndian.Uint64(b[22:]),
+		Rdev:       binary.BigEndian.Uint64(b[30:]),
+		Atime:      int64(binary.BigEndian.Uint64(b[38:])),
+		Mtime:      int64(binary.BigEndian.Uint64(b[46:])),
+		Ctime:      int64(binary.BigEndian.Uint64(b[54:])),
+		Change:     binary.BigEndian.Uint64(b[62:]),
+		Parent:     binary.BigEndian.Uint64(b[70:]),
+	}
+	targetLen := int(binary.BigEndian.Uint32(b[78:]))
+	if !n.Type.valid() || len(b) != inodeFixedSize+4+targetLen {
+		return nil, fmt.Errorf("%w: inode %d", ErrCorrupt, ino)
+	}
+	n.Target = string(b[inodeFixedSize+4:])
+	return n, nil
+}
+
+func (n *inode) attr() Attr {
+	return Attr{
+		Ino:        n.Ino,
+		Type:       n.Type,
+		Mode:       n.Mode,
+		Nlink:      n.Nlink,
+		UID:        n.UID,
+		GID:        n.GID,
+		Size:       n.Size,
+		Rdev:       n.Rdev,
+		Atime:      time.Unix(0, n.Atime),
+		Mtime:      time.Unix(0, n.Mtime),
+		Ctime:      time.Unix(0, n.Ctime),
+		Change:     n.Change,
+		Generation: n.Generation,
+	}
+}
+
+// dirent is the stored form of a directory entry.
+type dirent struct {
+	Ino  uint64
+	Type FileType
+}
+
+func (d dirent) encode() []byte {
+	b := make([]byte, 0, 10)
+	b = append(b, direntVersion, byte(d.Type))
+	return binary.BigEndian.AppendUint64(b, d.Ino)
+}
+
+func decodeDirent(b []byte) (dirent, error) {
+	if len(b) != 10 || b[0] != direntVersion || !FileType(b[1]).valid() {
+		return dirent{}, fmt.Errorf("%w: directory entry", ErrCorrupt)
+	}
+	return dirent{Type: FileType(b[1]), Ino: binary.BigEndian.Uint64(b[2:])}, nil
+}

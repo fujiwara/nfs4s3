@@ -192,6 +192,12 @@ func ReadRecord(ctx context.Context, store objstore.Store, key string, ref Recor
 	return data, nil
 }
 
+// ReadRange fetches part of a segment without verifying anything. It serves
+// reads of a slice of a record, whose checksum covers the whole record.
+func ReadRange(ctx context.Context, store objstore.Store, key string, offset, length uint64) ([]byte, error) {
+	return readRange(ctx, store, key, int64(offset), int64(length))
+}
+
 // ReadIndex fetches the header and the record index of a segment without
 // reading the data.
 func ReadIndex(ctx context.Context, store objstore.Store, key string) (Header, []RecordRef, error) {

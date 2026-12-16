@@ -1,0 +1,109 @@
+package vfs
+
+import "slices"
+
+import "time"
+
+// RootIno is the inode number of the root directory.
+const RootIno uint64 = 1
+
+// MaxNameLength is the longest name of a directory entry, in bytes.
+const MaxNameLength = 255
+
+// MaxFileSize is the largest file size.
+const MaxFileSize = 1<<63 - 1
+
+// MaxLinks is the largest link count of an inode.
+const MaxLinks = 1<<32 - 1
+
+// FileType is the type of an inode.
+type FileType uint8
+
+const (
+	TypeRegular FileType = iota + 1
+	TypeDirectory
+	TypeSymlink
+	TypeFIFO
+	TypeSocket
+	TypeCharDevice
+	TypeBlockDevice
+)
+
+func (t FileType) valid() bool {
+	return t >= TypeRegular && t <= TypeBlockDevice
+}
+
+// Permission and mode bits, as in POSIX.
+const (
+	ModeSetUID uint32 = 0o4000
+	ModeSetGID uint32 = 0o2000
+	ModeSticky uint32 = 0o1000
+	ModePerm   uint32 = 0o777
+	modeAll    uint32 = 0o7777
+)
+
+// Access mask bits for FS.Access.
+const (
+	AccessRead    uint32 = 4
+	AccessWrite   uint32 = 2
+	AccessExecute uint32 = 1
+)
+
+// Cred is the identity an operation runs as, as sent in AUTH_SYS.
+type Cred struct {
+	UID    uint32
+	GID    uint32
+	Groups []uint32
+}
+
+func (c Cred) isRoot() bool { return c.UID == 0 }
+
+func (c Cred) inGroup(gid uint32) bool {
+	if c.GID == gid {
+		return true
+	}
+	return slices.Contains(c.Groups, gid)
+}
+
+// Attr is the attributes of an inode.
+type Attr struct {
+	Ino        uint64
+	Type       FileType
+	Mode       uint32 // permission bits, set-user-ID, set-group-ID and sticky
+	Nlink      uint32
+	UID        uint32
+	GID        uint32
+	Size       uint64
+	Rdev       uint64 // device number of a device file
+	Atime      time.Time
+	Mtime      time.Time
+	Ctime      time.Time
+	Change     uint64 // grows whenever the content or the attributes change
+	Generation uint32
+}
+
+// SetAttr lists the attributes FS.SetAttr changes. Nil fields are left
+// alone.
+type SetAttr struct {
+	Mode *uint32
+	UID  *uint32
+	GID  *uint32
+	Size *uint64
+
+	// Atime and Mtime set a time explicitly. AtimeNow and MtimeNow set it
+	// to the server's clock, which needs less privilege.
+	Atime    *time.Time
+	Mtime    *time.Time
+	AtimeNow bool
+	MtimeNow bool
+}
+
+// DirEntry is one entry returned by FS.ReadDir.
+type DirEntry struct {
+	Name string
+	Ino  uint64
+	Type FileType
+
+	// Cookie resumes the listing after this entry.
+	Cookie uint64
+}

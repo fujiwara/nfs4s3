@@ -1,0 +1,782 @@
+package vfs
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+
+	"github.com/fujiwara/nfs4s3/internal/metastore"
+	"github.com/fujiwara/nfs4s3/internal/segment"
+)
+
+// retries bounds how often an operation starts over because an entry it
+// looked up changed before it could lock the inodes involved.
+const retries = 16
+
+// GetAttr returns the attributes of an inode.
+func (fs *FS) GetAttr(ctx context.Context, ino uint64) (Attr, error) {
+	defer fs.rlock(ino)()
+	n, err := fs.getInode(ctx, ino)
+	if err != nil {
+		return Attr{}, err
+	}
+	return fs.visibleAttr(n), nil
+}
+
+// Access returns which of the access bits in mask the credentials have on an
+// inode.
+func (fs *FS) Access(ctx context.Context, cred Cred, ino uint64, mask uint32) (uint32, error) {
+	cred = fs.squash(cred)
+	defer fs.rlock(ino)()
+	n, err := fs.getInode(ctx, ino)
+	if err != nil {
+		return 0, err
+	}
+	return permits(cred, n, mask), nil
+}
+
+// Lookup returns the attributes of the entry name in a directory.
+func (fs *FS) Lookup(ctx context.Context, cred Cred, dir uint64, name string) (Attr, error) {
+	cred = fs.squash(cred)
+	if err := validName(name); err != nil {
+		return Attr{}, err
+	}
+	child, err := fs.lookup(ctx, cred, dir, name)
+	if err != nil {
+		return Attr{}, err
+	}
+	attr, err := fs.GetAttr(ctx, child)
+	if errors.Is(err, ErrStale) {
+		// Removed after the lookup.
+		return Attr{}, ErrNotExist
+	}
+	return attr, err
+}
+
+func (fs *FS) lookup(ctx context.Context, cred Cred, dir uint64, name string) (uint64, error) {
+	defer fs.rlock(dir)()
+	d, err := fs.getDir(ctx, dir)
+	if err != nil {
+		return 0, err
+	}
+	if err := checkAccess(cred, d, AccessExecute); err != nil {
+		return 0, err
+	}
+	de, found, err := fs.getDirent(ctx, dir, name)
+	if err != nil {
+		return 0, err
+	}
+	if !found {
+		return 0, ErrNotExist
+	}
+	return de.Ino, nil
+}
+
+// LookupParent returns the attributes of the parent of a directory. The
+// parent of the root is the root.
+func (fs *FS) LookupParent(ctx context.Context, cred Cred, dir uint64) (Attr, error) {
+	cred = fs.squash(cred)
+	parent, err := func() (uint64, error) {
+		defer fs.rlock(dir)()
+		d, err := fs.getDir(ctx, dir)
+		if err != nil {
+			return 0, err
+		}
+		if err := checkAccess(cred, d, AccessExecute); err != nil {
+			return 0, err
+		}
+		return d.Parent, nil
+	}()
+	if err != nil {
+		return Attr{}, err
+	}
+	return fs.GetAttr(ctx, parent)
+}
+
+// ReadLink returns the target of a symbolic link.
+func (fs *FS) ReadLink(ctx context.Context, ino uint64) (string, error) {
+	defer fs.rlock(ino)()
+	n, err := fs.getInode(ctx, ino)
+	if err != nil {
+		return "", err
+	}
+	if n.Type != TypeSymlink {
+		return "", ErrNotSymlink
+	}
+	return n.Target, nil
+}
+
+// Create creates a regular file. When the name already exists, it fails with
+// ErrExist if exclusive is set, and otherwise returns the attributes of the
+// existing entry with created false, whatever its type.
+func (fs *FS) Create(ctx context.Context, cred Cred, dir uint64, name string, mode uint32, exclusive bool) (attr Attr, created bool, err error) {
+	return fs.create(ctx, cred, dir, name, &inode{Type: TypeRegular, Mode: mode}, exclusive)
+}
+
+// Mkdir creates a directory.
+func (fs *FS) Mkdir(ctx context.Context, cred Cred, dir uint64, name string, mode uint32) (Attr, error) {
+	attr, _, err := fs.create(ctx, cred, dir, name, &inode{Type: TypeDirectory, Mode: mode}, true)
+	return attr, err
+}
+
+// Symlink creates a symbolic link to target.
+func (fs *FS) Symlink(ctx context.Context, cred Cred, dir uint64, name, target string) (Attr, error) {
+	if target == "" {
+		return Attr{}, ErrInvalid
+	}
+	n := &inode{Type: TypeSymlink, Mode: 0o777, Target: target, Size: uint64(len(target))}
+	attr, _, err := fs.create(ctx, cred, dir, name, n, true)
+	return attr, err
+}
+
+// Mknod creates a FIFO, a socket or a device file.
+func (fs *FS) Mknod(ctx context.Context, cred Cred, dir uint64, name string, typ FileType, mode uint32, rdev uint64) (Attr, error) {
+	switch typ {
+	case TypeFIFO, TypeSocket, TypeCharDevice, TypeBlockDevice:
+	default:
+		return Attr{}, ErrInvalid
+	}
+	attr, _, err := fs.create(ctx, cred, dir, name, &inode{Type: typ, Mode: mode, Rdev: rdev}, true)
+	return attr, err
+}
+
+func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n *inode, exclusive bool) (Attr, bool, error) {
+	cred = fs.squash(cred)
+	if err := validName(name); err != nil {
+		return Attr{}, false, err
+	}
+	// Reserve the number before taking the lock: it may need a commit.
+	ino, err := fs.allocIno(ctx)
+	if err != nil {
+		return Attr{}, false, err
+	}
+
+	unlock := fs.lock(dir, ino)
+	locked := true
+	defer func() {
+		if locked {
+			unlock()
+		}
+	}()
+	d, err := fs.getDir(ctx, dir)
+	if err != nil {
+		return Attr{}, false, err
+	}
+	// Search permission is needed to find out whether the name exists.
+	if err := checkAccess(cred, d, AccessExecute); err != nil {
+		return Attr{}, false, err
+	}
+	if de, found, err := fs.getDirent(ctx, dir, name); err != nil {
+		return Attr{}, false, err
+	} else if found {
+		if exclusive {
+			return Attr{}, false, ErrExist
+		}
+		unlock()
+		locked = false
+		attr, err := fs.GetAttr(ctx, de.Ino)
+		return attr, false, err
+	}
+	if err := checkAccess(cred, d, AccessWrite); err != nil {
+		return Attr{}, false, err
+	}
+
+	now := fs.now()
+	n.Ino = ino
+	n.Mode &= modeAll
+	n.UID = cred.UID
+	n.GID = cred.GID
+	n.Nlink = 1
+	n.Generation = newGeneration()
+	n.Atime, n.Mtime, n.Ctime = now, now, now
+	n.Change = fs.nextChange()
+	if d.Mode&ModeSetGID != 0 {
+		// Entries of a set-group-ID directory belong to its group, and
+		// its subdirectories pass that on.
+		n.GID = d.GID
+		if n.Type == TypeDirectory {
+			n.Mode |= ModeSetGID
+		}
+	}
+	if n.Type != TypeDirectory && !cred.isRoot() && !cred.inGroup(n.GID) {
+		n.Mode &^= ModeSetGID
+	}
+	if n.Type == TypeDirectory {
+		if d.Nlink >= MaxLinks {
+			return Attr{}, false, ErrTooManyLink
+		}
+		n.Nlink = 2
+		n.Parent = dir
+		d.Nlink++
+	}
+	fs.touchModified(d)
+
+	var b metastore.Batch
+	putInode(&b, n)
+	putInode(&b, d)
+	b.Put(direntKey(dir, name), dirent{Ino: ino, Type: n.Type}.encode())
+	if err := fs.meta.Commit(ctx, &b); err != nil {
+		return Attr{}, false, err
+	}
+	return n.attr(), true, nil
+}
+
+// Link adds the entry name in a directory for an existing inode.
+func (fs *FS) Link(ctx context.Context, cred Cred, ino, dir uint64, name string) error {
+	cred = fs.squash(cred)
+	if err := validName(name); err != nil {
+		return err
+	}
+	defer fs.lock(ino, dir)()
+	d, err := fs.getDir(ctx, dir)
+	if err != nil {
+		return err
+	}
+	n, err := fs.getInode(ctx, ino)
+	if err != nil {
+		return err
+	}
+	if n.Type == TypeDirectory {
+		return ErrPerm
+	}
+	if err := checkAccess(cred, d, AccessWrite|AccessExecute); err != nil {
+		return err
+	}
+	if _, found, err := fs.getDirent(ctx, dir, name); err != nil {
+		return err
+	} else if found {
+		return ErrExist
+	}
+	if n.Nlink >= MaxLinks {
+		return ErrTooManyLink
+	}
+	n.Nlink++
+	fs.touch(n)
+	fs.touchModified(d)
+
+	var b metastore.Batch
+	putInode(&b, n)
+	putInode(&b, d)
+	b.Put(direntKey(dir, name), dirent{Ino: ino, Type: n.Type}.encode())
+	return fs.meta.Commit(ctx, &b)
+}
+
+// lockEntries looks up the given entries and locks their directories and the
+// inodes they name. Because the inodes are only known after the lookup, it
+// looks the entries up again under the locks and starts over if one changed.
+// A missing entry is reported with found false.
+type entryRef struct {
+	dir  uint64
+	name string
+}
+
+type lockedEntry struct {
+	dirent
+	found bool
+}
+
+func (fs *FS) lockEntries(ctx context.Context, refs ...entryRef) ([]lockedEntry, func(), error) {
+	entries := make([]lockedEntry, len(refs))
+	read := func() ([]lockedEntry, error) {
+		got := make([]lockedEntry, len(refs))
+		for i, ref := range refs {
+			de, found, err := fs.getDirent(ctx, ref.dir, ref.name)
+			if err != nil {
+				return nil, err
+			}
+			got[i] = lockedEntry{dirent: de, found: found}
+		}
+		return got, nil
+	}
+	for range retries {
+		var err error
+		if entries, err = read(); err != nil {
+			return nil, nil, err
+		}
+		inos := make([]uint64, 0, 2*len(refs))
+		for i, ref := range refs {
+			inos = append(inos, ref.dir)
+			if entries[i].found {
+				inos = append(inos, entries[i].Ino)
+			}
+		}
+		unlock := fs.lock(inos...)
+		again, err := read()
+		if err != nil {
+			unlock()
+			return nil, nil, err
+		}
+		same := true
+		for i := range entries {
+			same = same && entries[i] == again[i]
+		}
+		if same {
+			return entries, unlock, nil
+		}
+		unlock()
+	}
+	return nil, nil, fmt.Errorf("vfs: directory entries kept changing")
+}
+
+// Remove removes the entry name from a directory. The entry may be a file or
+// an empty directory.
+func (fs *FS) Remove(ctx context.Context, cred Cred, dir uint64, name string) error {
+	cred = fs.squash(cred)
+	if err := validName(name); err != nil {
+		return err
+	}
+	entries, unlock, err := fs.lockEntries(ctx, entryRef{dir, name})
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	d, err := fs.getDir(ctx, dir)
+	if err != nil {
+		return err
+	}
+	if err := checkAccess(cred, d, AccessExecute); err != nil {
+		return err
+	}
+	if !entries[0].found {
+		return ErrNotExist
+	}
+	if err := checkAccess(cred, d, AccessWrite); err != nil {
+		return err
+	}
+	n, err := fs.getInode(ctx, entries[0].Ino)
+	if err != nil {
+		return err
+	}
+	if err := checkSticky(cred, d, n); err != nil {
+		return err
+	}
+
+	var b metastore.Batch
+	b.Delete(direntKey(dir, name))
+	if err := fs.unlink(ctx, &b, d, n); err != nil {
+		return err
+	}
+	fs.touchModified(d)
+	putInode(&b, d)
+	return fs.meta.Commit(ctx, &b)
+}
+
+// unlink adds to the batch what dropping one link to n from the directory d
+// takes: the inode goes away with its last link. The caller writes d.
+func (fs *FS) unlink(ctx context.Context, b *metastore.Batch, d, n *inode) error {
+	if n.Type == TypeDirectory {
+		empty, err := fs.isEmptyDir(ctx, n.Ino)
+		if err != nil {
+			return err
+		}
+		if !empty {
+			return ErrNotEmpty
+		}
+		d.Nlink--
+		b.Delete(inodeKey(n.Ino))
+		return nil
+	}
+	n.Nlink--
+	if n.Nlink > 0 {
+		fs.touch(n)
+		putInode(b, n)
+		return nil
+	}
+	b.Delete(inodeKey(n.Ino))
+	if n.Type == TypeRegular {
+		// Writes still buffered for the file are discarded by their
+		// flush, which finds the inode gone.
+		return fs.removeExtents(ctx, b, n.Ino, 0)
+	}
+	return nil
+}
+
+func (fs *FS) isEmptyDir(ctx context.Context, ino uint64) (bool, error) {
+	kvs, err := fs.meta.Scan(ctx, direntPrefix(ino), nil, 1)
+	return len(kvs) == 0, err
+}
+
+// Rename moves an entry, replacing an existing entry of a compatible type at
+// the destination.
+func (fs *FS) Rename(ctx context.Context, cred Cred, srcDir uint64, srcName string, dstDir uint64, dstName string) error {
+	cred = fs.squash(cred)
+	if err := validName(srcName); err != nil {
+		return err
+	}
+	if err := validName(dstName); err != nil {
+		return err
+	}
+	if srcDir != dstDir {
+		fs.renameMu.Lock()
+		defer fs.renameMu.Unlock()
+	}
+	entries, unlock, err := fs.lockEntries(ctx, entryRef{srcDir, srcName}, entryRef{dstDir, dstName})
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	sd, err := fs.getDir(ctx, srcDir)
+	if err != nil {
+		return err
+	}
+	dd := sd
+	if dstDir != srcDir {
+		if dd, err = fs.getDir(ctx, dstDir); err != nil {
+			return err
+		}
+	}
+	if err := checkAccess(cred, sd, AccessExecute); err != nil {
+		return err
+	}
+	if !entries[0].found {
+		return ErrNotExist
+	}
+	if err := checkAccess(cred, sd, AccessWrite); err != nil {
+		return err
+	}
+	if err := checkAccess(cred, dd, AccessWrite|AccessExecute); err != nil {
+		return err
+	}
+	src, err := fs.getInode(ctx, entries[0].Ino)
+	if err != nil {
+		return err
+	}
+	if err := checkSticky(cred, sd, src); err != nil {
+		return err
+	}
+	if entries[1].found && entries[1].Ino == src.Ino {
+		// Both names are links to the same inode: nothing to do.
+		return nil
+	}
+	movesDir := src.Type == TypeDirectory && srcDir != dstDir
+	if movesDir {
+		// Moving a directory rewrites its "..", which needs write
+		// permission on it.
+		if err := checkAccess(cred, src, AccessWrite); err != nil {
+			return err
+		}
+		if inside, err := fs.isInside(ctx, dstDir, src.Ino); err != nil {
+			return err
+		} else if inside {
+			return ErrInvalid
+		}
+		if dd.Nlink >= MaxLinks {
+			return ErrTooManyLink
+		}
+	}
+
+	var b metastore.Batch
+	if entries[1].found {
+		dst, err := fs.getInode(ctx, entries[1].Ino)
+		if err != nil {
+			return err
+		}
+		if err := checkSticky(cred, dd, dst); err != nil {
+			return err
+		}
+		switch {
+		case src.Type == TypeDirectory && dst.Type != TypeDirectory:
+			return ErrNotDir
+		case src.Type != TypeDirectory && dst.Type == TypeDirectory:
+			return ErrIsDir
+		}
+		if err := fs.unlink(ctx, &b, dd, dst); err != nil {
+			return err
+		}
+	}
+	b.Delete(direntKey(srcDir, srcName))
+	b.Put(direntKey(dstDir, dstName), dirent{Ino: src.Ino, Type: src.Type}.encode())
+	if movesDir {
+		src.Parent = dstDir
+		sd.Nlink--
+		dd.Nlink++
+	}
+	fs.touch(src)
+	putInode(&b, src)
+	fs.touchModified(sd)
+	putInode(&b, sd)
+	if dd != sd {
+		fs.touchModified(dd)
+		putInode(&b, dd)
+	}
+	return fs.meta.Commit(ctx, &b)
+}
+
+// isInside reports whether the directory dir is ancestor, or is below it.
+// The caller holds renameMu, so no parent pointer changes meanwhile.
+func (fs *FS) isInside(ctx context.Context, dir, ancestor uint64) (bool, error) {
+	for {
+		if dir == ancestor {
+			return true, nil
+		}
+		if dir == RootIno {
+			return false, nil
+		}
+		d, err := fs.getDir(ctx, dir)
+		if err != nil {
+			return false, err
+		}
+		dir = d.Parent
+	}
+}
+
+// SetAttr changes attributes of an inode and returns the new attributes.
+func (fs *FS) SetAttr(ctx context.Context, cred Cred, ino uint64, sa SetAttr) (Attr, error) {
+	cred = fs.squash(cred)
+	if sa.Size != nil && *sa.Size > MaxFileSize {
+		return Attr{}, ErrFileTooBig
+	}
+	// Keep flushes of the file out while its size or its modification
+	// time changes: a flush sets both.
+	var buf *fileBuf
+	if sa.Size != nil || sa.Mtime != nil || sa.MtimeNow {
+		if buf = fs.lockBuffer(ino, false); buf != nil {
+			defer fs.unlockBuffer(ino, buf)
+		}
+	}
+	defer fs.lock(ino)()
+	n, err := fs.getInode(ctx, ino)
+	if err != nil {
+		return Attr{}, err
+	}
+	owner := cred.isRoot() || cred.UID == n.UID
+	var b metastore.Batch
+
+	chown := (sa.UID != nil && *sa.UID != n.UID) || (sa.GID != nil && *sa.GID != n.GID)
+	if sa.UID != nil && *sa.UID != n.UID && !cred.isRoot() {
+		return Attr{}, ErrPerm
+	}
+	if sa.GID != nil && *sa.GID != n.GID && !cred.isRoot() && !(cred.UID == n.UID && cred.inGroup(*sa.GID)) {
+		return Attr{}, ErrPerm
+	}
+	if sa.Mode != nil && !owner {
+		return Attr{}, ErrPerm
+	}
+	if (sa.Atime != nil || sa.Mtime != nil) && !owner {
+		return Attr{}, ErrPerm
+	}
+	if (sa.AtimeNow || sa.MtimeNow) && !owner {
+		if err := checkAccess(cred, n, AccessWrite); err != nil {
+			return Attr{}, err
+		}
+	}
+	if sa.Size != nil {
+		switch n.Type {
+		case TypeRegular:
+		case TypeDirectory:
+			return Attr{}, ErrIsDir
+		default:
+			return Attr{}, ErrInvalid
+		}
+		if cred.UID != n.UID {
+			if err := checkAccess(cred, n, AccessWrite); err != nil {
+				return Attr{}, err
+			}
+		}
+	}
+
+	if sa.UID != nil {
+		n.UID = *sa.UID
+	}
+	if sa.GID != nil {
+		n.GID = *sa.GID
+	}
+	if chown && n.Type != TypeDirectory {
+		n.Mode = clearSetID(n.Mode)
+	}
+	if sa.Mode != nil {
+		n.Mode = *sa.Mode & modeAll
+		if !cred.isRoot() && !cred.inGroup(n.GID) {
+			n.Mode &^= ModeSetGID
+		}
+	}
+	now := fs.now()
+	if sa.Size != nil {
+		if buf != nil {
+			fs.truncateBuffer(buf, *sa.Size)
+		}
+		if *sa.Size < n.Size {
+			if err := fs.removeExtents(ctx, &b, ino, *sa.Size); err != nil {
+				return Attr{}, err
+			}
+		}
+		n.Size = *sa.Size
+		n.Mtime = now
+		if !cred.isRoot() {
+			n.Mode = clearSetID(n.Mode)
+		}
+	}
+	switch {
+	case sa.Atime != nil:
+		n.Atime = sa.Atime.UnixNano()
+	case sa.AtimeNow:
+		n.Atime = now
+	}
+	switch {
+	case sa.Mtime != nil:
+		n.Mtime = sa.Mtime.UnixNano()
+	case sa.MtimeNow:
+		n.Mtime = now
+	}
+	if buf != nil && (sa.Size != nil || sa.Mtime != nil || sa.MtimeNow) {
+		// The modification time set here is later than the buffered
+		// writes, so their flush must leave it alone.
+		buf.mu.Lock()
+		buf.mtime = false
+		buf.mu.Unlock()
+	}
+	fs.touch(n)
+	putInode(&b, n)
+	if err := fs.meta.Commit(ctx, &b); err != nil {
+		return Attr{}, err
+	}
+	return fs.visibleAttr(n), nil
+}
+
+// clearSetID drops the set-user-ID bit, and the set-group-ID bit if the file
+// is group-executable, as a write or a change of owner must.
+func clearSetID(mode uint32) uint32 {
+	mode &^= ModeSetUID
+	if mode&0o010 != 0 {
+		mode &^= ModeSetGID
+	}
+	return mode
+}
+
+// ReadDir lists a directory. It returns up to limit entries that follow the
+// entry with the given cookie, or the first ones for cookie 0, and whether
+// the listing is complete. "." and ".." are not listed.
+func (fs *FS) ReadDir(ctx context.Context, cred Cred, dir uint64, cookie uint64, limit int) ([]DirEntry, bool, error) {
+	cred = fs.squash(cred)
+	if limit <= 0 {
+		return nil, false, ErrInvalid
+	}
+	if cookie > maxNameHash {
+		return nil, false, ErrBadCookie
+	}
+	defer fs.rlock(dir)()
+	d, err := fs.getDir(ctx, dir)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := checkAccess(cred, d, AccessRead); err != nil {
+		return nil, false, err
+	}
+
+	// Entries are ordered by the hash of their name, and the cookie of an
+	// entry is that hash, so the listing resumes at the next hash.
+	prefix := direntPrefix(dir)
+	var start []byte
+	if cookie >= minNameHash {
+		start = direntHashPrefix(dir, cookie+1)
+	}
+	kvs, err := fs.meta.Scan(ctx, prefix, start, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	eof := len(kvs) <= limit
+	if !eof {
+		// Names whose hashes collide share a cookie, so they must not be
+		// split across two calls. Give the group that straddles the
+		// limit to the next call.
+		boundary := kvs[limit].Key[:17]
+		end := limit
+		for end > 0 && bytes.Equal(kvs[end-1].Key[:17], boundary) {
+			end--
+		}
+		if end == 0 {
+			// The group alone exceeds the limit: return all of it.
+			hash := binary.BigEndian.Uint64(boundary[9:])
+			if kvs, err = fs.meta.Scan(ctx, direntHashPrefix(dir, hash), nil, scanPageSize); err != nil {
+				return nil, false, err
+			}
+			more, err := fs.meta.Scan(ctx, prefix, direntHashPrefix(dir, hash+1), 1)
+			if err != nil {
+				return nil, false, err
+			}
+			eof = len(more) == 0
+		} else {
+			kvs = kvs[:end]
+		}
+	}
+
+	entries := make([]DirEntry, 0, len(kvs))
+	for _, kv := range kvs {
+		hash, name, ok := parseDirentKey(kv.Key)
+		if !ok {
+			return nil, false, fmt.Errorf("%w: directory entry key", ErrCorrupt)
+		}
+		de, err := decodeDirent(kv.Value)
+		if err != nil {
+			return nil, false, err
+		}
+		entries = append(entries, DirEntry{Name: name, Ino: de.Ino, Type: de.Type, Cookie: hash})
+	}
+	return entries, eof, nil
+}
+
+// removeExtents adds to the batch the removal of everything a file holds
+// from offset on, and the accounting of the segment bytes that frees.
+func (fs *FS) removeExtents(ctx context.Context, b *metastore.Batch, ino, offset uint64) error {
+	old, err := fs.extentsFrom(ctx, ino, offset, MaxFileSize)
+	if err != nil {
+		return err
+	}
+	fs.replaceExtents(b, ino, old, cutExtents(old, []byteRange{{offset, MaxFileSize}}))
+	return nil
+}
+
+// replaceExtents adds to the batch the replacement of the extents old by the
+// extents kept, which are what is left of them, plus new ones.
+func (fs *FS) replaceExtents(b *metastore.Batch, ino uint64, old, kept []*extent, added ...*extent) {
+	for _, e := range old {
+		b.Delete(extentKey(ino, e.Offset))
+	}
+	for _, e := range kept {
+		b.Put(extentKey(ino, e.Offset), e.encode())
+	}
+	for _, e := range added {
+		b.Put(extentKey(ino, e.Offset), e.encode())
+	}
+	// Record how many bytes of each segment are no longer referenced.
+	// Every batch writes a key of its own, so concurrent changes to
+	// extents of the same segment do not have to update one counter.
+	before, after := segmentBytes(old), segmentBytes(kept)
+	freeID := segment.NewID()
+	for id, n := range before {
+		if freed := n - after[id]; freed > 0 {
+			b.Put(segmentFreeKey(id, freeID), encodeSegmentFree(freed))
+		}
+	}
+}
+
+// extentsFrom returns the extents of a file that overlap [start, end), in
+// order.
+func (fs *FS) extentsFrom(ctx context.Context, ino, start, end uint64) ([]*extent, error) {
+	var from uint64
+	if start >= MaxExtentSize {
+		from = start - MaxExtentSize + 1
+	}
+	var extents []*extent
+	err := fs.scan(ctx, extentPrefix(ino), extentKey(ino, from), func(kv metastore.KV) (bool, error) {
+		offset, ok := parseExtentKey(kv.Key)
+		if !ok {
+			return false, fmt.Errorf("%w: extent key", ErrCorrupt)
+		}
+		if offset >= end {
+			return false, nil
+		}
+		e, err := decodeExtent(offset, kv.Value)
+		if err != nil {
+			return false, err
+		}
+		if e.end() > start {
+			extents = append(extents, e)
+		}
+		return true, nil
+	})
+	return extents, err
+}

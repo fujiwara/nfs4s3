@@ -1,0 +1,418 @@
+// Package vfs implements a POSIX file system on the metadata store and the
+// object store. It knows nothing about NFS: the NFS layer calls this API
+// and maps its errors.
+package vfs
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"log/slog"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/fujiwara/nfs4s3/internal/metastore"
+	"github.com/fujiwara/nfs4s3/internal/objstore"
+)
+
+const (
+	formatVersion = 1
+
+	// inoBatch is how many inode numbers are reserved by one commit.
+	inoBatch = 1024
+
+	// lockStripes is the number of inode locks. An inode uses the lock
+	// its number hashes to.
+	lockStripes = 256
+
+	// squashedID replaces the IDs of root when root squash is on.
+	squashedID = 65534
+
+	scanPageSize = 1024
+)
+
+// Options configure Open. Zero fields take the defaults.
+type Options struct {
+	// FSID is the file system ID, which is the key prefix of the file
+	// system in the bucket and is recorded in every segment.
+	FSID string
+
+	// InlineThreshold is the size up to which written data is stored in
+	// the metadata store instead of a segment. Default 4 KiB.
+	InlineThreshold int
+
+	// SegmentTargetSize is the size at which a flush starts a new segment.
+	// Default 32 MiB.
+	SegmentTargetSize int64
+
+	// BufferLimit is the amount of buffered writes above which a write
+	// flushes its file before it returns. Default 256 MiB.
+	BufferLimit int64
+
+	// FlushInterval is how long written data may stay in the buffer
+	// before it is flushed in the background. Default 5 seconds; negative
+	// disables the background flush.
+	FlushInterval time.Duration
+
+	// DisableRootSquash keeps UID 0 and GID 0 as they are. By default
+	// they are replaced by 65534.
+	DisableRootSquash bool
+
+	// Now is the clock. Default time.Now.
+	Now func() time.Time
+
+	// Logger receives the errors of background work. Nil discards them.
+	Logger *slog.Logger
+}
+
+func (o *Options) setDefaults() error {
+	if o.FSID == "" {
+		return errors.New("vfs: file system ID is required")
+	}
+	if o.InlineThreshold == 0 {
+		o.InlineThreshold = 4 << 10
+	}
+	if o.InlineThreshold < 0 || o.InlineThreshold > MaxExtentSize {
+		return fmt.Errorf("vfs: invalid inline threshold %d", o.InlineThreshold)
+	}
+	if o.SegmentTargetSize == 0 {
+		o.SegmentTargetSize = 32 << 20
+	}
+	if o.BufferLimit == 0 {
+		o.BufferLimit = 256 << 20
+	}
+	if o.FlushInterval == 0 {
+		o.FlushInterval = 5 * time.Second
+	}
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	if o.Logger == nil {
+		o.Logger = slog.New(slog.DiscardHandler)
+	}
+	return nil
+}
+
+// MkfsOptions describe the root directory of a new file system.
+type MkfsOptions struct {
+	UID  uint32
+	GID  uint32
+	Mode uint32 // default 0755
+}
+
+// Mkfs creates an empty file system in the metadata store. It fails with
+// ErrExist if there already is one.
+func Mkfs(ctx context.Context, meta metastore.Store, opts MkfsOptions) error {
+	v, err := meta.Get(ctx, keyFormat)
+	if err != nil {
+		return err
+	}
+	if v != nil {
+		return fmt.Errorf("%w: the metadata store already holds a file system", ErrExist)
+	}
+	if opts.Mode == 0 {
+		opts.Mode = 0o755
+	}
+	now := time.Now().UnixNano()
+	root := &inode{
+		Ino:        RootIno,
+		Type:       TypeDirectory,
+		Mode:       opts.Mode & modeAll,
+		UID:        opts.UID,
+		GID:        opts.GID,
+		Nlink:      2,
+		Generation: newGeneration(),
+		Atime:      now,
+		Mtime:      now,
+		Ctime:      now,
+		Change:     uint64(now),
+		Parent:     RootIno,
+	}
+	var b metastore.Batch
+	b.Put(keyFormat, []byte{formatVersion})
+	b.Put(keyNextIno, binary.BigEndian.AppendUint64(nil, RootIno+1))
+	b.Put(inodeKey(RootIno), root.encode())
+	return meta.Commit(ctx, &b)
+}
+
+func newGeneration() uint32 {
+	var b [4]byte
+	// crypto/rand.Read never fails.
+	_, _ = rand.Read(b[:])
+	return binary.BigEndian.Uint32(b[:])
+}
+
+// FS is a file system. It is safe for concurrent use.
+//
+// A change to an inode is made under the lock of that inode, and the lock is
+// held until the change has been persisted. Readers take the same lock, so
+// they never see a state that could still be lost.
+type FS struct {
+	meta metastore.Store
+	objs objstore.Store
+	opts Options
+
+	locks [lockStripes]sync.RWMutex
+
+	// renameMu serializes the renames that move an entry to another
+	// directory, so that the check for loops stays valid.
+	renameMu sync.Mutex
+
+	// Copies of inoBatch and scanPageSize, which tests lower.
+	inoBatch     uint64
+	scanPageSize int
+
+	inoMu    sync.Mutex
+	nextIno  uint64
+	inoLimit uint64
+
+	lastChange atomic.Uint64
+
+	bufMu    sync.Mutex
+	bufs     map[uint64]*fileBuf
+	buffered atomic.Int64
+
+	stop func()
+	wg   sync.WaitGroup
+}
+
+// Open opens the file system that Mkfs created in the metadata store.
+func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts Options) (*FS, error) {
+	if err := opts.setDefaults(); err != nil {
+		return nil, err
+	}
+	v, err := meta.Get(ctx, keyFormat)
+	if err != nil {
+		return nil, err
+	}
+	if v == nil {
+		return nil, ErrNotFormatted
+	}
+	if len(v) != 1 || v[0] != formatVersion {
+		return nil, fmt.Errorf("vfs: unsupported format version %v", v)
+	}
+	fs := &FS{
+		meta: meta, objs: objs, opts: opts,
+		bufs:     make(map[uint64]*fileBuf),
+		inoBatch: inoBatch, scanPageSize: scanPageSize,
+	}
+
+	bg, cancel := context.WithCancel(context.Background())
+	fs.stop = cancel
+	if opts.FlushInterval > 0 {
+		fs.wg.Go(func() { fs.flushLoop(bg) })
+	}
+	return fs, nil
+}
+
+// Close flushes the buffered writes and stops the background work. It does
+// not close the stores.
+func (fs *FS) Close(ctx context.Context) error {
+	fs.stop()
+	fs.wg.Wait()
+	return fs.Sync(ctx)
+}
+
+func (fs *FS) now() int64 {
+	return fs.opts.Now().UnixNano()
+}
+
+// nextChange returns a new value for a change attribute. Values grow across
+// the whole file system, and across restarts as long as the clock does, so a
+// client never sees the same value for two different states of an inode.
+func (fs *FS) nextChange() uint64 {
+	now := uint64(fs.now())
+	for {
+		last := fs.lastChange.Load()
+		next := max(last+1, now)
+		if fs.lastChange.CompareAndSwap(last, next) {
+			return next
+		}
+	}
+}
+
+// touch marks an inode as changed now.
+func (fs *FS) touch(n *inode) {
+	n.Ctime = fs.now()
+	n.Change = max(n.Change+1, fs.nextChange())
+}
+
+// touchModified marks the content of an inode as changed now.
+func (fs *FS) touchModified(n *inode) {
+	fs.touch(n)
+	n.Mtime = n.Ctime
+}
+
+func (fs *FS) squash(cred Cred) Cred {
+	if fs.opts.DisableRootSquash {
+		return cred
+	}
+	if cred.UID == 0 {
+		cred.UID = squashedID
+	}
+	if cred.GID == 0 {
+		cred.GID = squashedID
+	}
+	if slices.Contains(cred.Groups, 0) {
+		groups := make([]uint32, len(cred.Groups))
+		for i, g := range cred.Groups {
+			if g == 0 {
+				g = squashedID
+			}
+			groups[i] = g
+		}
+		cred.Groups = groups
+	}
+	return cred
+}
+
+func stripe(ino uint64) int {
+	// Spread sequential inode numbers over the stripes.
+	return int((ino * 0x9e3779b97f4a7c15) >> 56 % lockStripes)
+}
+
+// lock takes the write locks of the inodes, in a fixed order so that
+// operations on several inodes cannot deadlock. It returns the unlock
+// function.
+func (fs *FS) lock(inos ...uint64) func() {
+	stripes := make([]int, 0, len(inos))
+	for _, ino := range inos {
+		stripes = append(stripes, stripe(ino))
+	}
+	slices.Sort(stripes)
+	stripes = slices.Compact(stripes)
+	for _, s := range stripes {
+		fs.locks[s].Lock()
+	}
+	return func() {
+		for _, s := range slices.Backward(stripes) {
+			fs.locks[s].Unlock()
+		}
+	}
+}
+
+func (fs *FS) rlock(ino uint64) func() {
+	l := &fs.locks[stripe(ino)]
+	l.RLock()
+	return l.RUnlock
+}
+
+// getInode reads an inode. It returns ErrStale when there is none, which is
+// what a handle to a removed file must yield.
+func (fs *FS) getInode(ctx context.Context, ino uint64) (*inode, error) {
+	v, err := fs.meta.Get(ctx, inodeKey(ino))
+	if err != nil {
+		return nil, err
+	}
+	if v == nil {
+		return nil, ErrStale
+	}
+	return decodeInode(ino, v)
+}
+
+func (fs *FS) getDir(ctx context.Context, ino uint64) (*inode, error) {
+	n, err := fs.getInode(ctx, ino)
+	if err != nil {
+		return nil, err
+	}
+	if n.Type != TypeDirectory {
+		return nil, ErrNotDir
+	}
+	return n, nil
+}
+
+func (fs *FS) getDirent(ctx context.Context, dir uint64, name string) (dirent, bool, error) {
+	v, err := fs.meta.Get(ctx, direntKey(dir, name))
+	if err != nil || v == nil {
+		return dirent{}, false, err
+	}
+	d, err := decodeDirent(v)
+	return d, err == nil, err
+}
+
+func putInode(b *metastore.Batch, n *inode) {
+	b.Put(inodeKey(n.Ino), n.encode())
+}
+
+// allocIno returns an unused inode number. Numbers are reserved in batches,
+// so a crash leaves gaps but never hands out a number twice.
+func (fs *FS) allocIno(ctx context.Context) (uint64, error) {
+	fs.inoMu.Lock()
+	defer fs.inoMu.Unlock()
+	if fs.nextIno == fs.inoLimit {
+		v, err := fs.meta.Get(ctx, keyNextIno)
+		if err != nil {
+			return 0, err
+		}
+		if len(v) != 8 {
+			return 0, fmt.Errorf("%w: inode counter", ErrCorrupt)
+		}
+		next := binary.BigEndian.Uint64(v)
+		var b metastore.Batch
+		b.Put(keyNextIno, binary.BigEndian.AppendUint64(nil, next+fs.inoBatch))
+		if err := fs.meta.Commit(ctx, &b); err != nil {
+			return 0, err
+		}
+		fs.nextIno, fs.inoLimit = next, next+fs.inoBatch
+	}
+	ino := fs.nextIno
+	fs.nextIno++
+	return ino, nil
+}
+
+// scan calls fn for the entries with the prefix from start on, page by page,
+// until fn returns false.
+func (fs *FS) scan(ctx context.Context, prefix, start []byte, fn func(kv metastore.KV) (bool, error)) error {
+	for {
+		kvs, err := fs.meta.Scan(ctx, prefix, start, fs.scanPageSize)
+		if err != nil {
+			return err
+		}
+		for _, kv := range kvs {
+			more, err := fn(kv)
+			if err != nil || !more {
+				return err
+			}
+		}
+		if len(kvs) < fs.scanPageSize {
+			return nil
+		}
+		start = append(slices.Clone(kvs[len(kvs)-1].Key), 0)
+	}
+}
+
+// Resolve returns the attributes of the inode a file handle names. It
+// returns ErrStale when the inode is gone, or when the generation differs,
+// which keeps a handle from ever naming another file than it was made for.
+func (fs *FS) Resolve(ctx context.Context, ino uint64, generation uint32) (Attr, error) {
+	attr, err := fs.GetAttr(ctx, ino)
+	if err != nil {
+		return Attr{}, err
+	}
+	if attr.Generation != generation {
+		return Attr{}, ErrStale
+	}
+	return attr, nil
+}
+
+// StatFS describes the capacity of the file system.
+type StatFS struct {
+	BytesTotal uint64
+	BytesFree  uint64
+	FilesTotal uint64
+	FilesFree  uint64
+}
+
+// StatFS returns the capacity of the file system. The object store has no
+// limit, so the values are fixed.
+func (fs *FS) StatFS(ctx context.Context) (StatFS, error) {
+	const (
+		bytes = 1 << 50 // 1 PiB
+		files = 1 << 32
+	)
+	return StatFS{BytesTotal: bytes, BytesFree: bytes, FilesTotal: files, FilesFree: files}, nil
+}
