@@ -97,7 +97,7 @@ func TestCommitWithLostReply(t *testing.T) {
 		}
 	}
 	commit(s, "before")
-	for _, kind := range []s3fault.Kind{s3fault.LostReply, s3fault.ConnError, s3fault.SlowDown} {
+	for _, kind := range []s3fault.Fault{s3fault.LostReply, s3fault.ConnError, s3fault.SlowDown} {
 		faults.FailNext(s3fault.PutObject, 1, kind)
 		commit(s, fmt.Sprint("during/", kind))
 	}

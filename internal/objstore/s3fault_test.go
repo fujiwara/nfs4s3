@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -55,7 +56,7 @@ func TestS3Faults(t *testing.T) {
 		}
 		return err == nil
 	}
-	arm := func(op string, n int, kind s3fault.Kind) {
+	arm := func(op string, n int, kind s3fault.Fault) {
 		faults.ResetCounts()
 		faults.FailNext(op, n, kind)
 	}
@@ -63,7 +64,7 @@ func TestS3Faults(t *testing.T) {
 	conditional := objstore.PutOptions{IfNoneMatch: true}
 
 	t.Run("a plain write is retried", func(t *testing.T) {
-		for name, kind := range map[string]s3fault.Kind{"conn": s3fault.ConnError, "lost": s3fault.LostReply} {
+		for name, kind := range map[string]s3fault.Fault{"conn": s3fault.ConnError, "lost": s3fault.LostReply} {
 			arm(s3fault.PutObject, 1, kind)
 			if err := put("plain/"+name, small, objstore.PutOptions{}); err != nil {
 				t.Errorf("%s: %v", name, err)
@@ -128,6 +129,40 @@ func TestS3Faults(t *testing.T) {
 			t.Fatalf("GetRange after two 503s: %v", err)
 		}
 		rc.Close()
+	})
+
+	// A download that breaks off must be an error for the reader, never
+	// a short object.
+	t.Run("a download that breaks off is an error", func(t *testing.T) {
+		data := bytes.Repeat([]byte("0123456789abcdef"), 4096)
+		if err := put("cut", data, objstore.PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		faults.SetHook(func(r s3fault.Request) s3fault.Fault {
+			if r.Op == s3fault.GetObject {
+				return s3fault.TruncateBody(1000)
+			}
+			return s3fault.Pass
+		})
+		defer faults.SetHook(nil)
+		rc, _, err := store.Get(ctx, "cut")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(rc)
+		rc.Close()
+		if err == nil {
+			t.Errorf("Get: read %d of %d bytes without an error", len(got), len(data))
+		}
+		rc, err = store.GetRange(ctx, "cut", 16, 5000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err = io.ReadAll(rc)
+		rc.Close()
+		if err == nil {
+			t.Errorf("GetRange: read %d of 5000 bytes without an error", len(got))
+		}
 	})
 
 	t.Run("multipart", func(t *testing.T) {
