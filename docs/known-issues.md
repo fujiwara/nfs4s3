@@ -49,7 +49,7 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 
 - **A large conditional single-part PUT that fails early can break the connection** on some servers; see the comment on `S3.Put`.
 - **Only the start of a response has a timeout** (30 s). A server that stops in the middle of a response body holds a read until its caller gives up; the block cache does after a minute, other readers have no limit of their own.
-- **Little has run against a real S3**: the long-running test with the Linux client, for ten minutes (ADR 0015). No benchmark, no other test.
+- **Little has run against a real S3**: the long-running test with the Linux client, for ten minutes (ADR 0015). No benchmark, no other test; a benchmark is planned in [bench-plan.md](bench-plan.md).
 - **Failures below the SDK are tested against versitygw only.** How a real S3 answers a repeated `CompleteMultipartUpload` or a throttled request may differ.
 
 ## CI
