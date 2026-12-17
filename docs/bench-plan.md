@@ -129,20 +129,28 @@ About six hours, most of it unattended: three for `nfs4s3` with its variations, 
 
 ## Cost
 
-Prices are from memory and to be checked before the run.
+On-demand prices for ap-northeast-1 from the AWS price lists (`pricing.us-east-1.amazonaws.com/offers/v1.0/aws/<service>/current/ap-northeast-1/index.json` and the tables behind the EC2 pricing page), read on 2026-12-18, without tax.
 
-| | |
-|---|---|
-| Two instances for 8 hours | about $3 |
-| Requests to S3 by `nfs4s3`: about 100,000 writes and 300,000 reads | about $0.6 |
-| Requests to S3 by ZeroFS | unknown; taken as the same, about $0.6 |
-| EFS, Elastic throughput: about 12 GiB written and 9 GiB read | about $1.5 |
-| Storage in S3 and EFS: up to 40 GiB for a day | about $0.1 |
-| Request metrics in CloudWatch | cents |
-| Transfer | none: same region, gateway endpoint |
-| Total | $6 to $7 |
+| | Price | Amount | Cost |
+|---|---|---|---|
+| Server `m7gd.xlarge` | $0.2759 per hour | 8 hours | $2.21 |
+| Client `c7g.xlarge` | $0.1819 per hour | 8 hours | $1.46 |
+| gp3 volumes | $0.096 per GB-month | 90 GB for 8 hours | $0.09 |
+| Public IPv4 addresses | $0.005 per hour each | 2 for 8 hours | $0.08 |
+| S3, PUT and LIST requests by `nfs4s3` | $0.0047 per 1,000 | about 100,000 | $0.47 |
+| S3, GET and other requests by `nfs4s3` | $0.00037 per 1,000 | about 300,000 | $0.11 |
+| S3 requests by ZeroFS | as above | unknown; taken as the same | $0.58 |
+| S3 storage | $0.025 per GB-month | up to 20 GiB for a day | $0.02 |
+| EFS, Elastic throughput, writes | $0.07 per GB | about 12 GiB | $0.84 |
+| EFS, Elastic throughput, reads | $0.04 per GB | about 9 GiB | $0.36 |
+| EFS storage | $0.36 per GB-month | up to 5 GiB for a day | $0.06 |
+| Request metrics in CloudWatch | $0.30 per metric-month | about 32 metrics for 8 hours | $0.11 |
+| Transfer | | none: same region, gateway endpoint | |
+| Total | | | about $6.4 |
 
-The requests of `nfs4s3` are an estimate from the long-running test (16,000 writes in ten minutes at its load). EFS with the same jobs as the other targets would have been $8 to $10; bounded as above it is no longer the largest part.
+The VPC, the internet gateway, the gateway endpoint, the IAM role and Systems Manager sessions are not charged.
+
+The amounts are the estimates, not the prices: the requests of `nfs4s3` come from the long-running test (16,000 writes in ten minutes at its load), those of ZeroFS are a guess, and the hours include a margin of two. The instances are 60 % of the total, so a run that takes twice as long costs about $10. EFS with the same jobs as the other targets would have been about $8 on its own.
 
 ## Needed before it can run
 
