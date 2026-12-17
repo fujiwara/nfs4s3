@@ -115,6 +115,17 @@ func (fs *FS) Create(ctx context.Context, cred Cred, dir uint64, name string, mo
 	return fs.create(ctx, cred, dir, name, &inode{Type: TypeRegular, Mode: mode}, exclusive)
 }
 
+// CreateExclusive creates a regular file for a request that carries a
+// verifier, which makes the request safe to repeat: when the name exists and
+// is a file that a request with the same verifier created, that file is the
+// result. The verifier is stored with the file, so this also holds when the
+// first request was served before a restart. Any other existing name fails
+// with ErrExist.
+func (fs *FS) CreateExclusive(ctx context.Context, cred Cred, dir uint64, name string, mode uint32, verifier [VerifierSize]byte) (Attr, ChangeInfo, error) {
+	attr, _, cinfo, err := fs.create(ctx, cred, dir, name, &inode{Type: TypeRegular, Mode: mode, Verifier: verifier[:]}, true)
+	return attr, cinfo, err
+}
+
 // Mkdir creates a directory.
 func (fs *FS) Mkdir(ctx context.Context, cred Cred, dir uint64, name string, mode uint32) (Attr, ChangeInfo, error) {
 	attr, _, cinfo, err := fs.create(ctx, cred, dir, name, &inode{Type: TypeDirectory, Mode: mode}, true)
@@ -172,7 +183,20 @@ func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n 
 		return Attr{}, false, ChangeInfo{}, err
 	} else if found {
 		if exclusive {
-			return Attr{}, false, ChangeInfo{}, ErrExist
+			if n.Verifier == nil {
+				return Attr{}, false, ChangeInfo{}, ErrExist
+			}
+			existing, err := fs.getInode(ctx, de.Ino)
+			if errors.Is(err, ErrStale) {
+				err = ErrExist
+			}
+			if err != nil {
+				return Attr{}, false, ChangeInfo{}, err
+			}
+			if existing.Type != TypeRegular || !bytes.Equal(existing.Verifier, n.Verifier) {
+				return Attr{}, false, ChangeInfo{}, ErrExist
+			}
+			return existing.attr(), true, ChangeInfo{Before: d.Change, After: d.Change}, nil
 		}
 		unlock()
 		locked = false

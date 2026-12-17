@@ -1,6 +1,7 @@
 package vfs
 
 import (
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"time"
@@ -28,7 +29,14 @@ type inode struct {
 	Change     uint64
 	Parent     uint64 // of a directory
 	Target     string // of a symbolic link
+	// Verifier is what the client sent with the exclusive create that
+	// made the file, or nil. It is how a repeated request is told from
+	// one that finds a file in its way, also after a restart.
+	Verifier []byte
 }
+
+// VerifierSize is the size of the verifier of an exclusive create.
+const VerifierSize = 8
 
 const inodeFixedSize = 1 + 1 + 4*5 + 8*7
 
@@ -49,6 +57,8 @@ func (n *inode) encode() []byte {
 	b = binary.BigEndian.AppendUint64(b, n.Parent)
 	b = binary.BigEndian.AppendUint32(b, uint32(len(n.Target)))
 	b = append(b, n.Target...)
+	// Optional, at the end.
+	b = append(b, n.Verifier...)
 	return b
 }
 
@@ -73,10 +83,14 @@ func decodeInode(ino uint64, b []byte) (*inode, error) {
 		Parent:     binary.BigEndian.Uint64(b[70:]),
 	}
 	targetLen := int(binary.BigEndian.Uint32(b[78:]))
-	if !n.Type.valid() || len(b) != inodeFixedSize+4+targetLen {
+	end := inodeFixedSize + 4 + targetLen
+	if !n.Type.valid() || targetLen < 0 || len(b) != end && len(b) != end+VerifierSize {
 		return nil, fmt.Errorf("%w: inode %d", ErrCorrupt, ino)
 	}
-	n.Target = string(b[inodeFixedSize+4:])
+	n.Target = string(b[inodeFixedSize+4 : end])
+	if len(b) > end {
+		n.Verifier = bytes.Clone(b[end:])
+	}
 	return n, nil
 }
 

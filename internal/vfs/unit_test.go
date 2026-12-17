@@ -3,6 +3,7 @@ package vfs
 import (
 	"bytes"
 	"fmt"
+	"reflect"
 	"slices"
 	"testing"
 
@@ -121,9 +122,19 @@ func TestInodeEncoding(t *testing.T) {
 		Parent: 7, Target: "target/of/the/link",
 	}
 	got, err := decodeInode(42, n.encode())
-	if err != nil || *got != *n {
+	if err != nil || !reflect.DeepEqual(got, n) {
 		t.Errorf("decodeInode = %+v, %v, want %+v", got, err, n)
 	}
+	// With the verifier of an exclusive create, which is optional.
+	n.Verifier = []byte{1, 2, 3, 4, 5, 6, 7, 8}
+	got, err = decodeInode(42, n.encode())
+	if err != nil || !reflect.DeepEqual(got, n) {
+		t.Errorf("decodeInode with a verifier = %+v, %v, want %+v", got, err, n)
+	}
+	if _, err := decodeInode(42, append(n.encode(), 9)); err == nil {
+		t.Error("decodeInode with a byte too many: expected an error")
+	}
+	n.Verifier = nil
 	enc := n.encode()
 	for _, bad := range [][]byte{nil, {}, {99}, enc[:10], enc[:len(enc)-len(n.Target)-1]} {
 		if _, err := decodeInode(42, bad); err == nil {

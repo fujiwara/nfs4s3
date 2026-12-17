@@ -111,20 +111,6 @@ type openKey struct {
 	ino    uint64
 }
 
-// exclKey names a file that an exclusive create made.
-type exclKey struct {
-	dir  uint64
-	name string
-}
-
-type exclCreate struct {
-	verifier verifier
-	ino      uint64
-}
-
-// maxExclCreates bounds the memory of exclusive creates.
-const maxExclCreates = 4096
-
 // stateTable holds the clients, sessions and opens. All of it lives in
 // memory and is gone after a restart, which clients notice by their client
 // ID and sessions being unknown.
@@ -144,7 +130,6 @@ type stateTable struct {
 	locks       map[stateOther]*lockState
 	locksByKey  map[lockKey]*lockState
 	locksByIno  map[uint64][]*lockState
-	exclCreates map[exclKey]exclCreate
 	// released collects the files whose open state was removed. The
 	// VFS is told once the lock is given up; see Server.unlockState.
 	released []uint64
@@ -252,7 +237,6 @@ func newStateTable(now time.Time) *stateTable {
 		locks:       make(map[stateOther]*lockState),
 		locksByKey:  make(map[lockKey]*lockState),
 		locksByIno:  make(map[uint64][]*lockState),
-		exclCreates: make(map[exclKey]exclCreate),
 	}
 }
 
@@ -410,16 +394,4 @@ func (t *stateTable) lookupOpen(c *client, id stateid) (*openState, uint32) {
 		return nil, ErrOldStateid
 	}
 	return o, OK
-}
-
-func (t *stateTable) rememberExclCreate(dir uint64, name string, v verifier, ino uint64) {
-	if len(t.exclCreates) >= maxExclCreates {
-		// Forgetting one only matters if its create is retried, and
-		// then the retry fails with EXIST.
-		for k := range t.exclCreates {
-			delete(t.exclCreates, k)
-			break
-		}
-	}
-	t.exclCreates[exclKey{dir, name}] = exclCreate{v, ino}
 }

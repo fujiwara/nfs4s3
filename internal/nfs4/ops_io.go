@@ -166,39 +166,23 @@ func (c *compound) opOpen() uint32 {
 		if attrs.Mode != nil {
 			mode = *attrs.Mode
 		}
-		exclusive := createMode != createUnchecked
-		a, created, cinfo, err = c.fs.Create(c.ctx, c.cred, dir, name, mode, exclusive)
-		byVerifier := createMode == createExclusive || createMode == createExclusive1
-		switch {
-		case err == nil && created:
-			if byVerifier {
-				c.state.mu.Lock()
-				c.state.rememberExclCreate(dir, name, verf, a.Ino)
-				c.state.mu.Unlock()
-			}
+		switch createMode {
+		case createExclusive, createExclusive1:
+			// The verifier is stored with the file, so a request
+			// that is repeated, on another session or after a
+			// restart of the server, finds its own file. It then
+			// sets the attributes again, in case the first try
+			// did not get that far.
+			a, cinfo, err = c.fs.CreateExclusive(c.ctx, c.cred, dir, name, mode, verf)
+			created = err == nil
+		default:
+			a, created, cinfo, err = c.fs.Create(c.ctx, c.cred, dir, name, mode, createMode == createGuarded)
+		}
+		if err == nil && created {
 			if st := c.applyAttrs(a.Ino, &attrs); st != OK {
 				return st
 			}
 			attrset = attrs.set
-		case errors.Is(err, vfs.ErrExist) && byVerifier:
-			// A retry of an exclusive create that already
-			// succeeded finds its own file.
-			c.state.mu.Lock()
-			prev, ok := c.state.exclCreates[exclKey{dir, name}]
-			c.state.mu.Unlock()
-			if !ok || prev.verifier != verf {
-				break
-			}
-			existing, lerr := c.fs.Lookup(c.ctx, c.cred, dir, name)
-			if lerr != nil || existing.Ino != prev.ino {
-				break
-			}
-			a, err = existing, nil
-			created = true
-			attrset = attrs.set
-			if da, derr := c.fs.GetAttr(c.ctx, dir); derr == nil {
-				cinfo = vfs.ChangeInfo{Before: da.Change, After: da.Change}
-			}
 		}
 	}
 	if errors.Is(err, vfs.ErrNotDir) && claim == claimNull {

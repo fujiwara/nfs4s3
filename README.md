@@ -6,7 +6,7 @@ The design is described in [docs/design.md](docs/design.md) (in Japanese).
 
 ## Status
 
-Work in progress. Milestones M0 (storage foundation), M1 (VFS), M2 (minimal NFSv4.1), M3 (open state, share reservations and leases), M4 (byte-range locks, grace period and reclaim) and M5 (durability, group commit, cache, read-ahead and backpressure) of the design are implemented: the server can be mounted, clients keep their open files and locks across a restart of the server, and it rides out failures of S3. Of M6 (operations), the consistency check, the garbage collection and the metrics are implemented; the long-running test is not. Its performance on a real S3 has not been measured. Do not store data on it that you cannot lose.
+Work in progress. All milestones of the design are implemented: M0 (storage foundation), M1 (VFS), M2 (minimal NFSv4.1), M3 (open state, share reservations and leases), M4 (byte-range locks, grace period and reclaim), M5 (durability, group commit, cache, read-ahead and backpressure) and M6 (consistency check, garbage collection, metrics, long-running test). The server can be mounted, clients keep their open files and locks across a restart of the server, it rides out failures of S3, and it deletes what is no longer needed. What it has not seen is time and a real S3: the long-running tests are minutes long and run against an S3 server in a container. Its performance on a real S3 has not been measured. Do not store data on it that you cannot lose.
 
 | Package | Contents |
 | --- | --- |
@@ -129,6 +129,7 @@ $ make bench         # commit benchmark of both metadata stores
 $ make test-linux-client  # mount the server from a Linux VM and run git on it
 $ make test-pynfs         # run the pynfs NFSv4.1 protocol tests against the server
 $ make test-pjdfstest     # run pjdfstest (POSIX semantics) on a mount in the Linux VM
+$ make test-soak          # the long-running test, SOAK_SECONDS (default 600) for each of its two parts
 ```
 
 `make test-slatedb` and `make bench` first build the `slatedb_uniffi` shared library from the SlateDB sources into `lib/`, at the version `go.mod` requires. This needs `git` and `rustup`, and takes a few minutes the first time.
@@ -136,6 +137,10 @@ $ make test-pjdfstest     # run pjdfstest (POSIX semantics) on a mount in the Li
 `make test-linux-client` boots an Ubuntu cloud image in QEMU, which it downloads into `.cache/` the first time. It needs `docker`, `qemu-system-x86_64` with KVM, `curl` and `python3`, and no root.
 
 `make test-linux-client` also kills and restarts the server while a process in the VM holds a file open and locked, and checks that the client reclaims both. `make test-pjdfstest` runs [pjdfstest](https://github.com/pjd/pjdfstest) in the same VM.
+
+Every test in the VM ends with `nfs4s3 fsck --verify-data`, a `nfs4s3 gc`, and the check again; a problem fails the test.
+
+`make test-soak` first runs `TestSoak`: random operations on the VFS, checked against a model, while requests to the object store fail, the garbage collection runs back to back and the file system restarts, with the consistency check after every round. Then it does the same kind of work from the Linux VM through a mount, while the server is killed and restarted every few minutes and collects garbage every 15 seconds. See [ADR 0013](docs/ADR/0013-long-running-test.md).
 
 `make test-pynfs` builds [pynfs](https://git.linux-nfs.org/?p=cdmackay/pynfs.git) in a container and runs its NFSv4.1 tests, including those that restart the server. The tests that are expected to fail, with the reasons, are in `scripts/pynfs/expected-failures.txt`; the run fails if any other test fails. Arguments for pynfs go in `PYNFS_ARGS`, for example `make test-pynfs PYNFS_ARGS="open sequence"`.
 

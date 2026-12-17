@@ -275,6 +275,40 @@ func TestExclusiveCreate(t *testing.T) {
 	}
 }
 
+// A client repeats an exclusive create whose reply it never got. When the
+// server restarted in between, it remembers nothing of the client, and must
+// still see that the file in the way is the one this request created.
+func TestExclusiveCreateAcrossRestart(t *testing.T) {
+	stores := newTestStores(t)
+	for _, mode := range []uint32{createExclusive, createExclusive1} {
+		name := fmt.Sprint("excl", mode)
+		args := openArgs{access: shareAccessBoth, create: true, createMode: mode, name: name, verifier: verifier{1, 2, 3}, attrs: modeAttr(0o640)}
+		var res, again openResult
+		var fh, fh2 []byte
+		// Each start is a restart for the clients before it, which
+		// do not come back.
+		start := func() *testClient {
+			s := startTestServer(t, stores.open(t), Config{})
+			s.endGrace()
+			return s.connect(t, alice)
+		}
+		c := start()
+		c.ok(putrootfh(), open(args, &res), getfh(&fh))
+
+		c = start()
+		var a attrs
+		c.ok(putrootfh(), open(args, &again), getfh(&fh2), c.getattr(&a))
+		if !bytes.Equal(fh, fh2) || again.cinfo.before != again.cinfo.after {
+			t.Errorf("mode %d: retry after a restart: handle %x, want %x; %+v", mode, fh2, fh, again.cinfo)
+		}
+		if mode == createExclusive1 && (a.mode != 0o640 || !again.attrset.has(attrMode)) {
+			t.Errorf("mode %d: mode %o, attrset %v", mode, a.mode, again.attrset)
+		}
+		args.verifier = verifier{9}
+		c.fail(ErrExist, putrootfh(), open(args, &again))
+	}
+}
+
 func TestWantDelegation(t *testing.T) {
 	s := newTestServer(t)
 	c := s.connect(t, alice)

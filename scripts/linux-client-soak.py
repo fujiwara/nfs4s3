@@ -1,0 +1,188 @@
+"""The workload of the long-running test, run in the virtual machine by
+linux-client-soak.sh.
+
+Usage: linux-client-soak.py MOUNT SECONDS RESTART-SECONDS NFS-PORT HTTP-PORT
+
+Several workers create, overwrite, truncate, rename, link, remove and read
+files in directories of their own, and compare everything they read with
+what they wrote. Meanwhile the server is killed and started again every
+RESTART-SECONDS. At the end everything is compared once more, and again
+after mounting anew, so that nothing comes from the cache of the client.
+"""
+
+import collections
+import os
+import random
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+mnt, seconds, restart_every, nfs_port, http_port = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
+deadline = time.time() + seconds
+failures = []
+counts = collections.Counter()
+count_lock = threading.Lock()
+
+
+def count(what, n=1):
+    with count_lock:
+        counts[what] += n
+
+
+class Worker(threading.Thread):
+    def __init__(self, i):
+        super().__init__()
+        self.i = i
+        self.dir = f"{mnt}/w{i}"
+        os.mkdir(self.dir)
+        self.rng = random.Random(i)
+        self.files = {}  # name -> bytearray; hard links share one
+        self.seq = 0
+
+    def path(self, name):
+        return f"{self.dir}/{name}"
+
+    def new_name(self):
+        self.seq += 1
+        return f"f{self.seq}"
+
+    def run(self):
+        try:
+            while time.time() < deadline and not failures:
+                self.step()
+        except Exception as e:
+            failures.append(f"worker {self.i}: {e!r}")
+
+    def write(self, name, off, data, sync):
+        content = self.files[name]
+        with open(self.path(name), "r+b") as f:
+            f.seek(off)
+            f.write(data)
+            if sync:
+                f.flush()
+                os.fsync(f.fileno())
+        if off > len(content):
+            content.extend(bytes(off - len(content)))
+        content[off:off + len(data)] = data
+        count("bytes written", len(data))
+
+    def check(self, name):
+        with open(self.path(name), "rb") as f:
+            got = f.read()
+        want = bytes(self.files[name])
+        if got != want:
+            where = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
+            raise RuntimeError(f"{self.path(name)}: read {len(got)} bytes, want {len(want)}; they differ at {where}")
+        count("bytes verified", len(got))
+
+    def step(self):
+        rng = self.rng
+        names = sorted(self.files)
+        op = rng.randrange(100)
+        if not names or (op < 8 and len(names) < 12):
+            name = self.new_name()
+            data = rng.randbytes(rng.randrange(0, 200_000))
+            with open(self.path(name), "xb") as f:
+                f.write(data)
+            self.files[name] = bytearray(data)
+            count("create")
+            count("bytes written", len(data))
+            return
+        name = rng.choice(names)
+        content = self.files[name]
+        if op < 40:
+            # Overwrite somewhere, or past the end, which leaves a hole.
+            off = rng.randrange(0, len(content) + 50_000)
+            self.write(name, off, rng.randbytes(rng.randrange(1, 100_000)), rng.randrange(4) == 0)
+            count("overwrite")
+        elif op < 48:
+            # A large write, of a few megabytes.
+            if len(content) < 1_000_000:
+                self.write(name, len(content), rng.randbytes(rng.randrange(1_000_000, 3_000_000)), False)
+                count("append large")
+        elif op < 56:
+            size = rng.randrange(0, len(content) + 20_000)
+            os.truncate(self.path(name), size)
+            if size <= len(content):
+                content[size:] = b""
+            else:
+                content.extend(bytes(size - len(content)))
+            count("truncate")
+        elif op < 64:
+            to = self.new_name()
+            if len(names) > 1 and rng.randrange(2) == 0:
+                to = rng.choice(names)
+            if self.files.get(to) is not content:
+                os.rename(self.path(name), self.path(to))
+                self.files[to] = content
+                self.files.pop(name)
+                count("rename")
+        elif op < 69:
+            to = self.new_name()
+            os.link(self.path(name), self.path(to))
+            self.files[to] = content
+            count("link")
+        elif op < 78:
+            os.unlink(self.path(name))
+            self.files.pop(name)
+            count("remove")
+        else:
+            self.check(name)
+            count("read")
+
+    def verify(self):
+        got = sorted(os.listdir(self.dir))
+        if got != sorted(self.files):
+            raise RuntimeError(f"{self.dir} holds {got}, want {sorted(self.files)}")
+        links = collections.Counter(id(c) for c in self.files.values())
+        for name, content in self.files.items():
+            self.check(name)
+            nlink = os.stat(self.path(name)).st_nlink
+            if nlink != links[id(content)]:
+                raise RuntimeError(f"{self.path(name)}: link count {nlink}, want {links[id(content)]}")
+
+
+def restarter():
+    """Kills the server and starts it again, as a crash would."""
+    while time.time() + restart_every < deadline and not failures:
+        time.sleep(restart_every)
+        try:
+            urllib.request.urlopen(f"http://10.0.2.2:{http_port}/restart", timeout=300).read()
+            count("server restarts")
+            print(f"{int(deadline - time.time())}s left: the server was restarted; {dict(counts)}", flush=True)
+        except Exception as e:
+            failures.append(f"restart: {e!r}")
+
+
+def verify_all(workers, when):
+    for w in workers:
+        try:
+            w.verify()
+        except Exception as e:
+            failures.append(f"{when}: {e}")
+
+
+def main():
+    workers = [Worker(i) for i in range(4)]
+    threads = workers + [threading.Thread(target=restarter)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if not failures:
+        verify_all(workers, "at the end")
+    if not failures:
+        os.sync()
+        subprocess.run(["umount", mnt], check=True)
+        subprocess.run(["mount", "-t", "nfs4", "-o", f"vers=4.1,port={nfs_port},hard,timeo=600", "10.0.2.2:/", mnt], check=True)
+        verify_all(workers, "after mounting again")
+    print(dict(counts))
+    print(sum(len(w.files) for w in workers), "names at the end")
+    for f in failures:
+        print("FAILURE:", f)
+    sys.exit(1 if failures else 0)
+
+
+main()

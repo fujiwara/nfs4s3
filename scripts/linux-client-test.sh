@@ -9,6 +9,7 @@
 # Environment:
 #   GUEST_SCRIPT  script to run in the guest (default: scripts/linux-client-guest.sh)
 #   SERVE_ARGS    more arguments for the serve command
+#   GUEST_ENV     variable assignments for the guest script, such as "SOAK_SECONDS=600"
 #   KEEP          set to keep the work directory for inspection
 set -euo pipefail
 
@@ -49,8 +50,9 @@ trap cleanup EXIT
 
 . "$root/scripts/lib-test-server.sh"
 start_s3
+admin_port=$(free_port)
 # shellcheck disable=SC2086
-start_nfs --no-root-squash ${SERVE_ARGS:-}
+start_nfs --no-root-squash --admin-listen "127.0.0.1:$admin_port" ${SERVE_ARGS:-}
 
 # The seed that cloud-init fetches: it runs the guest script and powers off.
 seed=$work/seed
@@ -66,10 +68,12 @@ write_files:
     encoding: b64
     content: $(base64 --wrap=0 "$guest_script")
 runcmd:
-  - [bash, -c, "NFS_PORT=$nfs_port HTTP_PORT=$http_port /root/guest.sh >/root/guest.log 2>&1; rc=\$?; (cat /root/guest.log; dmesg | grep -i nfs | tail -n 20; echo NFS4S3-TEST-EXIT=\$rc) >/dev/ttyS0; poweroff -f"]
+  - [bash, -c, "NFS_PORT=$nfs_port HTTP_PORT=$http_port ${GUEST_ENV:-} /root/guest.sh >/root/guest.log 2>&1; rc=\$?; (cat /root/guest.log; dmesg | grep -i nfs | tail -n 20; echo NFS4S3-TEST-EXIT=\$rc) >/dev/ttyS0; poweroff -f"]
 YAML
 } >"$seed/user-data"
 touch "$seed/vendor-data"
+# Files that guest scripts fetch.
+cp "$root"/scripts/linux-client-*.py "$seed/"
 python3 "$root/scripts/test-httpd.py" "$http_port" "$seed" "$work" >"$work/http.log" 2>&1 &
 pids+=($!)
 # The guest restarts the server by asking the HTTP server.
@@ -93,14 +97,36 @@ if [ -z "${GUEST_SCRIPT:-}" ] && ! grep -q 'grace period is over.*reclaimed_lock
     echo "the server did not log that a lock was reclaimed"
     reclaimed=missing
 fi
-if grep -q 'NFS4S3-TEST-EXIT=0' "$work/console.log" && [ $reclaimed = ok ]; then
+
+# Whatever the guest did, the file system must be consistent afterwards: as
+# the server leaves it, and again after a garbage collection.
+curl --silent --max-time 10 --output "$work/metrics.txt" "http://127.0.0.1:$admin_port/metrics" || true
+stop_nfs
+while kill -0 "$(cat "$work/nfs.pid")" 2>/dev/null; do
+    sleep 0.1
+done
+consistent=ok
+check_fs() {
+    echo "--- fsck $1 ---"
+    if ! "$work/nfs4s3" "${nfs_common[@]}" --log-level warn fsck --verify-data; then
+        consistent=no
+    fi
+}
+check_fs "after the server stopped"
+echo "--- gc ---"
+"$work/nfs4s3" "${nfs_common[@]}" --log-level warn gc || consistent=no
+check_fs "after the garbage collection"
+
+cp "$work/server.log" "$cache/last-server.log"
+if [ -s "$work/metrics.txt" ]; then
+    cp "$work/metrics.txt" "$cache/last-metrics.txt"
+fi
+if grep -q 'NFS4S3-TEST-EXIT=0' "$work/console.log" && [ $reclaimed = ok ] && [ $consistent = ok ]; then
     echo "PASS"
 else
     echo "--- server log ---"
     tail -n 50 "$work/server.log"
     echo "FAIL"
     cp "$work/console.log" "$cache/last-console.log"
-    cp "$work/server.log" "$cache/last-server.log"
     exit 1
 fi
-cp "$work/server.log" "$cache/last-server.log"

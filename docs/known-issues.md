@@ -24,7 +24,6 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 - **A client that misses its lease loses its state at once**, even if nobody else wants what it holds. The server is not "courteous".
 - **Removing a file that the same Linux client has open is not tested with a real client**: Linux renames such a file instead (`.nfsXXXX`). The server's own handling is covered by the Go tests only.
 - **The size of a reply is checked after the operations ran.** `NFS4ERR_REP_TOO_BIG` and `NFS4ERR_REP_TOO_BIG_TO_CACHE` can therefore follow an operation that already took effect. Clients size their sessions so that this does not happen.
-- **Verifiers of exclusive creates are kept in memory only**, so a retry of an exclusive create after a restart of the server fails with `NFS4ERR_EXIST`.
 
 ## Metadata store (SQLite + Litestream)
 

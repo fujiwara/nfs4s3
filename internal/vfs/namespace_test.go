@@ -1037,3 +1037,72 @@ func TestClientRecords(t *testing.T) {
 	}
 	env.checkInvariants()
 }
+
+func TestCreateExclusive(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	verf := [VerifierSize]byte{1, 2, 3}
+	other := [VerifierSize]byte{9}
+
+	first, cinfo, err := env.fs.CreateExclusive(ctx, alice, RootIno, "f", 0o640, verf)
+	if err != nil || first.Mode != 0o640 || cinfo.Before == cinfo.After {
+		t.Fatalf("CreateExclusive = %+v, %+v, %v", first, cinfo, err)
+	}
+	// The same request again finds the file it created, and changes
+	// nothing.
+	again, cinfo, err := env.fs.CreateExclusive(ctx, alice, RootIno, "f", 0o640, verf)
+	if err != nil || again.Ino != first.Ino || cinfo.Before != cinfo.After {
+		t.Errorf("repeated CreateExclusive = %+v, %+v, %v", again, cinfo, err)
+	}
+	// Also after a restart without a clean shutdown.
+	env.crash()
+	again, _, err = env.fs.CreateExclusive(ctx, alice, RootIno, "f", 0o640, verf)
+	if err != nil || again.Ino != first.Ino {
+		t.Errorf("repeated CreateExclusive after a restart = %+v, %v", again, err)
+	}
+	// And after the file changed.
+	env.write(alice, first.Ino, 0, []byte("data"))
+	env.commit(first.Ino)
+	if again, _, err = env.fs.CreateExclusive(ctx, alice, RootIno, "f", 0o640, verf); err != nil || again.Size != 4 {
+		t.Errorf("repeated CreateExclusive of a written file = %+v, %v", again, err)
+	}
+
+	// Another verifier is another request, which finds the file in
+	// its way; so does one that needs no verifier.
+	_, _, err = env.fs.CreateExclusive(ctx, alice, RootIno, "f", 0o640, other)
+	wantErr(t, err, ErrExist)
+	_, _, _, err = env.fs.Create(ctx, alice, RootIno, "f", 0o640, true)
+	wantErr(t, err, ErrExist)
+
+	// A file that was not created with a verifier matches none, not
+	// even the zero verifier; neither does a directory.
+	env.create(alice, RootIno, "plain", 0o644)
+	_, _, err = env.fs.CreateExclusive(ctx, alice, RootIno, "plain", 0o644, [VerifierSize]byte{})
+	wantErr(t, err, ErrExist)
+	env.mkdir(alice, RootIno, "dir", 0o755)
+	_, _, err = env.fs.CreateExclusive(ctx, alice, RootIno, "dir", 0o644, verf)
+	wantErr(t, err, ErrExist)
+
+	// The verifier is of the file, not of the name: once another file
+	// has the name, the request finds that in its way, and the file
+	// under its new name still answers.
+	if _, _, err := env.fs.Rename(ctx, alice, RootIno, "f", RootIno, "g"); err != nil {
+		t.Fatal(err)
+	}
+	env.create(alice, RootIno, "f", 0o644)
+	_, _, err = env.fs.CreateExclusive(ctx, alice, RootIno, "f", 0o640, verf)
+	wantErr(t, err, ErrExist)
+	if again, _, err = env.fs.CreateExclusive(ctx, alice, RootIno, "g", 0o640, verf); err != nil || again.Ino != first.Ino {
+		t.Errorf("CreateExclusive of the renamed file = %+v, %v", again, err)
+	}
+
+	// Who may not search the directory learns nothing.
+	env.mkdir(alice, RootIno, "private", 0o700)
+	priv := env.lookup(alice, RootIno, "private").Ino
+	if _, _, err := env.fs.CreateExclusive(ctx, alice, priv, "f", 0o644, verf); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = env.fs.CreateExclusive(ctx, bob, priv, "f", 0o644, verf)
+	wantErr(t, err, ErrAccess)
+	env.checkStore(true)
+}

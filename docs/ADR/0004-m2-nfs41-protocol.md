@@ -43,7 +43,7 @@ The design implements the read and write operations in M2 and their state in M3.
 
 - OPEN supports `CLAIM_NULL` and `CLAIM_FH`, and the create modes UNCHECKED, GUARDED, EXCLUSIVE4 and EXCLUSIVE4_1. `CLAIM_PREVIOUS` gets `NFS4ERR_NO_GRACE`: nothing survives a restart yet.
 - READ, WRITE and SETATTR of the size check that a stateid is valid, belongs to the client and the file, and allows writing. The special stateids are accepted. Share reservations are recorded and not enforced.
-- An exclusive create does not store its verifier in the file. Within a session a retry is answered from the reply cache; for a retry on a new session the server remembers the verifier of recent exclusive creates in memory.
+- An exclusive create does not store its verifier in the file. Within a session a retry is answered from the reply cache; for a retry on a new session the server remembers the verifier of recent exclusive creates in memory. (Superseded by [ADR 0013](0013-long-running-test.md): the verifier is stored with the file.)
 - No delegations. A client that says which delegation it wants is told `OPEN_DELEGATE_NONE_EXT`.
 - Not yet: lease expiry (state of a client that vanishes stays until the server restarts), TEST_STATEID, FREE_STATEID, and keeping a file that is removed while open.
 

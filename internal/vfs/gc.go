@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/segment"
 )
@@ -346,7 +348,7 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 	slices.SortFunc(ordered, func(a, b *gcSegment) int { return bytes.Compare(a.id[:], b.id[:]) })
 
 	now := fs.opts.Now()
-	var sparse []*gcSegment
+	var sparse, dead []*gcSegment
 	seenDead := make(map[segment.ID]time.Time)
 	for _, s := range ordered {
 		stats.Segments++
@@ -364,11 +366,7 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 				stats.WaitingSegments++
 				continue
 			}
-			if err := fs.deleteSegment(ctx, s.id); err != nil {
-				return stats, err
-			}
-			stats.DeletedSegments++
-			stats.DeletedBytes += s.total
+			dead = append(dead, s)
 			continue
 		}
 		if unaccounted := int64(s.total) - int64(s.live) - int64(s.freed); unaccounted > 0 {
@@ -384,7 +382,14 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 		}
 	}
 	// Segments that are gone, or referenced after all, drop out here.
+	// Those that could not be deleted are due again in the next run.
+	for _, s := range dead {
+		seenDead[s.id] = fs.gcDead[s.id]
+	}
 	fs.gcDead = seenDead
+	if err := fs.deleteSegments(ctx, dead, &stats); err != nil {
+		return stats, err
+	}
 
 	if err := fs.deleteStrays(ctx, opts, &stats); err != nil {
 		return stats, err
@@ -395,6 +400,42 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 		}
 	}
 	return stats, nil
+}
+
+// gcDeleters is how many segments are deleted at a time. Each deletion is a
+// request to the object store and a commit, and concurrent commits share an
+// upload of the metadata; one at a time, a busy file system produces dead
+// segments faster than they go.
+const gcDeleters = 16
+
+// deleteSegments deletes segments that nothing refers to, several at a
+// time, and stops at the first failure.
+func (fs *FS) deleteSegments(ctx context.Context, dead []*gcSegment, stats *GCStats) error {
+	var g errgroup.Group
+	g.SetLimit(gcDeleters)
+	var deleted, deletedBytes atomic.Uint64
+	var failed atomic.Bool
+	for _, s := range dead {
+		if failed.Load() {
+			break
+		}
+		g.Go(func() error {
+			if failed.Load() {
+				return nil
+			}
+			if err := fs.deleteSegment(ctx, s.id); err != nil {
+				failed.Store(true)
+				return err
+			}
+			deleted.Add(1)
+			deletedBytes.Add(s.total)
+			return nil
+		})
+	}
+	err := g.Wait()
+	stats.DeletedSegments += int(deleted.Load())
+	stats.DeletedBytes += deletedBytes.Load()
+	return err
 }
 
 // deleteSegment deletes a segment that nothing refers to: first the object,
