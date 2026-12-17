@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -387,6 +388,79 @@ func TestS3Faults(t *testing.T) {
 
 // TestS3ResponseTimeout checks that a server that accepts a request and
 // never answers does not hold the caller forever.
+// TestS3Attempts checks that every HTTP request is reported: the attempts of
+// the SDK that a caller of the store does not see.
+func TestS3Attempts(t *testing.T) {
+	srv := s3test.Start(t)
+	var faults *s3fault.Transport
+	var mu sync.Mutex
+	var got []objstore.Attempt
+	store, err := objstore.NewS3(t.Context(), objstore.S3Config{
+		Bucket:       srv.Bucket,
+		Region:       srv.Region,
+		Endpoint:     srv.Endpoint,
+		UsePathStyle: true,
+		WrapTransport: func(base http.RoundTripper) http.RoundTripper {
+			faults = s3fault.New(base)
+			return faults
+		},
+		OnAttempt: func(a objstore.Attempt) {
+			mu.Lock()
+			defer mu.Unlock()
+			got = append(got, a)
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	type attempt struct {
+		op     string
+		number int
+		status int
+		failed bool
+	}
+	check := func(name string, want ...attempt) {
+		t.Helper()
+		mu.Lock()
+		defer mu.Unlock()
+		var have []attempt
+		for _, a := range got {
+			if a.Duration <= 0 {
+				t.Errorf("%s: an attempt took %s", name, a.Duration)
+			}
+			have = append(have, attempt{a.Operation, a.Number, a.Status, a.Err != nil})
+		}
+		if !slices.Equal(have, want) {
+			t.Errorf("%s: attempts %+v, want %+v", name, have, want)
+		}
+		got = nil
+	}
+
+	// Throttled twice: the caller sees one put that worked.
+	faults.FailNext(s3fault.PutObject, 2, s3fault.SlowDown)
+	if _, err := store.Put(ctx, "key", bytes.NewReader([]byte("data")), objstore.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	check("throttled", attempt{"PutObject", 1, 503, false}, attempt{"PutObject", 2, 503, false}, attempt{"PutObject", 3, 200, false})
+
+	// A connection that fails has no status.
+	faults.FailNext(s3fault.GetObject, 1, s3fault.ConnError)
+	rc, _, err := store.Get(ctx, "key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rc.Close()
+	check("connection error", attempt{"GetObject", 1, 0, true}, attempt{"GetObject", 2, 200, false})
+
+	// An answer that is no failure of S3 is one attempt.
+	faults.SetHook(nil)
+	if _, err := store.Head(ctx, "missing"); !errors.Is(err, objstore.ErrNotFound) {
+		t.Fatalf("head of a missing key: %v", err)
+	}
+	check("not found", attempt{"HeadObject", 1, 404, false})
+}
+
 func TestS3ResponseTimeout(t *testing.T) {
 	t.Setenv("AWS_ACCESS_KEY_ID", "test")
 	t.Setenv("AWS_SECRET_ACCESS_KEY", "test")

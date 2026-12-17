@@ -98,6 +98,8 @@ type metrics struct {
 	nfsDuration metric.Float64Histogram
 	s3Requests  metric.Int64Counter
 	s3Duration  metric.Float64Histogram
+	s3Attempts  metric.Int64Counter
+	s3Attempt   metric.Float64Histogram
 	metaCommit  metric.Float64Histogram
 }
 
@@ -132,6 +134,10 @@ func newMetrics(provider metric.MeterProvider) (*metrics, error) {
 		"Requests to the object store as the server makes them, by operation and result. Retries inside the SDK are not counted, and a multipart upload counts as one put.", "{request}")
 	m.s3Duration = duration("nfs4s3.s3.request.duration",
 		"Time of a request to the object store. For downloads, the time until the response began.")
+	m.s3Attempts = counter("nfs4s3.s3.attempts",
+		"HTTP requests to S3: every attempt of the SDK, by operation of the S3 API, by HTTP status (error without a response) and by whether it is a retry. A status of 503 or 429 is throttling.", "{request}")
+	m.s3Attempt = duration("nfs4s3.s3.attempt.duration",
+		"Time of an HTTP request to S3 until its response began or it failed, by operation of the S3 API.")
 	m.metaCommit = duration("nfs4s3.meta.commit.duration",
 		"Time to persist a group of metadata changes in the object store.")
 	return m, errors.Join(errs...)
@@ -162,6 +168,21 @@ func (m *metrics) observeS3(op objstore.Op, d time.Duration, err error) {
 	opAttr := attribute.String("op", op.String())
 	m.s3Requests.Add(background, 1, metric.WithAttributes(opAttr, attribute.String("result", result)))
 	m.s3Duration.Record(background, d.Seconds(), metric.WithAttributes(opAttr))
+}
+
+// observeAttempt counts one HTTP request of the S3 client.
+func (m *metrics) observeAttempt(a objstore.Attempt) {
+	status := "error"
+	if a.Status != 0 {
+		status = strconv.Itoa(a.Status)
+	}
+	op := a.Operation
+	if op == "" {
+		op = "unknown"
+	}
+	opAttr := attribute.String("operation", op)
+	m.s3Attempts.Add(background, 1, metric.WithAttributes(opAttr, attribute.String("status", status), attribute.Bool("retry", a.Number > 1)))
+	m.s3Attempt.Record(background, a.Duration.Seconds(), metric.WithAttributes(opAttr))
 }
 
 func (m *metrics) observeCommit(batches int, d time.Duration) {

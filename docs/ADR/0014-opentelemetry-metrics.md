@@ -38,6 +38,14 @@ Litestream registers its metrics with the default registry of the Prometheus cli
 
 A server that stops exports once more, with a limit of five seconds, so that the last interval is not lost. Failures to export are logged as warnings and never stop the server.
 
+### 7. The attempts of the S3 client are counted too
+
+`nfs4s3.s3.requests` counts the calls of the server, above the SDK, which tries a call up to three times. A bucket that throttles was invisible as long as a later attempt worked, and so was most of what the fault injection of ADR 0015 did.
+
+`nfs4s3.s3.attempts{operation,status,retry}` and `nfs4s3.s3.attempt.duration{operation}` count the HTTP requests, in a transport of the HTTP client of the SDK (`objstore.S3Config.OnAttempt`). The operation is the name of the S3 API as the SDK has it in the context of the request, the number of the attempt comes from the `Amz-Sdk-Request` header. Both metrics stay beside those of the calls: the calls are what the server waits for, the attempts are what S3 sees and bills.
+
+The SDK keeps its retries: they are cheaper than a retry further up, where a failed upload sends the client its whole WRITE again, and the work in the background (flushes, garbage collection, the metadata, a restore at the start) has no client to try again for it. A conditional write whose outcome is unknown is the exception (ADR 0009).
+
 ## Consequences
 
 - Without a collector there is nothing to look at: no endpoint shows the current values.

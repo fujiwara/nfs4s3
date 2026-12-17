@@ -165,7 +165,7 @@ func TestInitAndServe(t *testing.T) {
 	// The gc command removes what a server left behind: here, a segment
 	// that was uploaded and never referred to.
 	plain := newCLI()
-	objs, err := plain.openObjects(t.Context())
+	objs, err := plain.openObjects(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -184,7 +184,7 @@ func TestCommandsOnFailingS3(t *testing.T) {
 	// collection that cannot delete it says so, and the next one does
 	// the work.
 	direct := newCLI()
-	objs, err := direct.openObjects(t.Context())
+	objs, err := direct.openObjects(t.Context(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}

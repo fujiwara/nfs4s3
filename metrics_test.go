@@ -162,6 +162,7 @@ func TestAdmin(t *testing.T) {
 		"nfs4s3.write.refused{} 0\n",
 		`nfs4s3.cache.blocks{source="s3"} 0`+"\n",
 		`nfs4s3.s3.requests{op="put",result="ok"} `,
+		`nfs4s3.s3.attempts{operation="PutObject",retry="false",status="200"} `,
 		`nfs4s3.s3.request.duration_count{op="put"} `,
 		"nfs4s3.meta.commit.pending{} 0\n",
 		"nfs4s3.gc.runs{} 1\n",
@@ -212,8 +213,17 @@ func TestMetricsOfRequests(t *testing.T) {
 	m.observeS3(objstore.OpPut, time.Millisecond, objstore.ErrPreconditionFailed)
 	m.observeS3(objstore.OpGetRange, time.Millisecond, context.Canceled)
 	m.observeS3(objstore.OpDelete, time.Millisecond, errors.New("boom"))
+	m.observeAttempt(objstore.Attempt{Operation: "PutObject", Number: 1, Status: 503, Duration: time.Millisecond})
+	m.observeAttempt(objstore.Attempt{Operation: "PutObject", Number: 2, Status: 200, Duration: time.Millisecond})
+	m.observeAttempt(objstore.Attempt{Operation: "UploadPart", Number: 1, Err: errors.New("reset"), Duration: time.Millisecond})
+	m.observeAttempt(objstore.Attempt{Status: 200, Duration: time.Millisecond})
 	m.observeCommit(3, 20*time.Millisecond)
 	wantLines(t, collectLines(t, reader),
+		`nfs4s3.s3.attempts{operation="PutObject",retry="false",status="503"} 1`+"\n",
+		`nfs4s3.s3.attempts{operation="PutObject",retry="true",status="200"} 1`+"\n",
+		`nfs4s3.s3.attempts{operation="UploadPart",retry="false",status="error"} 1`+"\n",
+		`nfs4s3.s3.attempts{operation="unknown",retry="false",status="200"} 1`+"\n",
+		`nfs4s3.s3.attempt.duration_count{operation="PutObject"} 2`+"\n",
 		`nfs4s3.nfs.operations{op="WRITE",status="0"} 1`+"\n",
 		`nfs4s3.nfs.operations{op="WRITE",status="10008"} 1`+"\n",
 		`nfs4s3.nfs.operation.duration_count{op="WRITE"} 2`+"\n",

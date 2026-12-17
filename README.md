@@ -99,7 +99,8 @@ The metrics, all prefixed `nfs4s3.`:
 | --- | --- |
 | `nfs.operations{op,status}`, `nfs.operation.duration{op}` | NFSv4.1 operations. `status` is the number of the NFS status: `0` is success, `10008` (`NFS4ERR_DELAY`) is what clients get while S3 fails or the write buffer is full |
 | `nfs.clients`, `nfs.sessions`, `nfs.opens`, `nfs.locks`, `nfs.grace` | State held for clients, and whether the grace period after a start is on |
-| `s3.requests{op,result}`, `s3.request.duration{op}` | Requests to S3, which is what S3 bills |
+| `s3.requests{op,result}`, `s3.request.duration{op}` | Requests to S3 as the server makes them: a multipart upload is one `put`, and the retries of the SDK are not counted |
+| `s3.attempts{operation,status,retry}`, `s3.attempt.duration{operation}` | The HTTP requests behind them, which is what S3 bills: every attempt, by operation of the S3 API (`PutObject`, `UploadPart`, ...) and HTTP status (`error` without a response). `retry="true"` are the attempts after the first of a call; a status of `503` or `429` is throttling |
 | `meta.commits`, `meta.batches`, `meta.commit.duration`, `meta.sync_retries` | Uploads of metadata. Batches per commit is how many changes share one upload |
 | `meta.commit.pending` | How long the change in progress has been waiting for S3, in seconds. While it grows, nothing can change the file system |
 | `write_buffer.size`, `write_buffer.limit`, `write.refused` | Written data not uploaded yet, and writes that clients had to repeat because the buffer was full |

@@ -180,7 +180,11 @@ func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced fu
 	if cli.Serve.GroupCommitWindow < 0 {
 		return nil, nil, errors.New("the group commit window must not be negative")
 	}
-	s3, err := cli.openObjects(ctx)
+	var onAttempt func(objstore.Attempt)
+	if m != nil {
+		onAttempt = m.observeAttempt
+	}
+	s3, err := cli.openObjects(ctx, onAttempt)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -216,12 +220,15 @@ func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced fu
 	return objs, meta, nil
 }
 
-func (cli *CLI) openObjects(ctx context.Context) (*objstore.S3, error) {
+// openObjects opens the bucket. onAttempt, if not nil, is told about every
+// HTTP request.
+func (cli *CLI) openObjects(ctx context.Context, onAttempt func(objstore.Attempt)) (*objstore.S3, error) {
 	return objstore.NewS3(ctx, objstore.S3Config{
 		Bucket:       cli.Bucket,
 		Region:       cli.Region,
 		Endpoint:     cli.Endpoint,
 		UsePathStyle: cli.PathStyle,
+		OnAttempt:    onAttempt,
 	})
 }
 
@@ -339,7 +346,7 @@ func (cli *CLI) fsck(ctx context.Context, logger *slog.Logger) error {
 	if out == nil {
 		out = os.Stdout
 	}
-	objs, err := cli.openObjects(ctx)
+	objs, err := cli.openObjects(ctx, nil)
 	if err != nil {
 		return err
 	}

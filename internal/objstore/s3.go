@@ -7,9 +7,12 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
@@ -39,6 +42,28 @@ type S3Config struct {
 	// WrapTransport, if set, is given the HTTP transport of the client
 	// and returns the one to use. Tests inject failures with it.
 	WrapTransport func(http.RoundTripper) http.RoundTripper
+
+	// OnAttempt, if set, is told about every HTTP request to the server:
+	// every attempt of the SDK, where an Observer sees one call however
+	// often the SDK had to try.
+	OnAttempt func(Attempt)
+}
+
+// Attempt is one HTTP request to S3.
+type Attempt struct {
+	// Operation is the name of the S3 API, such as PutObject or
+	// UploadPart.
+	Operation string
+	// Number is 1 for the first attempt of a call and counts its
+	// retries from 2. It is 0 if the SDK did not say.
+	Number int
+	// Status is the HTTP status of the response, and 0 without one.
+	Status int
+	// Err is why there was no response.
+	Err error
+	// Duration is the time until the response began or the request
+	// failed.
+	Duration time.Duration
 }
 
 // DefaultResponseTimeout is the default of S3Config.ResponseTimeout.
@@ -84,9 +109,45 @@ func NewS3(ctx context.Context, cfg S3Config) (*S3, error) {
 		if cfg.WrapTransport != nil {
 			rt = cfg.WrapTransport(rt)
 		}
+		if cfg.OnAttempt != nil {
+			rt = attemptTransport{base: rt, report: cfg.OnAttempt}
+		}
 		o.HTTPClient = &http.Client{Transport: conditionalTransport{rt}}
 	})
 	return NewS3FromClient(client, cfg.Bucket), nil
+}
+
+// attemptTransport reports the requests it sends.
+type attemptTransport struct {
+	base   http.RoundTripper
+	report func(Attempt)
+}
+
+func (t attemptTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	start := time.Now()
+	resp, err := t.base.RoundTrip(req)
+	a := Attempt{
+		Operation: awsmiddleware.GetOperationName(req.Context()),
+		Number:    attemptNumber(req.Header.Get("Amz-Sdk-Request")),
+		Err:       err,
+		Duration:  time.Since(start),
+	}
+	if resp != nil {
+		a.Status = resp.StatusCode
+	}
+	t.report(a)
+	return resp, err
+}
+
+// attemptNumber reads the Amz-Sdk-Request header, "attempt=2; max=3".
+func attemptNumber(header string) int {
+	for field := range strings.SplitSeq(header, ";") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(field), "attempt="); ok {
+			n, _ := strconv.Atoi(v)
+			return n
+		}
+	}
+	return 0
 }
 
 // conditionalTransport keeps the SDK from sending a conditional write again
