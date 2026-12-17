@@ -3,7 +3,6 @@ package vfs
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"errors"
 	"testing"
 	"time"
@@ -12,7 +11,6 @@ import (
 	"github.com/fujiwara/nfs4s3/internal/metastore/memstore"
 	"github.com/fujiwara/nfs4s3/internal/metastore/sqlitestore"
 	"github.com/fujiwara/nfs4s3/internal/objstore"
-	"github.com/fujiwara/nfs4s3/internal/segment"
 )
 
 var errInjected = errors.New("injected failure")
@@ -254,71 +252,22 @@ func (e *testEnv) checkInvariants() {
 	e.checkStore(true)
 }
 
-// checkStore is checkInvariants, except that with strict false a segment
-// may hold bytes that are neither referenced nor recorded as freed. A crash
-// between the upload of a segment and the commits that refer to it leaves
-// such bytes.
-func (e *testEnv) checkStore(strict bool) {
+// checkStore runs the consistency check of the file system, which must be
+// at rest. With strict, every byte of every segment must be accounted for,
+// as it is when no flush was cut short.
+func (e *testEnv) checkStore(strict bool) *CheckReport {
 	e.t.Helper()
-	live := make(map[segment.ID]uint64)
-	var prevIno, prevEnd uint64
-	sizes := make(map[uint64]uint64)
-	for _, kv := range e.scanAll([]byte{kindInode}) {
-		ino := binary.BigEndian.Uint64(kv.Key[1:])
-		n, err := decodeInode(ino, kv.Value)
-		if err != nil {
-			e.t.Fatal(err)
-		}
-		sizes[ino] = n.Size
+	report, err := Check(e.t.Context(), e.meta, e.objs, CheckOptions{FSID: e.opts.FSID, VerifyData: true})
+	if err != nil {
+		e.t.Fatalf("check: %v", err)
 	}
-	for _, kv := range e.scanAll([]byte{kindExtent}) {
-		ino := binary.BigEndian.Uint64(kv.Key[1:])
-		off, _ := parseExtentKey(kv.Key)
-		ext, err := decodeExtent(off, kv.Value)
-		if err != nil {
-			e.t.Fatal(err)
-		}
-		size, ok := sizes[ino]
-		if !ok {
-			e.t.Errorf("extent at %d of inode %d, which does not exist", off, ino)
-		}
-		if ext.end() > size {
-			e.t.Errorf("extent [%d, %d) of inode %d exceeds its size %d", off, ext.end(), ino, size)
-		}
-		if ino == prevIno && off < prevEnd {
-			e.t.Errorf("extent at %d of inode %d overlaps the one ending at %d", off, ino, prevEnd)
-		}
-		prevIno, prevEnd = ino, ext.end()
-		if !ext.inline() {
-			live[ext.Segment] += uint64(ext.Length)
-		}
+	for _, p := range report.Problems {
+		e.t.Errorf("check: %s", p)
 	}
-
-	total := make(map[segment.ID]uint64)
-	freed := make(map[segment.ID]uint64)
-	for _, kv := range e.scanAll([]byte{kindSegment}) {
-		var id segment.ID
-		copy(id[:], kv.Key[1:17])
-		if len(kv.Key) == 17 {
-			total[id] = binary.BigEndian.Uint64(kv.Value[1:])
-		} else {
-			freed[id] += binary.BigEndian.Uint64(kv.Value[1:])
-		}
+	if strict && report.UnaccountedBytes != 0 {
+		e.t.Errorf("check: %d bytes of segments are neither referenced nor freed", report.UnaccountedBytes)
 	}
-	for id, n := range live {
-		if _, ok := total[id]; !ok {
-			e.t.Errorf("extents reference segment %s, which has no record", id)
-		}
-		if _, err := e.objs.Head(e.t.Context(), segment.Key(e.opts.FSID, id)); err != nil {
-			e.t.Errorf("segment %s: %v", id, err)
-		}
-		_ = n
-	}
-	for id, n := range total {
-		if live[id]+freed[id] > n || strict && live[id]+freed[id] != n {
-			e.t.Errorf("segment %s: %d live + %d freed bytes, want %d in total", id, live[id], freed[id], n)
-		}
-	}
+	return report
 }
 
 func pattern(n int, seed byte) []byte {

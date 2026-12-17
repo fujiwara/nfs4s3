@@ -470,11 +470,15 @@ func (s *Store) MultiGet(ctx context.Context, keys [][]byte) ([][]byte, error) {
 		return nil, err
 	}
 	defer s.mu.RUnlock()
+	return multiGet(ctx, s.rdb, keys)
+}
+
+func multiGet(ctx context.Context, db *sql.DB, keys [][]byte) ([][]byte, error) {
 	if len(keys) == 0 {
 		return nil, nil
 	}
 	// One read transaction gives all keys the same view.
-	tx, err := s.rdb.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, fmt.Errorf("sqlitestore: begin read: %w", err)
 	}
@@ -496,7 +500,10 @@ func (s *Store) Scan(ctx context.Context, prefix, start []byte, limit int) ([]me
 		return nil, err
 	}
 	defer s.mu.RUnlock()
+	return scan(ctx, s.rdb, prefix, start, limit)
+}
 
+func scan(ctx context.Context, db *sql.DB, prefix, start []byte, limit int) ([]metastore.KV, error) {
 	lo := prefix
 	if bytes.Compare(start, prefix) > 0 {
 		lo = start
@@ -516,7 +523,7 @@ func (s *Store) Scan(ctx context.Context, prefix, start []byte, limit int) ([]me
 	query += ` ORDER BY key LIMIT ?`
 	args = append(args, limit)
 
-	rows, err := s.rdb.QueryContext(ctx, query, args...)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("sqlitestore: scan: %w", err)
 	}

@@ -18,6 +18,10 @@ var (
 
 	// ErrClosed is returned by operations on a closed store.
 	ErrClosed = errors.New("metastore: closed")
+
+	// ErrReadOnly is returned by Commit on a store that cannot be
+	// written to, such as a snapshot.
+	ErrReadOnly = errors.New("metastore: read-only")
 )
 
 // KV is a key and its value.

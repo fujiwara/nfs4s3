@@ -2,6 +2,7 @@ package sqlitestore_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -110,5 +111,65 @@ func TestCommitWithLostReply(t *testing.T) {
 	kvs, err := next.Scan(t.Context(), nil, nil, 10)
 	if err != nil || len(kvs) != 5 {
 		t.Errorf("the next writer finds %d keys, %v, want 5", len(kvs), err)
+	}
+}
+
+// TestSnapshot checks that a snapshot shows what was committed, without
+// taking the store away from its writer.
+func TestSnapshot(t *testing.T) {
+	ctx := t.Context()
+	objectStore := objstore.NewMemory()
+	opts := func() sqlitestore.Options {
+		return sqlitestore.Options{ObjectStore: objectStore, Prefix: "snap/meta", Dir: t.TempDir()}
+	}
+	if _, err := sqlitestore.OpenSnapshot(ctx, opts()); !errors.Is(err, sqlitestore.ErrEmpty) {
+		t.Fatalf("snapshot of nothing: %v, want ErrEmpty", err)
+	}
+	b := &backend{objectStore: objectStore, prefix: "snap/meta"}
+	s, err := b.Open(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(key, value string) {
+		t.Helper()
+		var batch metastore.Batch
+		batch.Put([]byte(key), []byte(value))
+		if err := s.Commit(ctx, &batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("a", "1")
+	put("b", "2")
+
+	snap, err := sqlitestore.OpenSnapshot(ctx, opts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer snap.Close(ctx)
+	// The writer goes on, and the snapshot does not follow.
+	put("c", "3")
+	kvs, err := snap.Scan(ctx, nil, nil, 10)
+	if err != nil || len(kvs) != 2 || string(kvs[1].Key) != "b" {
+		t.Errorf("snapshot holds %v, %v, want a and b", kvs, err)
+	}
+	if v, err := snap.Get(ctx, []byte("a")); err != nil || string(v) != "1" {
+		t.Errorf("Get(a) = %q, %v", v, err)
+	}
+	if vs, err := snap.MultiGet(ctx, [][]byte{[]byte("b"), []byte("c")}); err != nil || string(vs[0]) != "2" || vs[1] != nil {
+		t.Errorf("MultiGet = %q, %v", vs, err)
+	}
+	var batch metastore.Batch
+	batch.Put([]byte("x"), []byte("y"))
+	if err := snap.Commit(ctx, &batch); !errors.Is(err, metastore.ErrReadOnly) {
+		t.Errorf("Commit on a snapshot: %v, want ErrReadOnly", err)
+	}
+
+	later, err := sqlitestore.OpenSnapshot(ctx, opts())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer later.Close(ctx)
+	if v, err := later.Get(ctx, []byte("c")); err != nil || string(v) != "3" {
+		t.Errorf("a later snapshot: Get(c) = %q, %v", v, err)
 	}
 }

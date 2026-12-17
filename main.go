@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -35,6 +36,7 @@ type CLI struct {
 
 	Init    InitCmd    `cmd:"" help:"Create an empty file system."`
 	Serve   ServeCmd   `cmd:"" help:"Serve the file system over NFSv4.1."`
+	Fsck    FsckCmd    `cmd:"" help:"Check the consistency of the file system. Reads a snapshot, so a running server is not disturbed."`
 	Version VersionCmd `cmd:"" help:"Show the version."`
 }
 
@@ -60,6 +62,14 @@ type ServeCmd struct {
 
 	// onListen, if set, is called with the address the server listens on.
 	onListen func(net.Addr)
+}
+
+// FsckCmd checks a file system.
+type FsckCmd struct {
+	VerifyData bool `help:"Download every segment that is in use and verify its checksums, instead of only checking that it exists."`
+
+	// out receives the report. Default: standard output.
+	out io.Writer
 }
 
 // VersionCmd prints the version.
@@ -110,6 +120,8 @@ func (cli *CLI) run(ctx context.Context, command string) error {
 		return cli.init(ctx, logger)
 	case "serve":
 		return cli.serve(ctx, logger)
+	case "fsck":
+		return cli.fsck(ctx, logger)
 	}
 	return fmt.Errorf("unknown command %q", command)
 }
@@ -121,12 +133,7 @@ func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced fu
 	if cli.Serve.GroupCommitWindow < 0 {
 		return nil, nil, errors.New("the group commit window must not be negative")
 	}
-	objs, err := objstore.NewS3(ctx, objstore.S3Config{
-		Bucket:       cli.Bucket,
-		Region:       cli.Region,
-		Endpoint:     cli.Endpoint,
-		UsePathStyle: cli.PathStyle,
-	})
+	objs, err := cli.openObjects(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -153,6 +160,15 @@ func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced fu
 		return nil, nil, fmt.Errorf("open the metadata store: %w", err)
 	}
 	return objs, meta, nil
+}
+
+func (cli *CLI) openObjects(ctx context.Context) (objstore.Store, error) {
+	return objstore.NewS3(ctx, objstore.S3Config{
+		Bucket:       cli.Bucket,
+		Region:       cli.Region,
+		Endpoint:     cli.Endpoint,
+		UsePathStyle: cli.PathStyle,
+	})
 }
 
 // localDir returns the directory for the local files of the file system,
@@ -205,6 +221,54 @@ func (cli *CLI) init(ctx context.Context, logger *slog.Logger) (err error) {
 		return err
 	}
 	logger.Info("created the file system", "bucket", cli.Bucket, "fs-id", cli.FSID)
+	return nil
+}
+
+// ErrInconsistent is returned by the fsck command when it found problems.
+var ErrInconsistent = errors.New("the file system is inconsistent")
+
+// fsck checks the file system as its last commit left it. It reads a
+// snapshot of the metadata, and so neither takes the file system away from a
+// running server nor sees a state in the middle of a change.
+func (cli *CLI) fsck(ctx context.Context, logger *slog.Logger) error {
+	out := cli.Fsck.out
+	if out == nil {
+		out = os.Stdout
+	}
+	objs, err := cli.openObjects(ctx)
+	if err != nil {
+		return err
+	}
+	dir, err := cli.localDir()
+	if err != nil {
+		return err
+	}
+	dir = filepath.Join(dir, "fsck")
+	defer os.RemoveAll(dir)
+	meta, err := sqlitestore.OpenSnapshot(ctx, sqlitestore.Options{
+		ObjectStore: objs,
+		Prefix:      cli.FSID + "/meta",
+		Dir:         dir,
+		Logger:      logger,
+	})
+	if errors.Is(err, sqlitestore.ErrEmpty) {
+		return fmt.Errorf("%w; create it with the init command", vfs.ErrNotFormatted)
+	}
+	if err != nil {
+		return fmt.Errorf("read the metadata store: %w", err)
+	}
+	defer meta.Close(context.WithoutCancel(ctx))
+	report, err := vfs.Check(ctx, meta, objs, vfs.CheckOptions{FSID: cli.FSID, VerifyData: cli.Fsck.VerifyData})
+	if err != nil {
+		return err
+	}
+	for _, p := range report.Problems {
+		fmt.Fprintln(out, "problem:", p)
+	}
+	fmt.Fprintln(out, report)
+	if !report.OK() {
+		return fmt.Errorf("%w: %d problems", ErrInconsistent, len(report.Problems))
+	}
 	return nil
 }
 

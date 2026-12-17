@@ -18,7 +18,7 @@ Work in progress. Milestones M0 (storage foundation), M1 (VFS), M2 (minimal NFSv
 | `internal/metastore/metastoretest` | Conformance suite and benchmark that both metadata stores run |
 | `internal/segment` | Format of the data segments: writer, range reads, checksums |
 | `internal/blockcache` | Cache of segments in blocks, in memory and on local disk |
-| `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles |
+| `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles, and the consistency check |
 | `internal/xdr` | XDR encoder and decoder |
 | `internal/rpc` | ONC RPC server over TCP with AUTH_SYS |
 | `internal/nfs4` | NFSv4.1 server: COMPOUND, sessions with a reply cache, attributes, and the operations without locks |
@@ -49,6 +49,18 @@ Only one server may serve a file system. A second `serve` for the same bucket an
 Users are identified by the numeric UID and GID the client sends (AUTH_SYS), so restrict who can reach the port. UID 0 is mapped to 65534 unless `--no-root-squash` is given.
 
 `--dir` names a local directory for the working copy of the metadata and for the cache of file data (default: a directory in the user's cache directory). Its content is replaced at every start, so it needs no backup.
+
+### Checking the file system
+
+```console
+$ nfs4s3 --bucket my-bucket --fs-id fs1 fsck
+```
+
+`fsck` reads the whole file system and reports what is inconsistent in it: directory entries without an inode and inodes without a name, wrong link counts, directories that cannot be reached, extents that overlap or lie outside their file, and data that the metadata refers to and S3 does not hold. It exits with an error when it found a problem, and changes nothing.
+
+It reads a snapshot of the metadata, so it can run while a server serves the file system, and it then checks the state of the last change that was acknowledged when it started. With `--verify-data` it downloads every segment that is in use and verifies the checksums; without, it only asks S3 whether the segments exist.
+
+The report also counts what a server that stopped at a bad moment may leave behind, which is not a problem and which the garbage collection removes: files that were removed while open, bytes of segments that nothing refers to, and objects that the metadata does not know.
 
 ### Durability
 

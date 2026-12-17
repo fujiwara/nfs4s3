@@ -100,6 +100,9 @@ func TestInitAndServe(t *testing.T) {
 	if err := cli.serve(t.Context(), logger); !errors.Is(err, vfs.ErrNotFormatted) {
 		t.Fatalf("serve before init: %v", err)
 	}
+	if err := cli.fsck(t.Context(), logger); !errors.Is(err, vfs.ErrNotFormatted) {
+		t.Fatalf("fsck before init: %v", err)
+	}
 	cli.Init.RootMode = "1777"
 	if err := cli.init(t.Context(), logger); err != nil {
 		t.Fatalf("init: %v", err)
@@ -135,6 +138,20 @@ func TestInitAndServe(t *testing.T) {
 	defer c2.Close()
 	if _, err := c2.Call(0, nil); err != nil {
 		t.Fatalf("NULL on the second server: %v", err)
+	}
+	// A check reads the file system without taking it over.
+	check := newCLI()
+	var report strings.Builder
+	check.Fsck.out = &report
+	check.Fsck.VerifyData = true
+	if err := check.fsck(t.Context(), logger); err != nil {
+		t.Errorf("fsck: %v\n%s", err, &report)
+	}
+	if !strings.Contains(report.String(), "1 directories") || !strings.Contains(report.String(), "0 problems") {
+		t.Errorf("fsck reported:\n%s", &report)
+	}
+	if _, err := c2.Call(0, nil); err != nil {
+		t.Errorf("the server after a check: %v", err)
 	}
 	// A signal stops a server cleanly.
 	stop2()
