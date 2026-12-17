@@ -104,13 +104,20 @@ func TestCommitWithLostReply(t *testing.T) {
 	}
 	commit(s, "after")
 
-	next, err := b.Open(t)
-	if err != nil {
-		t.Fatal(err)
-	}
-	kvs, err := next.Scan(t.Context(), nil, nil, 10)
-	if err != nil || len(kvs) != 5 {
-		t.Errorf("the next writer finds %d keys, %v, want 5", len(kvs), err)
+	// The same for the first write of a start, which claims the store.
+	want := 5
+	for _, kind := range []s3fault.Fault{s3fault.LostReply, s3fault.ConnError, s3fault.SlowDown} {
+		faults.FailNext(s3fault.PutObject, 1, kind)
+		next, err := b.Open(t)
+		if err != nil {
+			t.Fatalf("Open with %v on the claim: %v", kind, err)
+		}
+		kvs, err := next.Scan(t.Context(), nil, nil, 10)
+		if err != nil || len(kvs) != want {
+			t.Errorf("the next writer finds %d keys, %v, want %d", len(kvs), err, want)
+		}
+		commit(next, fmt.Sprint("opened/", kind))
+		want++
 	}
 }
 

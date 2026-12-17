@@ -85,6 +85,47 @@ func writeHead(ctx context.Context, store objstore.Store, key string, h head, op
 	return store.Put(ctx, key, bytes.NewReader(data), opts)
 }
 
+// headWriteAttempts bounds how often a write of the head is sent again
+// after a failure that left the head as it was.
+const headWriteAttempts = 5
+
+// putHead writes the head under a condition, and finds out what became of
+// a write that failed.
+//
+// A conditional write is not sent again by the object store client when its
+// outcome is unknown, such as when the reply was lost: the second attempt
+// would fail its condition if the first was carried out. Here that can be
+// told apart, because a head names its writer: after a failure the head is
+// read. If it is the one that was written, the write was carried out. If
+// the condition still holds, it was not, and it is sent again. Otherwise
+// another writer replaced the head, which is ErrPreconditionFailed.
+func putHead(ctx context.Context, store objstore.Store, key string, h head, opts objstore.PutOptions) (string, error) {
+	var err error
+	for range headWriteAttempts {
+		var etag string
+		if etag, err = writeHead(ctx, store, key, h, opts); err == nil {
+			return etag, nil
+		}
+		if ctx.Err() != nil {
+			return "", err
+		}
+		cur, curETag, found, readErr := readHead(ctx, store, key)
+		if readErr != nil {
+			return "", fmt.Errorf("%w (and then: %w)", err, readErr)
+		}
+		if found && cur == h {
+			return curETag, nil
+		}
+		if errors.Is(err, objstore.ErrPreconditionFailed) {
+			return "", err
+		}
+		if found != !opts.IfNoneMatch || curETag != opts.IfMatch {
+			return "", fmt.Errorf("%w: the head was replaced after a write of it failed: %w", objstore.ErrPreconditionFailed, err)
+		}
+	}
+	return "", err
+}
+
 // claimHead makes this process the writer: it replaces the head with the
 // next generation, keeping the pointer to the current replica. From then on
 // the previous writer fails its check after every sync.
@@ -100,7 +141,7 @@ func claimHead(ctx context.Context, store objstore.Store, key string) (h head, e
 		if found {
 			opts = objstore.PutOptions{IfMatch: curETag}
 		}
-		etag, err = writeHead(ctx, store, key, h, opts)
+		etag, err = putHead(ctx, store, key, h, opts)
 		if err == nil {
 			return h, etag, nil
 		}
@@ -117,7 +158,7 @@ func claimHead(ctx context.Context, store objstore.Store, key string) (h head, e
 // writer has claimed the store since claimHead.
 func publishHead(ctx context.Context, store objstore.Store, key string, h head, etag string) (head, string, error) {
 	h.Data = h.Generation
-	newETag, err := writeHead(ctx, store, key, h, objstore.PutOptions{IfMatch: etag})
+	newETag, err := putHead(ctx, store, key, h, objstore.PutOptions{IfMatch: etag})
 	if errors.Is(err, objstore.ErrPreconditionFailed) {
 		return head{}, "", fmt.Errorf("%w: %w", metastore.ErrFenced, err)
 	}

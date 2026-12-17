@@ -48,7 +48,6 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 ## Object store
 
 - **A large conditional single-part PUT that fails early can break the connection** on some servers; see the comment on `S3.Put`.
-- **A start can fail when the reply to the write of the head object is lost.** The head of the metadata store is written with `If-Match`; such a write is not sent again when its outcome is unknown (see [ADR 0009](ADR/0009-s3-transport-faults.md)), and opening the store then fails. Starting again works.
 - **Only the start of a response has a timeout** (30 s). A server that stops in the middle of a response body holds a read until its caller gives up; the block cache does after a minute, other readers have no limit of their own.
 - **Little has run against a real S3**: the long-running test with the Linux client, for ten minutes (ADR 0015). No benchmark, no other test.
 - **Failures below the SDK are tested against versitygw only.** How a real S3 answers a repeated `CompleteMultipartUpload` or a throttled request may differ.

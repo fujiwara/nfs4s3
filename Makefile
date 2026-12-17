@@ -37,11 +37,9 @@ test-pjdfstest:
 # find nothing. Each part runs for SOAK_SECONDS.
 #
 # The server of the second part reaches S3 through the s3fault proxy, which
-# makes S3 as slow as a distant one and fails some requests. Writes lose no
-# reply: a start fails when that happens to the head of the metadata store.
+# makes S3 as slow as a distant one and fails some requests, of every kind.
 SOAK_SECONDS ?= 600
-SOAK_S3FAULT_ARGS ?= -delay-reply 50ms -fault SlowDown:0.5% -fault InternalError:0.3% -fault ConnError:0.2%:GetObject,HeadObject,DeleteObject,ListObjectsV2,UploadPart \
-	-fault LostReply:0.3%:GetObject,HeadObject,DeleteObject,ListObjectsV2 -fault DelayReply=500ms:1%
+SOAK_S3FAULT_ARGS ?= -delay-reply 50ms -fault SlowDown:0.5% -fault InternalError:0.3% -fault ConnError:0.2% -fault LostReply:0.3% -fault DelayReply=500ms:1%
 test-soak:
 	NFS4S3_SOAK=$(SOAK_SECONDS)s go test -count=1 -timeout 0 -run TestSoak -v ./internal/vfs/
 	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-soak.sh GUEST_ENV="SOAK_SECONDS=$(SOAK_SECONDS)" \
