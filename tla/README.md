@@ -16,6 +16,8 @@ $ tla/check.sh Replay     # those of one module
 | Specification | Of | Configurations |
 |---|---|---|
 | [`Replay.tla`](Replay.tla) | A call that is not idempotent (remove, rename, link, mkdir), sent again by its client after the server restarted | see below |
+| [`Takeover.tla`](Takeover.tla) | Becoming the writer of the metadata store: the head object, generations, commits of a writer that was replaced, writes of the head whose outcome is not told | see below |
+| [`Gc.tla`](Gc.tla) | The garbage collection of segments against flushes and restarts | see below |
 
 ### Replay
 
@@ -39,6 +41,47 @@ The violations that TLC finds for `Replay.fails.cfg`:
 
 `Replay.cfg` stores a reply only for a call that changed the directory. That is enough: a call that failed and is executed again changed nothing the first time, and its client was told nothing.
 
+### Takeover
+
+Processes start one after another, or at the same time, and each becomes the writer of the metadata store: it claims the head with a conditional write, restores the database from the directory the head points to, replicates it into a directory of its own generation and points the head there. A writer commits by uploading into its directory and looking at the head then. A write of the head can fail without telling whether it was carried out; the process reads the head to find out. Processes stop at any step.
+
+The properties:
+
+- `AckedDurable`: what was acknowledged is in the directory that the head points to, so the next writer finds it.
+- `OneWriter`, `OwnGeneration`: no two processes take the same head, or the same generation, for their own.
+- `GenerationGrows`: the generation of the head never goes back.
+
+| Configuration | Writer | Result |
+|---|---|---|
+| `Takeover.cfg` | as it is ([ADR 0019](../docs/ADR/0019-head-writes.md)): three processes, two commits, two writes of the head with an unknown outcome | holds |
+| `Takeover.fails.cfg` | looks at the head before the upload instead of after it | violated |
+
+The violation: the writer finds the head its own, another process claims and restores, the writer uploads and acknowledges. The next writer has not got the commit.
+
+The model showed that a process can claim two generations: its claim arrives without its knowing, another process claims on top of it, and it claims again. The first is never used, and the properties hold.
+
+### Gc
+
+Flushes upload a segment and commit its record and an extent of a file; a segment can hold the data of several flushes, which commit one by one. Files are removed. A run of the garbage collection reads the records, then the extents, deletes the segments without a reference, and deletes the objects without a record. The server restarts at any step, which ends the flushes and forgets what is in memory.
+
+The properties:
+
+- `NoDangling`: the segment that an extent points to exists.
+- `Recorded`: it has a record, so the garbage collection knows it.
+
+| Configuration | Garbage collection | Result |
+|---|---|---|
+| `Gc.cfg` | as it is, without the grace time | holds |
+| `Gc.grace.cfg` | as it was until this model: asks which segments are in flight before it reads the records; with the grace time | holds |
+| `Gc.early.fails.cfg` | the same without the grace time (`--gc-grace 0`) | violated |
+| `Gc.fails.cfg` | without flights | violated |
+
+`Gc.early.fails.cfg` is a mistake the model found in the code. A segment that is created after the run asked for the flights, and recorded by the commit of its first flush before the run reads the records, is unknown to the answer and yet among the records. If the file of that flush is removed, the segment has no reference, and the run deletes it while a second flush is about to commit an extent that points into it. The grace time covered it: it takes two runs to delete a segment, and by the second the segment is known to be in flight or has all its references. The grace time is there for readers, and nothing was meant to depend on it. The run now asks after it read the records; `TestGCLeavesNewFlightsAlone` is the case.
+
+Time is not in the model: neither the readers that the grace time is for, nor the age below which an object without a record is kept.
+
+The configurations are small so that the check takes seconds. `Gc.cfg` and `Gc.grace.cfg` were also checked once with three flushes (20 and 65 million states).
+
 ## What the models are not
 
-They are models of the design, written by hand, and nothing holds the code to them. Tests state the same behavior of the code: `TestRepeatAfterRestart` in `internal/nfs4` (a call sent again after a restart is answered and not executed again) and `TestDrain` in `internal/rpc` (calls in progress are answered when the server stops).
+They are models of the design, written by hand, and nothing holds the code to them. Tests state the same behavior of the code: `TestRepeatAfterRestart` in `internal/nfs4` (a call sent again after a restart is answered and not executed again) and `TestDrain` in `internal/rpc` (calls in progress are answered when the server stops). For the store, the tests of `internal/metastore/sqlitestore` around fencing and the head; for the garbage collection, `TestGCLeavesFlightsAlone` and `TestGCLeavesNewFlightsAlone` in `internal/vfs`.

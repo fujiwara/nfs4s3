@@ -1,0 +1,217 @@
+------------------------------ MODULE Takeover ------------------------------
+(***************************************************************************)
+(* Taking over the metadata store.                                         *)
+(*                                                                         *)
+(* The store has one writer at a time.  A head object names it.  A process *)
+(* that starts becomes the writer in four steps (sqlitestore.Open):        *)
+(*                                                                         *)
+(*   1. claim: replace the head with the next generation, with a           *)
+(*      conditional write, keeping the pointer to the data;                *)
+(*   2. restore the database from the directory the head points to;        *)
+(*   3. replicate it into a directory of its own generation;               *)
+(*   4. publish: point the head at that directory, conditionally again.    *)
+(*                                                                         *)
+(* A writer commits by uploading into its directory and looking at the     *)
+(* head then: only if the head is still its own does it acknowledge.       *)
+(*                                                                         *)
+(* A conditional write can fail without telling whether it was carried     *)
+(* out.  The writer then reads the head: its own means that the write      *)
+(* arrived, the one it replaced that it did not, and anything else that    *)
+(* another process took over (putHead).                                    *)
+(*                                                                         *)
+(* Processes stop at any step and never come back: the next start is       *)
+(* another process.                                                        *)
+(*                                                                         *)
+(* CheckFirst is a writer that looks at the head before the upload         *)
+(* instead of after it, which is wrong.                                    *)
+(***************************************************************************)
+EXTENDS Naturals, FiniteSets
+
+CONSTANTS Writers,      \* the processes, each of which starts once at most
+          MaxCommits,
+          MaxFaults,    \* writes of the head whose outcome is not told
+          CheckFirst,
+          None
+
+VARIABLES head,      \* the head object: generation, writer and where the data is
+          dirs,      \* per generation, the commits in its directory
+          pc,        \* per process, its step
+          seen,      \* per process, the head it read and replaces
+          mine,      \* per process, the head it wrote, or means to write
+          db,        \* per process, its database: the commits it has
+          pending,   \* per process, the commit it has not acknowledged yet
+          acked,     \* the commits that were acknowledged
+          commits,   \* the number of commits that were begun
+          faults
+
+vars == <<head, dirs, pc, seen, mine, db, pending, acked, commits, faults>>
+
+\* A process claims once, and once more for every claim that arrived without
+\* its knowing and was replaced by another before it looked.
+Gens == 0..(Cardinality(Writers) + MaxFaults)
+NoHead == [gen |-> 0, writer |-> None, data |-> 0]
+Heads == [gen : Gens, writer : Writers \cup {None}, data : Gens]
+
+Init ==
+    /\ head = NoHead
+    /\ dirs = [g \in Gens |-> {}]
+    /\ pc = [w \in Writers |-> "new"]
+    /\ seen = [w \in Writers |-> NoHead]
+    /\ mine = [w \in Writers |-> NoHead]
+    /\ db = [w \in Writers |-> {}]
+    /\ pending = [w \in Writers |-> 0]
+    /\ acked = {}
+    /\ commits = 0
+    /\ faults = 0
+
+(***************************************************************************)
+(* A conditional write of the head: w replaces the head `old` with `new`.  *)
+(* It is carried out or refused, and w is told; or it is carried out or    *)
+(* not, and w is not told which.                                           *)
+(***************************************************************************)
+WriteHead(w, old, new, done, refused, unknown) ==
+    \/ /\ head = old
+       /\ head' = new
+       /\ pc' = [pc EXCEPT ![w] = done]
+       /\ UNCHANGED faults
+    \/ /\ head # old
+       /\ pc' = [pc EXCEPT ![w] = refused]
+       /\ UNCHANGED <<head, faults>>
+    \/ /\ faults < MaxFaults
+       /\ faults' = faults + 1
+       /\ pc' = [pc EXCEPT ![w] = unknown]
+       /\ \/ head = old /\ head' = new     \* the reply is lost
+          \/ UNCHANGED head                \* the request is
+
+\* What became of a write whose outcome was not told.
+Resolve(w, old, new, done, again, refused) ==
+    /\ pc' = [pc EXCEPT ![w] = IF head = new THEN done
+                                ELSE IF head = old THEN again
+                                ELSE refused]
+    /\ UNCHANGED <<head, faults>>
+
+(***************************************************************************)
+(* Starting                                                                *)
+(***************************************************************************)
+ReadHead(w) ==
+    /\ pc[w] \in {"new", "claim-read"}
+    /\ seen' = [seen EXCEPT ![w] = head]
+    /\ mine' = [mine EXCEPT ![w] = [gen |-> head.gen + 1, writer |-> w, data |-> head.data]]
+    /\ pc' = [pc EXCEPT ![w] = "claim"]
+    /\ UNCHANGED <<head, dirs, db, pending, acked, commits, faults>>
+
+\* Refused, the claim starts over on top of the head that is there now.
+Claim(w) ==
+    /\ pc[w] = "claim"
+    /\ WriteHead(w, seen[w], mine[w], "restore", "claim-read", "claim-resolve")
+    /\ UNCHANGED <<dirs, seen, mine, db, pending, acked, commits>>
+
+ClaimResolve(w) ==
+    /\ pc[w] = "claim-resolve"
+    /\ Resolve(w, seen[w], mine[w], "restore", "claim", "claim-read")
+    /\ UNCHANGED <<dirs, seen, mine, db, pending, acked, commits>>
+
+Restore(w) ==
+    /\ pc[w] = "restore"
+    /\ db' = [db EXCEPT ![w] = dirs[mine[w].data]]
+    /\ pc' = [pc EXCEPT ![w] = "replicate"]
+    /\ UNCHANGED <<head, dirs, seen, mine, pending, acked, commits, faults>>
+
+\* The directory of a generation is written by the process that claimed it,
+\* and by no other.
+Replicate(w) ==
+    /\ pc[w] = "replicate"
+    /\ dirs' = [dirs EXCEPT ![mine[w].gen] = db[w]]
+    /\ seen' = [seen EXCEPT ![w] = mine[w]]
+    /\ mine' = [mine EXCEPT ![w] = [mine[w] EXCEPT !.data = mine[w].gen]]
+    /\ pc' = [pc EXCEPT ![w] = "publish"]
+    /\ UNCHANGED <<head, db, pending, acked, commits, faults>>
+
+Publish(w) ==
+    /\ pc[w] = "publish"
+    /\ WriteHead(w, seen[w], mine[w], "serving", "fenced", "publish-resolve")
+    /\ UNCHANGED <<dirs, seen, mine, db, pending, acked, commits>>
+
+PublishResolve(w) ==
+    /\ pc[w] = "publish-resolve"
+    /\ Resolve(w, seen[w], mine[w], "serving", "publish", "fenced")
+    /\ UNCHANGED <<dirs, seen, mine, db, pending, acked, commits>>
+
+(***************************************************************************)
+(* Committing                                                              *)
+(***************************************************************************)
+Begin(w) ==
+    /\ pc[w] = "serving"
+    /\ commits < MaxCommits
+    /\ commits' = commits + 1
+    /\ pending' = [pending EXCEPT ![w] = commits + 1]
+    /\ pc' = [pc EXCEPT ![w] = IF CheckFirst THEN "check" ELSE "upload"]
+    /\ UNCHANGED <<head, dirs, seen, mine, db, acked, faults>>
+
+Upload(w) ==
+    /\ pc[w] = "upload"
+    /\ db' = [db EXCEPT ![w] = @ \cup {pending[w]}]
+    /\ dirs' = [dirs EXCEPT ![mine[w].gen] = @ \cup {pending[w]}]
+    /\ pc' = [pc EXCEPT ![w] = IF CheckFirst THEN "ack" ELSE "check"]
+    /\ UNCHANGED <<head, seen, mine, pending, acked, commits, faults>>
+
+\* A writer that finds the head replaced stops for good.
+Check(w) ==
+    /\ pc[w] = "check"
+    /\ pc' = [pc EXCEPT ![w] = IF head # mine[w] THEN "fenced"
+                                ELSE IF CheckFirst THEN "upload" ELSE "ack"]
+    /\ UNCHANGED <<head, dirs, seen, mine, db, pending, acked, commits, faults>>
+
+Ack(w) ==
+    /\ pc[w] = "ack"
+    /\ acked' = acked \cup {pending[w]}
+    /\ pc' = [pc EXCEPT ![w] = "serving"]
+    /\ UNCHANGED <<head, dirs, seen, mine, db, pending, commits, faults>>
+
+Stop(w) ==
+    /\ pc[w] \notin {"new", "fenced", "stopped"}
+    /\ pc' = [pc EXCEPT ![w] = "stopped"]
+    /\ UNCHANGED <<head, dirs, seen, mine, db, pending, acked, commits, faults>>
+
+Next ==
+    \E w \in Writers :
+        \/ ReadHead(w) \/ Claim(w) \/ ClaimResolve(w)
+        \/ Restore(w) \/ Replicate(w)
+        \/ Publish(w) \/ PublishResolve(w)
+        \/ Begin(w) \/ Upload(w) \/ Check(w) \/ Ack(w)
+        \/ Stop(w)
+
+Spec == Init /\ [][Next]_vars
+
+(***************************************************************************)
+(* Properties                                                              *)
+(***************************************************************************)
+TypeOK ==
+    /\ head \in Heads
+    /\ dirs \in [Gens -> SUBSET (1..MaxCommits)]
+    /\ acked \subseteq 1..MaxCommits
+    /\ commits \in 0..MaxCommits
+    /\ faults \in 0..MaxFaults
+
+\* What was acknowledged is in the directory that the head points to: the
+\* next writer finds it.
+AckedDurable == acked \subseteq dirs[head.data]
+
+\* Two processes never both take themselves for the writer of one head.
+OneWriter ==
+    \A v, w \in Writers :
+        (v # w /\ pc[v] \in {"serving", "upload", "check", "ack"}
+               /\ pc[w] \in {"serving", "upload", "check", "ack"})
+            => mine[v] # mine[w]
+
+\* A process that goes on after a write of the head did write the head it
+\* takes for its own: no generation has two owners.
+OwnGeneration ==
+    \A v, w \in Writers :
+        (v # w /\ pc[v] \in {"restore", "replicate", "publish", "publish-resolve", "serving", "upload", "check", "ack"}
+               /\ pc[w] \in {"restore", "replicate", "publish", "publish-resolve", "serving", "upload", "check", "ack"})
+            => mine[v].gen # mine[w].gen
+
+\* The generation of the head never goes back.
+GenerationGrows == [][head'.gen >= head.gen]_vars
+=============================================================================

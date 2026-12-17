@@ -35,6 +35,8 @@ They are written by hand and say what the design does. Tests state the same beha
 
 ## Candidates for further models
 
+The first two were written later; see [ADR 0020](0020-more-models.md).
+
 - Taking over the metadata store: the head object, generations, conditional writes whose reply is lost.
 - Garbage collection against flushes and reads: the grace time, which a restart forgets, and the retries of a read.
 - State of the clients across a restart: the grace period and reclaims.
