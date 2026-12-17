@@ -12,6 +12,7 @@ import (
 	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/nfs4"
 	"github.com/fujiwara/nfs4s3/internal/rpc"
+	"github.com/fujiwara/nfs4s3/internal/segment"
 	"github.com/fujiwara/nfs4s3/internal/testutil/s3test"
 	"github.com/fujiwara/nfs4s3/internal/vfs"
 )
@@ -157,5 +158,53 @@ func TestInitAndServe(t *testing.T) {
 	stop2()
 	if err := wait2(); err != nil {
 		t.Errorf("the second server ended with %v", err)
+	}
+
+	// The gc command removes what a server left behind: here, a segment
+	// that was uploaded and never referred to.
+	plain := newCLI()
+	objs, err := plain.openObjects(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := segment.NewWriter("fs1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Append(2, 0, []byte("never committed")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Upload(t.Context(), objs); err != nil {
+		t.Fatal(err)
+	}
+	fsckOutput := func() string {
+		t.Helper()
+		c := newCLI()
+		var out strings.Builder
+		c.Fsck.out = &out
+		if err := c.fsck(t.Context(), logger); err != nil {
+			t.Fatalf("fsck: %v\n%s", err, &out)
+		}
+		return out.String()
+	}
+	if out := fsckOutput(); !strings.Contains(out, "1 objects with") {
+		t.Errorf("fsck before the gc:\n%s", out)
+	}
+	collect := newCLI()
+	var summary strings.Builder
+	collect.GC.out = &summary
+	collect.GC.RepackThreshold = 0.5
+	if err := collect.gc(t.Context(), logger); err != nil {
+		t.Fatalf("gc: %v", err)
+	}
+	if !strings.Contains(summary.String(), "deleted 0 segments (0 bytes) and 1 stray objects") {
+		t.Errorf("gc reported:\n%s", &summary)
+	}
+	if out := fsckOutput(); !strings.Contains(out, "0 objects with") {
+		t.Errorf("fsck after the gc:\n%s", out)
+	}
+	collect.GC.RepackThreshold = 2
+	if err := collect.gc(t.Context(), logger); err == nil {
+		t.Error("gc with a threshold of 2: expected an error")
 	}
 }

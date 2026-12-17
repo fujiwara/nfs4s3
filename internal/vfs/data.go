@@ -298,90 +298,105 @@ func (fs *FS) Read(ctx context.Context, cred Cred, ino, offset uint64, size int)
 	}
 	end := offset + min(uint64(size), MaxFileSize-offset)
 
-	var (
-		buffered [2][]chunk
-		n        *inode
-		extents  []*extent
-	)
-	for {
-		// Copy the buffered writes before reading the extents. A
-		// flush that completes in between then leaves the data in
-		// both, not in neither.
-		truncations := fs.truncations.Load()
-		buffered = [2][]chunk{}
-		fs.bufMu.Lock()
-		b := fs.bufs[ino]
-		fs.bufMu.Unlock()
-		if b != nil {
-			b.mu.Lock()
-			buffered = [2][]chunk{slices.Clone(b.flushing), slices.Clone(b.dirty)}
-			b.mu.Unlock()
-		}
-
-		var err error
-		var truncated bool
-		n, extents, err = func() (*inode, []*extent, error) {
-			defer fs.rlock(ino)()
-			// A truncation in between would leave buffered data
-			// from before it over extents from after it. Sizes
-			// change under the lock of the inode, so from here on
-			// the count stands still for this file.
-			if truncated = fs.truncations.Load() != truncations; truncated {
-				return nil, nil, nil
+attempts:
+	for attempt := 0; ; attempt++ {
+		var (
+			buffered [2][]chunk
+			n        *inode
+			extents  []*extent
+		)
+		for {
+			// Copy the buffered writes before reading the extents. A
+			// flush that completes in between then leaves the data in
+			// both, not in neither.
+			truncations := fs.truncations.Load()
+			buffered = [2][]chunk{}
+			fs.bufMu.Lock()
+			b := fs.bufs[ino]
+			fs.bufMu.Unlock()
+			if b != nil {
+				b.mu.Lock()
+				buffered = [2][]chunk{slices.Clone(b.flushing), slices.Clone(b.dirty)}
+				b.mu.Unlock()
 			}
-			n, err := fs.getInode(ctx, ino)
+
+			var err error
+			var truncated bool
+			n, extents, err = func() (*inode, []*extent, error) {
+				defer fs.rlock(ino)()
+				// A truncation in between would leave buffered data
+				// from before it over extents from after it. Sizes
+				// change under the lock of the inode, so from here on
+				// the count stands still for this file.
+				if truncated = fs.truncations.Load() != truncations; truncated {
+					return nil, nil, nil
+				}
+				n, err := fs.getInode(ctx, ino)
+				if err != nil {
+					return nil, nil, err
+				}
+				if err := checkFileInode(cred, n, AccessRead); err != nil {
+					return nil, nil, err
+				}
+				if offset >= n.Size {
+					return n, nil, nil
+				}
+				extents, err := fs.extentsFrom(ctx, ino, offset, min(end, n.Size))
+				return n, extents, err
+			}()
 			if err != nil {
-				return nil, nil, err
+				return nil, false, err
 			}
-			if err := checkFileInode(cred, n, AccessRead); err != nil {
-				return nil, nil, err
+			if !truncated {
+				break
 			}
-			if offset >= n.Size {
-				return n, nil, nil
-			}
-			extents, err := fs.extentsFrom(ctx, ino, offset, min(end, n.Size))
-			return n, extents, err
-		}()
-		if err != nil {
-			return nil, false, err
 		}
-		if !truncated {
-			break
-		}
-	}
 
-	fileSize := max(n.Size, chunksEnd(buffered[0]), chunksEnd(buffered[1]))
-	if offset >= fileSize {
-		return nil, true, nil
-	}
-	end = min(end, fileSize)
-	// Ranges that nothing covers are holes and read as zeros.
-	out := make([]byte, end-offset)
-	for _, e := range extents {
-		if e.Offset >= n.Size {
-			break
+		fileSize := max(n.Size, chunksEnd(buffered[0]), chunksEnd(buffered[1]))
+		if offset >= fileSize {
+			return nil, true, nil
 		}
-		from, to := max(e.Offset, offset), min(e.end(), end, n.Size)
-		if from >= to {
-			continue
+		end := min(end, fileSize)
+		// Ranges that nothing covers are holes and read as zeros.
+		out := make([]byte, end-offset)
+		for _, e := range extents {
+			if e.Offset >= n.Size {
+				break
+			}
+			from, to := max(e.Offset, offset), min(e.end(), end, n.Size)
+			if from >= to {
+				continue
+			}
+			data, err := fs.readExtent(ctx, e, from, to)
+			if errors.Is(err, objstore.ErrNotFound) && attempt < readRetries {
+				// The extents were read under the lock, the data is
+				// not. In between, the GC may have moved the data
+				// and deleted the segment, though it waits a grace
+				// time to make that rare. The extents say where the
+				// data is now.
+				continue attempts
+			}
+			if err != nil {
+				return nil, false, err
+			}
+			copy(out[from-offset:], data)
 		}
-		data, err := fs.readExtent(ctx, e, from, to)
-		if err != nil {
-			return nil, false, err
-		}
-		copy(out[from-offset:], data)
-	}
-	for _, chunks := range buffered {
-		for _, c := range chunks {
-			from, to := max(c.off, offset), min(c.end(), end)
-			if from < to {
-				copy(out[from-offset:], c.data[from-c.off:to-c.off])
+		for _, chunks := range buffered {
+			for _, c := range chunks {
+				from, to := max(c.off, offset), min(c.end(), end)
+				if from < to {
+					copy(out[from-offset:], c.data[from-c.off:to-c.off])
+				}
 			}
 		}
+		fs.noteRead(ino, offset, end, n.Size)
+		return out, end >= fileSize, nil
 	}
-	fs.noteRead(ino, offset, end, n.Size)
-	return out, end >= fileSize, nil
 }
+
+// readRetries is how often a read starts over when a segment its extents
+// name is gone.
+const readRetries = 2
 
 // readExtent returns the bytes [from, to) of the file out of an extent that
 // covers them.
@@ -471,6 +486,11 @@ func (fs *FS) Commit(ctx context.Context, ino uint64) error {
 // times of the inode. It reports whether the chunks are dealt with; if not,
 // they must stay buffered.
 func (fs *FS) flush(ctx context.Context, ino uint64, chunks []chunk, pending pendingAttr) (done bool, err error) {
+	// The GC leaves the segments of this flush alone until it is over.
+	defer fs.flights.begin()()
+	// A commit that the caller gave up on could still happen, after the
+	// flight has ended. So it is not given up on.
+	commitCtx := context.WithoutCancel(ctx)
 	var (
 		inline  []*extent
 		cuts    []byteRange
@@ -530,7 +550,7 @@ func (fs *FS) flush(ctx context.Context, ino uint64, chunks []chunk, pending pen
 		for id, bytes := range segmentBytes(added) {
 			b.Put(segmentFreeKey(id, freeID), encodeSegmentFree(bytes))
 		}
-		return true, errors.Join(err, fs.meta.Commit(ctx, &b))
+		return true, errors.Join(err, fs.meta.Commit(commitCtx, &b))
 	}
 	if err != nil {
 		return false, err
@@ -553,7 +573,7 @@ func (fs *FS) flush(ctx context.Context, ino uint64, chunks []chunk, pending pen
 		n.Mode = clearSetID(n.Mode)
 	}
 	putInode(&b, n)
-	if err := fs.meta.Commit(ctx, &b); err != nil {
+	if err := fs.meta.Commit(commitCtx, &b); err != nil {
 		return false, err
 	}
 	return true, nil

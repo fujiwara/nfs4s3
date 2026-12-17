@@ -6,11 +6,15 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 
 - **Changes to one directory are serialized on a durable commit.** Creating or removing entries in the same directory holds the directory lock until the commit is durable, about 15 ms each in local tests (a group commit does not help, because the next operation cannot start). Not measured on a real S3 yet; the design's fallback is to release the lock early and delay the reply by commit sequence number. See [ADR 0003](ADR/0003-m1-vfs.md).
 - **No cache of inodes and directory entries, no `MultiGet`.** Every operation reads with single `Get`s. With the SQLite store these are local reads; it matters for a store that reads from S3.
-- **Segments are never deleted**, including those a failed flush uploaded without referring to them (M6).
 - **Buffered writes do not spill to the local disk.** The design lets the write buffer overflow to disk; here it is bounded by `--buffer-limit` in memory, and clients are told to wait above it. See [ADR 0007](ADR/0007-m5-data-path.md).
 - **No baseline of performance and request counts.** M5 asks for one; it is to be measured on a real S3. The defaults of the segment size, the inline threshold, the group commit window and the cache sizes are guesses until then.
-- **Bytes of a segment can be unaccounted.** Flushes of several files share a segment, and each records the size of the whole segment. When the server stops between the upload and the commit of one of them, the bytes of that flush are neither referenced nor recorded as freed, so the segment never looks empty. The GC has to count the references itself (M6).
 - **A segment being uploaded exists twice in memory**, once in the write buffer and once as the body of the upload; a large flush is cut into segments of the target size, of which four upload at a time.
+- **Every run of the garbage collection reads all extents.** It counts the references itself, because the counts in the segment records can be too high after a crash. With the SQLite store these are local reads; their cost on a large file system is not measured, and it would matter for a store that reads from S3. See [ADR 0011](ADR/0011-garbage-collection.md).
+- **Repacking fetches every extent with a request of its own**, one after the other, and a run copies at most 1 GiB.
+- **The time a segment has been unreferenced is kept in memory.** After a restart the grace time starts again, so a server that restarts more often than `--gc-grace` deletes nothing. The `gc` command does not wait.
+- **Fragmented files are not rewritten.** A file of many small extents stays so until its segments become sparse enough to be repacked, and repacking keeps the extents as they are. The GC reports the largest number of extents of a file.
+- **The `gc` command stops a running server**, because it opens the file system as a server does. There is no way yet to ask a running server for a run.
+- **The check keeps every inode in memory**; see [ADR 0010](ADR/0010-fsck.md).
 
 ## NFS server
 

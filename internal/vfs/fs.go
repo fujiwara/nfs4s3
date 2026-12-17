@@ -18,6 +18,7 @@ import (
 	"github.com/fujiwara/nfs4s3/internal/blockcache"
 	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/objstore"
+	"github.com/fujiwara/nfs4s3/internal/segment"
 )
 
 const (
@@ -80,6 +81,16 @@ type Options struct {
 	// disables the background flush.
 	FlushInterval time.Duration
 
+	// GCInterval is how often the garbage collection runs in the
+	// background. Default 10 minutes; negative disables it.
+	GCInterval time.Duration
+
+	// GC configures the garbage collection in the background. The zero
+	// value takes the defaults: a grace time of an hour, a stray age of
+	// a day, a repack threshold of one half, and a limit of 1 GiB per
+	// run.
+	GC GCOptions
+
 	// DisableRootSquash keeps UID 0 and GID 0 as they are. By default
 	// they are replaced by 65534.
 	DisableRootSquash bool
@@ -119,6 +130,12 @@ func (o *Options) setDefaults() error {
 	if o.FlushInterval == 0 {
 		o.FlushInterval = 5 * time.Second
 	}
+	if o.GCInterval == 0 {
+		o.GCInterval = 10 * time.Minute
+	}
+	if o.GC == (GCOptions{}) {
+		o.GC = DefaultGCOptions()
+	}
 	if o.Now == nil {
 		o.Now = time.Now
 	}
@@ -126,6 +143,17 @@ func (o *Options) setDefaults() error {
 		o.Logger = slog.New(slog.DiscardHandler)
 	}
 	return nil
+}
+
+// DefaultGCOptions returns the settings of the garbage collection in the
+// background.
+func DefaultGCOptions() GCOptions {
+	return GCOptions{
+		Grace:           time.Hour,
+		StrayAge:        24 * time.Hour,
+		RepackThreshold: 0.5,
+		RepackLimit:     1 << 30,
+	}
 }
 
 // MkfsOptions describe the root directory of a new file system.
@@ -230,6 +258,14 @@ type FS struct {
 	ra      map[uint64]*readState
 	raSlots chan struct{}
 
+	// flights tells the GC which segments it must leave alone.
+	flights *flights
+	// gcMu serializes the runs of the GC and guards gcDead: when each
+	// unreferenced segment was first seen so.
+	gcMu    sync.Mutex
+	gcDead  map[segment.ID]time.Time
+	gcStats atomic.Pointer[GCStats]
+
 	bg   context.Context
 	stop func()
 	wg   sync.WaitGroup
@@ -271,10 +307,14 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 		flushNow: make(chan struct{}, 1),
 		ra:       make(map[uint64]*readState),
 		raSlots:  make(chan struct{}, readAheadSlots),
+		flights:  newFlights(),
 	}
 	fs.packer = newPacker(fs, opts.Uploaders, opts.GroupCommitWindow)
 	fs.bg, fs.stop = context.WithCancel(context.Background())
 	fs.wg.Go(func() { fs.flushLoop(fs.bg) })
+	if opts.GCInterval > 0 {
+		fs.wg.Go(func() { fs.gcLoop(fs.bg) })
+	}
 	return fs, nil
 }
 

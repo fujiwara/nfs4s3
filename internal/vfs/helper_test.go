@@ -86,8 +86,9 @@ func newEnvOn(t *testing.T, objs *objstore.Inject, meta metastore.Store, modify 
 	if err := Mkfs(t.Context(), meta, MkfsOptions{Mode: 0o1777}); err != nil {
 		t.Fatal(err)
 	}
-	// Root squash and the background flush are off unless a test asks.
-	env := &testEnv{t: t, objs: objs, meta: meta, opts: Options{FSID: "fs-test", DisableRootSquash: true, FlushInterval: -1}}
+	// Root squash, the background flush and the background GC are off
+	// unless a test asks.
+	env := &testEnv{t: t, objs: objs, meta: meta, opts: Options{FSID: "fs-test", DisableRootSquash: true, FlushInterval: -1, GCInterval: -1}}
 	for _, fn := range modify {
 		fn(&env.opts)
 	}

@@ -6,7 +6,7 @@ The design is described in [docs/design.md](docs/design.md) (in Japanese).
 
 ## Status
 
-Work in progress. Milestones M0 (storage foundation), M1 (VFS), M2 (minimal NFSv4.1), M3 (open state, share reservations and leases), M4 (byte-range locks, grace period and reclaim) and M5 (durability, group commit, cache, read-ahead and backpressure) of the design are implemented: the server can be mounted, clients keep their open files and locks across a restart of the server, and it rides out failures of S3. It has no garbage collection yet, and its performance on a real S3 has not been measured. Do not store data on it that you cannot lose.
+Work in progress. Milestones M0 (storage foundation), M1 (VFS), M2 (minimal NFSv4.1), M3 (open state, share reservations and leases), M4 (byte-range locks, grace period and reclaim) and M5 (durability, group commit, cache, read-ahead and backpressure) of the design are implemented: the server can be mounted, clients keep their open files and locks across a restart of the server, and it rides out failures of S3. Of M6 (operations), the consistency check and the garbage collection are implemented; metrics and the long-running test are not. Its performance on a real S3 has not been measured. Do not store data on it that you cannot lose.
 
 | Package | Contents |
 | --- | --- |
@@ -18,7 +18,7 @@ Work in progress. Milestones M0 (storage foundation), M1 (VFS), M2 (minimal NFSv
 | `internal/metastore/metastoretest` | Conformance suite and benchmark that both metadata stores run |
 | `internal/segment` | Format of the data segments: writer, range reads, checksums |
 | `internal/blockcache` | Cache of segments in blocks, in memory and on local disk |
-| `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles, and the consistency check |
+| `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles, the consistency check, and the garbage collection |
 | `internal/xdr` | XDR encoder and decoder |
 | `internal/rpc` | ONC RPC server over TCP with AUTH_SYS |
 | `internal/nfs4` | NFSv4.1 server: COMPOUND, sessions with a reply cache, attributes, and the operations without locks |
@@ -61,6 +61,16 @@ $ nfs4s3 --bucket my-bucket --fs-id fs1 fsck
 It reads a snapshot of the metadata, so it can run while a server serves the file system, and it then checks the state of the last change that was acknowledged when it started. With `--verify-data` it downloads every segment that is in use and verifies the checksums; without, it only asks S3 whether the segments exist.
 
 The report also counts what a server that stopped at a bad moment may leave behind, which is not a problem and which the garbage collection removes: files that were removed while open, bytes of segments that nothing refers to, and objects that the metadata does not know.
+
+### Garbage collection
+
+Data in S3 is never overwritten. A file that is overwritten, truncated or removed leaves bytes in its segments that nothing refers to. The server reclaims them in the background, every `--gc-interval` (default 10m):
+
+- A segment that nothing refers to is deleted, after it has been so for `--gc-grace` (default 1h).
+- A segment of which less than `--repack-threshold` (default 0.5) is still in use is rewritten: what is in use is copied into a new segment, and the old one becomes unreferenced.
+- An object that the metadata does not know, which a server leaves behind when it stops right after an upload, is deleted when it is older than `--gc-stray-age` (default 24h).
+
+`nfs4s3 gc` does the same once, without serving and without the waiting times. It opens the file system as `serve` does, so a server that serves it stops.
 
 ### Durability
 

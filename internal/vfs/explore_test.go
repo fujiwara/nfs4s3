@@ -191,6 +191,19 @@ func sCommit(p string) step {
 	}
 }
 
+// sGC runs the garbage collection without the waits that protect what it
+// cannot see, of which a scenario has none. It changes nothing a client can
+// see.
+func sGC() step {
+	return step{
+		name: "gc",
+		run: func(x *exploreRun) error {
+			_, err := x.env.fs.GC(x.t.Context(), GCOptions{RepackThreshold: 0.9})
+			return err
+		},
+	}
+}
+
 func sTruncate(p string, size int) step {
 	return step{
 		name: fmt.Sprintf("truncate %s %d", p, size),
@@ -829,6 +842,29 @@ var scenarios = []scenario{
 			{sWrite("a", 500, pattern(1000, 4), true)},
 			{sRemove("b")},
 			{sTruncate("c", 1500)},
+			{sRead("a")}, {sRead("c")},
+		},
+	},
+	{
+		// The GC repacks a segment that three files shared, deletes
+		// it, and does both again after more changes.
+		name: "garbage collection",
+		opts: func(o *Options) {
+			o.SegmentTargetSize = 1 << 20
+			o.GroupCommitWindow = 5 * time.Millisecond
+		},
+		groups: [][]step{
+			{sCreate("a")}, {sCreate("b")}, {sCreate("c")},
+			{sWrite("a", 0, pattern(3000, 1), false)},
+			{sWrite("b", 0, pattern(3000, 2), false)},
+			{sWrite("c", 0, pattern(2000, 3), false)},
+			{sCommit("a"), sCommit("b"), sCommit("c")},
+			{sRemove("b")},
+			{sWrite("a", 1000, pattern(1000, 4), true)},
+			{sGC()}, {sGC()},
+			{sWrite("c", 500, pattern(800, 5), true)},
+			{sTruncate("a", 1200)},
+			{sGC()}, {sGC()},
 			{sRead("a")}, {sRead("c")},
 		},
 	},

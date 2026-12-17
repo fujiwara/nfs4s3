@@ -36,6 +36,7 @@ type CLI struct {
 
 	Init    InitCmd    `cmd:"" help:"Create an empty file system."`
 	Serve   ServeCmd   `cmd:"" help:"Serve the file system over NFSv4.1."`
+	GC      GCCmd      `cmd:"" name:"gc" help:"Run the garbage collection once, without serving. Takes the file system over: a server that serves it stops."`
 	Fsck    FsckCmd    `cmd:"" help:"Check the consistency of the file system. Reads a snapshot, so a running server is not disturbed."`
 	Version VersionCmd `cmd:"" help:"Show the version."`
 }
@@ -60,8 +61,22 @@ type ServeCmd struct {
 	CacheDisk         Size          `help:"Disk space, below --dir, for the cache of data read from S3. 0 keeps the cache in memory only." default:"1GiB" env:"NFS4S3_CACHE_DISK"`
 	ReadAhead         Size          `help:"How far ahead of a sequential read data is fetched from S3. 0 disables it." default:"8MiB" env:"NFS4S3_READ_AHEAD"`
 
+	GCInterval      time.Duration `name:"gc-interval" help:"How often the garbage collection runs. 0 disables it." default:"10m" env:"NFS4S3_GC_INTERVAL"`
+	GCGrace         time.Duration `name:"gc-grace" help:"How long a segment that nothing refers to is kept before it is deleted." default:"1h" env:"NFS4S3_GC_GRACE"`
+	GCStrayAge      time.Duration `name:"gc-stray-age" help:"How old an object that the metadata does not know must be before it is deleted." default:"24h" env:"NFS4S3_GC_STRAY_AGE"`
+	RepackThreshold float64       `help:"Segments of which less than this share is still in use are rewritten. 0 disables rewriting." default:"0.5" env:"NFS4S3_REPACK_THRESHOLD"`
+
 	// onListen, if set, is called with the address the server listens on.
 	onListen func(net.Addr)
+}
+
+// GCCmd runs the garbage collection.
+type GCCmd struct {
+	RepackThreshold float64       `help:"Segments of which less than this share is still in use are rewritten. 0 disables rewriting." default:"0.5"`
+	StrayAge        time.Duration `help:"How old an object that the metadata does not know must be before it is deleted." default:"0s"`
+
+	// out receives the summary. Default: standard output.
+	out io.Writer
 }
 
 // FsckCmd checks a file system.
@@ -122,6 +137,8 @@ func (cli *CLI) run(ctx context.Context, command string) error {
 		return cli.serve(ctx, logger)
 	case "fsck":
 		return cli.fsck(ctx, logger)
+	case "gc":
+		return cli.gc(ctx, logger)
 	}
 	return fmt.Errorf("unknown command %q", command)
 }
@@ -224,6 +241,56 @@ func (cli *CLI) init(ctx context.Context, logger *slog.Logger) (err error) {
 	return nil
 }
 
+// gc runs the garbage collection until it finds nothing more to do. It
+// opens the file system as a server does, so no server can serve it
+// meanwhile, and nothing is being read or written: the collection does not
+// have to wait before it deletes.
+func (cli *CLI) gc(ctx context.Context, logger *slog.Logger) (err error) {
+	out := cli.GC.out
+	if out == nil {
+		out = os.Stdout
+	}
+	if cli.GC.RepackThreshold < 0 || cli.GC.RepackThreshold > 1 || cli.GC.StrayAge < 0 {
+		return errors.New("the repack threshold must be between 0 and 1, and the stray age must not be negative")
+	}
+	shutdown := context.WithoutCancel(ctx)
+	objs, meta, err := cli.openStores(ctx, logger, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = errors.Join(err, meta.Close(shutdown))
+	}()
+	fs, err := vfs.Open(ctx, meta, objs, vfs.Options{
+		FSID:          cli.FSID,
+		FlushInterval: -1,
+		GCInterval:    -1,
+		Logger:        logger,
+	})
+	if errors.Is(err, vfs.ErrNotFormatted) {
+		return fmt.Errorf("%w; create it with the init command", err)
+	}
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = errors.Join(err, fs.Close(shutdown))
+	}()
+	opts := vfs.GCOptions{RepackThreshold: cli.GC.RepackThreshold, StrayAge: cli.GC.StrayAge}
+	// A run leaves the segments it repacked for the next one to delete.
+	for range 5 {
+		stats, err := fs.GC(ctx, opts)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintln(out, stats)
+		if stats.DeletedSegments == 0 && stats.DeletedStrays == 0 && stats.RepackedSegments == 0 {
+			break
+		}
+	}
+	return nil
+}
+
 // ErrInconsistent is returned by the fsck command when it found problems.
 var ErrInconsistent = errors.New("the file system is inconsistent")
 
@@ -273,6 +340,9 @@ func (cli *CLI) fsck(ctx context.Context, logger *slog.Logger) error {
 }
 
 func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
+	if cli.Serve.GCGrace < 0 || cli.Serve.GCStrayAge < 0 || cli.Serve.RepackThreshold < 0 || cli.Serve.RepackThreshold > 1 {
+		return errors.New("the times of the garbage collection must not be negative, and the repack threshold must be between 0 and 1")
+	}
 	// Zero stands for the default.
 	if cli.Serve.LeaseTime != 0 && cli.Serve.LeaseTime < time.Second {
 		return errors.New("the lease time must be at least a second")
@@ -307,9 +377,20 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 	if readAhead <= 0 {
 		readAhead = -1
 	}
+	gcInterval := cli.Serve.GCInterval
+	if gcInterval <= 0 {
+		gcInterval = -1
+	}
 	fs, err := vfs.Open(ctx, meta, objs, vfs.Options{
 		FSID:              cli.FSID,
 		DisableRootSquash: cli.Serve.NoRootSquash,
+		GCInterval:        gcInterval,
+		GC: vfs.GCOptions{
+			Grace:           cli.Serve.GCGrace,
+			StrayAge:        cli.Serve.GCStrayAge,
+			RepackThreshold: cli.Serve.RepackThreshold,
+			RepackLimit:     vfs.DefaultGCOptions().RepackLimit,
+		},
 		FlushInterval:     flush,
 		BufferLimit:       int64(cli.Serve.BufferLimit),
 		GroupCommitWindow: cli.Serve.GroupCommitWindow,

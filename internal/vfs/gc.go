@@ -1,0 +1,567 @@
+package vfs
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/fujiwara/nfs4s3/internal/metastore"
+	"github.com/fujiwara/nfs4s3/internal/segment"
+)
+
+// GCOptions configure one run of the garbage collection.
+type GCOptions struct {
+	// Grace is how long a segment that nothing refers to is kept, so
+	// that reads that found it referenced can finish.
+	Grace time.Duration
+
+	// StrayAge is how old an object that the metadata does not know
+	// must be before it is deleted.
+	StrayAge time.Duration
+
+	// RepackThreshold is the share of referenced bytes below which a
+	// segment is rewritten. Zero or less rewrites none.
+	RepackThreshold float64
+
+	// RepackLimit bounds the bytes one run copies into new segments.
+	// Zero means no limit.
+	RepackLimit int64
+}
+
+// GCStats is what one run of the garbage collection saw and did.
+type GCStats struct {
+	// Segments counts the segments the metadata knows, and their bytes
+	// of data, before the run changed anything.
+	Segments     int
+	SegmentBytes uint64
+	LiveBytes    uint64 // referenced by extents
+	// LiveRatio counts the segments by the share of their bytes that
+	// is referenced: below 10%, below 20% and so on; the last counts
+	// those that are fully referenced.
+	LiveRatio [11]int
+
+	// What the scan of the extents saw.
+	Extents    uint64
+	MaxExtents uint64 // of one file
+
+	DeletedSegments int // unreferenced for longer than the grace time
+	DeletedBytes    uint64
+	WaitingSegments int // unreferenced, and waiting for the grace time
+
+	DeletedStrays int // objects unknown to the metadata
+	WaitingStrays int
+
+	RepackedSegments int
+	RepackedBytes    uint64 // copied into new segments
+	SkippedBytes     uint64 // copied, but changed meanwhile
+
+	// AccountedBytes are bytes that were neither referenced nor
+	// recorded as freed, and are recorded as freed now.
+	AccountedBytes uint64
+}
+
+// String summarizes the stats in one line.
+func (s GCStats) String() string {
+	return fmt.Sprintf("%d segments with %d bytes, %d referenced; deleted %d segments (%d bytes) and %d stray objects; "+
+		"%d segments and %d stray objects wait; repacked %d segments (%d bytes)",
+		s.Segments, s.SegmentBytes, s.LiveBytes, s.DeletedSegments, s.DeletedBytes, s.DeletedStrays,
+		s.WaitingSegments, s.WaitingStrays, s.RepackedSegments, s.RepackedBytes)
+}
+
+// flights tells which segments may still gain references.
+//
+// A segment is uploaded before the metadata that refers to it is committed,
+// and a segment can hold the data of several flushes, which commit one by
+// one. Until the last of them is through, the references the metadata holds
+// are not all there will be, and the GC must leave the segment alone.
+//
+// Every flush is a flight, numbered in the order they begin. A segment
+// remembers the number of the next flight when it was created: only flights
+// with a lower number can have data in it. Once all of those have ended,
+// the segment is settled.
+type flights struct {
+	mu     sync.Mutex
+	next   uint64
+	active map[uint64]struct{}
+	born   map[segment.ID]uint64
+}
+
+func newFlights() *flights {
+	return &flights{active: make(map[uint64]struct{}), born: make(map[segment.ID]uint64)}
+}
+
+// begin starts a flight and returns the function that ends it.
+func (f *flights) begin() func() {
+	f.mu.Lock()
+	seq := f.next
+	f.next++
+	f.active[seq] = struct{}{}
+	f.mu.Unlock()
+	return func() {
+		f.mu.Lock()
+		delete(f.active, seq)
+		f.mu.Unlock()
+	}
+}
+
+// created records a new segment. It must be called before the segment is
+// uploaded.
+func (f *flights) created(id segment.ID) {
+	f.mu.Lock()
+	f.born[id] = f.next
+	f.mu.Unlock()
+}
+
+// unsettled returns the segments that may still gain references.
+func (f *flights) unsettled() map[segment.ID]bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	oldest := f.next
+	for seq := range f.active {
+		oldest = min(oldest, seq)
+	}
+	out := make(map[segment.ID]bool)
+	for id, born := range f.born {
+		if oldest < born {
+			out[id] = true
+		} else {
+			delete(f.born, id)
+		}
+	}
+	return out
+}
+
+// inFlight reports whether one segment may still gain references.
+func (f *flights) inFlight(id segment.ID) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	born, ok := f.born[id]
+	if !ok {
+		return false
+	}
+	for seq := range f.active {
+		if seq < born {
+			return true
+		}
+	}
+	return false
+}
+
+// gcSegment is what a run of the GC knows about a segment.
+type gcSegment struct {
+	id    segment.ID
+	total uint64
+	live  uint64
+	freed uint64
+}
+
+func (s *gcSegment) ratio() float64 {
+	if s.total == 0 {
+		return 0
+	}
+	return float64(s.live) / float64(s.total)
+}
+
+// GC runs the garbage collection once:
+//
+//   - It deletes the segments that nothing refers to and that it has seen so
+//     for the grace time.
+//   - It deletes the objects under the segment prefix that the metadata does
+//     not know and that are older than the stray age.
+//   - It copies what is still referenced of sparsely used segments into new
+//     ones, which leaves the old ones unreferenced for a later run.
+//
+// It decides by counting the references of the extents, not by the counts
+// the segment records keep, which can be too high after a crash; it sets
+// those right on the way.
+//
+// It can run while the file system is in use. Runs do not overlap.
+func (fs *FS) GC(ctx context.Context, opts GCOptions) (GCStats, error) {
+	fs.gcMu.Lock()
+	defer fs.gcMu.Unlock()
+	stats, err := fs.gc(ctx, opts)
+	if err != nil {
+		return stats, storeError(err)
+	}
+	fs.gcStats.Store(&stats)
+	return stats, nil
+}
+
+// LastGC returns the stats of the last run that completed, if any.
+func (fs *FS) LastGC() (GCStats, bool) {
+	if s := fs.gcStats.Load(); s != nil {
+		return *s, true
+	}
+	return GCStats{}, false
+}
+
+func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
+	var stats GCStats
+
+	// The segments to judge are those that are settled now. Whatever
+	// refers to them is committed, so the scan of the extents below
+	// cannot miss a reference: references to a settled segment only go
+	// away. Segments that appear later are left to the next run.
+	unsettled := fs.flights.unsettled()
+	segments := make(map[segment.ID]*gcSegment)
+	err := fs.scan(ctx, []byte{kindSegment}, nil, func(kv metastore.KV) (bool, error) {
+		if len(kv.Key) != 17 {
+			return true, nil
+		}
+		var id segment.ID
+		copy(id[:], kv.Key[1:])
+		if len(kv.Value) != 17 || kv.Value[0] != 1 {
+			return false, fmt.Errorf("%w: record of segment %s", ErrCorrupt, id)
+		}
+		if !unsettled[id] {
+			segments[id] = &gcSegment{id: id, total: binary.BigEndian.Uint64(kv.Value[1:])}
+		}
+		return true, nil
+	})
+	if err != nil {
+		return stats, err
+	}
+
+	var curIno, curExtents uint64
+	err = fs.scan(ctx, []byte{kindExtent}, nil, func(kv metastore.KV) (bool, error) {
+		off, ok := parseExtentKey(kv.Key)
+		if !ok {
+			return false, fmt.Errorf("%w: extent key", ErrCorrupt)
+		}
+		e, err := decodeExtent(off, kv.Value)
+		if err != nil {
+			return false, err
+		}
+		stats.Extents++
+		if ino := binary.BigEndian.Uint64(kv.Key[1:]); ino != curIno {
+			curIno, curExtents = ino, 0
+		}
+		curExtents++
+		stats.MaxExtents = max(stats.MaxExtents, curExtents)
+		if !e.inline() {
+			if s := segments[e.Segment]; s != nil {
+				s.live += uint64(e.Length)
+			}
+		}
+		return true, nil
+	})
+	if err != nil {
+		return stats, err
+	}
+
+	// The freed bytes are read after the extents. A byte that was freed
+	// in between is then counted as referenced and as freed, which errs
+	// on the side of accounting for too little.
+	err = fs.scan(ctx, []byte{kindSegment}, nil, func(kv metastore.KV) (bool, error) {
+		if len(kv.Key) != 33 {
+			return true, nil
+		}
+		var id segment.ID
+		copy(id[:], kv.Key[1:17])
+		if len(kv.Value) != 9 || kv.Value[0] != 1 {
+			return false, fmt.Errorf("%w: free record of segment %s", ErrCorrupt, id)
+		}
+		if s := segments[id]; s != nil {
+			s.freed += binary.BigEndian.Uint64(kv.Value[1:])
+		}
+		return true, nil
+	})
+	if err != nil {
+		return stats, err
+	}
+
+	ordered := make([]*gcSegment, 0, len(segments))
+	for _, s := range segments {
+		ordered = append(ordered, s)
+	}
+	slices.SortFunc(ordered, func(a, b *gcSegment) int { return bytes.Compare(a.id[:], b.id[:]) })
+
+	now := fs.opts.Now()
+	var sparse []*gcSegment
+	seenDead := make(map[segment.ID]time.Time)
+	for _, s := range ordered {
+		stats.Segments++
+		stats.SegmentBytes += s.total
+		stats.LiveBytes += s.live
+		stats.LiveRatio[min(int(s.ratio()*10), 10)]++
+
+		if s.live == 0 {
+			since, ok := fs.gcDead[s.id]
+			if !ok {
+				since = now
+			}
+			if now.Sub(since) < opts.Grace {
+				seenDead[s.id] = since
+				stats.WaitingSegments++
+				continue
+			}
+			if err := fs.deleteSegment(ctx, s.id); err != nil {
+				return stats, err
+			}
+			stats.DeletedSegments++
+			stats.DeletedBytes += s.total
+			continue
+		}
+		if unaccounted := int64(s.total) - int64(s.live) - int64(s.freed); unaccounted > 0 {
+			var b metastore.Batch
+			b.Put(segmentFreeKey(s.id, segment.NewID()), encodeSegmentFree(uint64(unaccounted)))
+			if err := fs.meta.Commit(ctx, &b); err != nil {
+				return stats, err
+			}
+			stats.AccountedBytes += uint64(unaccounted)
+		}
+		if s.ratio() < opts.RepackThreshold {
+			sparse = append(sparse, s)
+		}
+	}
+	// Segments that are gone, or referenced after all, drop out here.
+	fs.gcDead = seenDead
+
+	if err := fs.deleteStrays(ctx, opts, &stats); err != nil {
+		return stats, err
+	}
+	if len(sparse) > 0 {
+		if err := fs.repack(ctx, opts, sparse, &stats); err != nil {
+			return stats, err
+		}
+	}
+	return stats, nil
+}
+
+// deleteSegment deletes a segment that nothing refers to: first the object,
+// then its records. A stop in between leaves records of a segment without
+// references, which the next run deletes again.
+func (fs *FS) deleteSegment(ctx context.Context, id segment.ID) error {
+	if err := fs.objs.Delete(ctx, segment.Key(fs.opts.FSID, id)); err != nil {
+		return err
+	}
+	var b metastore.Batch
+	err := fs.scan(ctx, segmentKey(id), nil, func(kv metastore.KV) (bool, error) {
+		b.Delete(kv.Key)
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	return fs.meta.Commit(ctx, &b)
+}
+
+// deleteStrays deletes the objects that no segment record knows: what an
+// upload leaves behind when its commit never happens.
+func (fs *FS) deleteStrays(ctx context.Context, opts GCOptions, stats *GCStats) error {
+	now := fs.opts.Now()
+	for info, err := range fs.objs.List(ctx, fs.opts.FSID+"/seg/") {
+		if err != nil {
+			return err
+		}
+		id, err := segment.ParseID(info.Key[strings.LastIndexByte(info.Key, '/')+1:])
+		if err != nil || segment.Key(fs.opts.FSID, id) != info.Key {
+			// Not ours to judge.
+			continue
+		}
+		// A segment is recorded before its flight ends, so one that
+		// is in no flight and has no record will never get one.
+		if fs.flights.inFlight(id) {
+			continue
+		}
+		v, err := fs.meta.Get(ctx, segmentKey(id))
+		if err != nil {
+			return err
+		}
+		if v != nil {
+			continue
+		}
+		// The age guards against what this process cannot know:
+		// an upload of a server that has been taken over.
+		if now.Sub(info.LastModified) < opts.StrayAge {
+			stats.WaitingStrays++
+			continue
+		}
+		if err := fs.objs.Delete(ctx, info.Key); err != nil {
+			return err
+		}
+		stats.DeletedStrays++
+	}
+	return nil
+}
+
+// repackExtent is an extent that is to move into a new segment.
+type repackExtent struct {
+	ino uint64
+	ext *extent
+}
+
+// repack copies what is still referenced of the sparse segments into new
+// segments and points the extents there.
+func (fs *FS) repack(ctx context.Context, opts GCOptions, sparse []*gcSegment, stats *GCStats) error {
+	// The emptiest first: they free the most for the least copying.
+	slices.SortStableFunc(sparse, func(a, b *gcSegment) int { return cmp.Compare(a.ratio(), b.ratio()) })
+	chosen := make(map[segment.ID][]repackExtent)
+	var budget int64
+	for _, s := range sparse {
+		if opts.RepackLimit > 0 && budget+int64(s.live) > opts.RepackLimit && len(chosen) > 0 {
+			break
+		}
+		budget += int64(s.live)
+		chosen[s.id] = nil
+	}
+	err := fs.scan(ctx, []byte{kindExtent}, nil, func(kv metastore.KV) (bool, error) {
+		off, ok := parseExtentKey(kv.Key)
+		if !ok {
+			return false, fmt.Errorf("%w: extent key", ErrCorrupt)
+		}
+		e, err := decodeExtent(off, kv.Value)
+		if err != nil {
+			return false, err
+		}
+		if e.inline() {
+			return true, nil
+		}
+		if _, ok := chosen[e.Segment]; ok {
+			chosen[e.Segment] = append(chosen[e.Segment], repackExtent{binary.BigEndian.Uint64(kv.Key[1:]), e})
+		}
+		return true, nil
+	})
+	if err != nil {
+		return err
+	}
+	for _, s := range sparse {
+		extents, ok := chosen[s.id]
+		if !ok || len(extents) == 0 {
+			continue
+		}
+		moved, skipped, err := fs.repackSegment(ctx, s.id, extents)
+		stats.RepackedBytes += moved
+		stats.SkippedBytes += skipped
+		if err != nil {
+			return err
+		}
+		stats.RepackedSegments++
+	}
+	return nil
+}
+
+// repackSegment moves the given extents of one segment into new segments.
+// It returns the bytes it moved, and the bytes it copied in vain because
+// their extents had changed by the time it came to commit.
+func (fs *FS) repackSegment(ctx context.Context, id segment.ID, extents []repackExtent) (moved, skipped uint64, err error) {
+	defer fs.flights.begin()()
+	key := segment.Key(fs.opts.FSID, id)
+	records := make([]record, len(extents))
+	for i, x := range extents {
+		e := x.ext
+		// Not through the cache: this data is on its way out.
+		data, err := segment.ReadRange(ctx, fs.objs, key, e.RecordOffset+uint64(e.Skip), uint64(e.Length))
+		if err != nil {
+			return 0, 0, err
+		}
+		if e.Skip == 0 && e.Length == e.RecordLength && segment.Checksum(data) != e.RecordChecksum {
+			return 0, 0, fmt.Errorf("%w: %s: checksum mismatch of the record at %d", segment.ErrCorrupt, key, e.RecordOffset)
+		}
+		records[i] = record{x.ino, e.Offset, data}
+	}
+	stored, err := fs.packer.pack(ctx, records)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	// One commit per file, under the lock of the file, like a flush.
+	for start := 0; start < len(extents); {
+		end := start
+		for end < len(extents) && extents[end].ino == extents[start].ino {
+			end++
+		}
+		m, s, err := fs.repackFile(ctx, id, extents[start:end], stored[start:end])
+		moved += m
+		skipped += s
+		if err != nil {
+			// The copies of the files not reached yet are never
+			// referenced. The next run accounts for them.
+			return moved, skipped, err
+		}
+		start = end
+	}
+	return moved, skipped, nil
+}
+
+func (fs *FS) repackFile(ctx context.Context, id segment.ID, extents []repackExtent, stored []packed) (moved, skipped uint64, err error) {
+	ino := extents[0].ino
+	defer fs.lock(ino)()
+	var b metastore.Batch
+	now := fs.now()
+	unused := make(map[segment.ID]uint64)
+	seen := make(map[segment.ID]bool)
+	for i, x := range extents {
+		s := stored[i]
+		if !seen[s.segment] {
+			seen[s.segment] = true
+			b.Put(segmentKey(s.segment), encodeSegmentInfo(s.total, now))
+		}
+		// The extent may have been overwritten, cut or removed since
+		// it was read. Only one that is exactly as it was moves.
+		v, err := fs.meta.Get(ctx, extentKey(ino, x.ext.Offset))
+		if err != nil {
+			return 0, 0, err
+		}
+		if !bytes.Equal(v, x.ext.encode()) {
+			unused[s.segment] += uint64(s.ref.Length)
+			skipped += uint64(s.ref.Length)
+			continue
+		}
+		b.Put(extentKey(ino, x.ext.Offset), (&extent{
+			Offset:         x.ext.Offset,
+			Length:         s.ref.Length,
+			Segment:        s.segment,
+			RecordOffset:   s.ref.SegmentOffset,
+			RecordLength:   s.ref.Length,
+			RecordChecksum: s.ref.Checksum,
+		}).encode())
+		moved += uint64(s.ref.Length)
+	}
+	freeID := segment.NewID()
+	if moved > 0 {
+		b.Put(segmentFreeKey(id, freeID), encodeSegmentFree(moved))
+	}
+	for seg, n := range unused {
+		b.Put(segmentFreeKey(seg, freeID), encodeSegmentFree(n))
+	}
+	// A commit that was given up on could still happen, after the
+	// flight has ended.
+	if err := fs.meta.Commit(context.WithoutCancel(ctx), &b); err != nil {
+		return 0, 0, err
+	}
+	return moved, skipped, nil
+}
+
+// gcLoop runs the garbage collection from time to time.
+func (fs *FS) gcLoop(ctx context.Context) {
+	ticker := time.NewTicker(fs.opts.GCInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		stats, err := fs.GC(ctx, fs.opts.GC)
+		switch {
+		case ctx.Err() != nil:
+			return
+		case errors.Is(err, metastore.ErrFenced), errors.Is(err, metastore.ErrClosed):
+			return
+		case err != nil:
+			fs.opts.Logger.Warn("garbage collection failed", "error", err)
+		default:
+			fs.opts.Logger.Info("garbage collection", "segments", stats.Segments, "bytes", stats.SegmentBytes,
+				"live_bytes", stats.LiveBytes, "deleted_segments", stats.DeletedSegments, "deleted_bytes", stats.DeletedBytes,
+				"deleted_strays", stats.DeletedStrays, "repacked_segments", stats.RepackedSegments, "repacked_bytes", stats.RepackedBytes)
+		}
+	}
+}

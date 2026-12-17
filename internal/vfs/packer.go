@@ -180,6 +180,9 @@ func (p *packer) upload(batch []*packItem) {
 		if err != nil {
 			return err
 		}
+		// From here on the GC must not judge the segment by the
+		// references it finds.
+		p.fs.flights.created(w.ID())
 		var total uint64
 		for i, it := range batch {
 			ref, err := w.Append(it.ino, it.off, it.data)
