@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/fujiwara/nfs4s3/internal/metastore"
+	"github.com/fujiwara/nfs4s3/internal/metastore/memstore"
 	"github.com/fujiwara/nfs4s3/internal/metastore/sqlitestore"
 	"github.com/fujiwara/nfs4s3/internal/objstore"
 	"github.com/fujiwara/nfs4s3/internal/segment"
@@ -44,29 +45,30 @@ type testEnv struct {
 	t    *testing.T
 	objs *objstore.Inject
 	meta metastore.Store
+	// disk is what the metadata store persists, when it is in memory.
+	disk *memstore.Disk
 	fs   *FS
 	opts Options
 }
 
+// newEnv returns a file system whose metadata is in memory, which makes a
+// commit as fast as a map write.
 func newEnv(t *testing.T, modify ...func(*Options)) *testEnv {
 	t.Helper()
-	objs := objstore.NewInject(objstore.NewMemory())
-	return newEnvOn(t, objs, objs.Store, modify...)
+	disk := memstore.NewDisk()
+	env := newEnvOn(t, objstore.NewInject(objstore.NewMemory()), memstore.Open(disk), modify...)
+	env.disk = disk
+	return env
 }
 
-// newFaultyEnv is like newEnv, except that the metadata store goes through
-// the same wrapper as the data, so that injected failures hit it too.
+// newFaultyEnv is like newEnv, except that the metadata is in the real
+// store, which goes through the same wrapper as the data, so that injected
+// failures hit it too.
 func newFaultyEnv(t *testing.T, modify ...func(*Options)) *testEnv {
 	t.Helper()
 	objs := objstore.NewInject(objstore.NewMemory())
-	return newEnvOn(t, objs, objs, modify...)
-}
-
-func newEnvOn(t *testing.T, objs *objstore.Inject, metaObjs objstore.Store, modify ...func(*Options)) *testEnv {
-	t.Helper()
-	ctx := t.Context()
-	meta, err := sqlitestore.Open(ctx, sqlitestore.Options{
-		ObjectStore:        metaObjs,
+	meta, err := sqlitestore.Open(t.Context(), sqlitestore.Options{
+		ObjectStore:        objs,
 		Prefix:             "fs-test/meta",
 		Dir:                t.TempDir(),
 		FenceCheckInterval: -1,
@@ -76,9 +78,14 @@ func newEnvOn(t *testing.T, objs *objstore.Inject, metaObjs objstore.Store, modi
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = meta.Close(context.Background()) })
+	return newEnvOn(t, objs, meta, modify...)
+}
+
+func newEnvOn(t *testing.T, objs *objstore.Inject, meta metastore.Store, modify ...func(*Options)) *testEnv {
+	t.Helper()
 	// The root is world-writable and sticky, like /tmp, so that the test
 	// users can work in it.
-	if err := Mkfs(ctx, meta, MkfsOptions{Mode: 0o1777}); err != nil {
+	if err := Mkfs(t.Context(), meta, MkfsOptions{Mode: 0o1777}); err != nil {
 		t.Fatal(err)
 	}
 	// Root squash and the background flush are off unless a test asks.
@@ -109,12 +116,17 @@ func (e *testEnv) reopen() {
 	e.open()
 }
 
-// crash opens the file system again without flushing the old instance.
+// crash opens the file system again without flushing the old instance, as
+// a new process does after the old one died.
 func (e *testEnv) crash() {
 	e.t.Helper()
 	e.fs.stop()
 	e.fs.wg.Wait()
 	e.fs.packer.close()
+	if e.disk != nil {
+		// Whatever the old instance still tries to commit is refused.
+		e.meta = memstore.Open(e.disk)
+	}
 	e.open()
 }
 
@@ -239,6 +251,15 @@ func (e *testEnv) scanAll(prefix []byte) []metastore.KV {
 // references any more.
 func (e *testEnv) checkInvariants() {
 	e.t.Helper()
+	e.checkStore(true)
+}
+
+// checkStore is checkInvariants, except that with strict false a segment
+// may hold bytes that are neither referenced nor recorded as freed. A crash
+// between the upload of a segment and the commits that refer to it leaves
+// such bytes.
+func (e *testEnv) checkStore(strict bool) {
+	e.t.Helper()
 	live := make(map[segment.ID]uint64)
 	var prevIno, prevEnd uint64
 	sizes := make(map[uint64]uint64)
@@ -294,7 +315,7 @@ func (e *testEnv) checkInvariants() {
 		_ = n
 	}
 	for id, n := range total {
-		if live[id]+freed[id] != n {
+		if live[id]+freed[id] > n || strict && live[id]+freed[id] != n {
 			e.t.Errorf("segment %s: %d live + %d freed bytes, want %d in total", id, live[id], freed[id], n)
 		}
 	}
@@ -328,17 +349,7 @@ func wantContent(t *testing.T, got, want []byte) {
 // newEnvUnformatted returns a metadata store without a file system.
 func newEnvUnformatted(t *testing.T) metastore.Store {
 	t.Helper()
-	meta, err := sqlitestore.Open(t.Context(), sqlitestore.Options{
-		ObjectStore:        objstore.NewMemory(),
-		Prefix:             "fs-empty/meta",
-		Dir:                t.TempDir(),
-		FenceCheckInterval: -1,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = meta.Close(context.Background()) })
-	return meta
+	return memstore.Open(memstore.NewDisk())
 }
 
 // The helpers below call the operations and drop the change information.

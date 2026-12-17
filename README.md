@@ -14,6 +14,7 @@ Work in progress. Milestones M0 (storage foundation), M1 (VFS), M2 (minimal NFSv
 | `internal/metastore` | Interface of the metadata store: `Get`, `MultiGet`, `Scan`, `Commit`, `Close`, and the `ErrFenced` error |
 | `internal/metastore/sqlitestore` | Metadata store on SQLite, replicated by [Litestream](https://litestream.io/) embedded as a library. Pure Go |
 | `internal/metastore/slatedbstore` | Metadata store on [SlateDB](https://slatedb.io/). Needs cgo and a shared library, so it is only built with the `slatedb` build tag |
+| `internal/metastore/memstore` | Metadata store in memory, for tests |
 | `internal/metastore/metastoretest` | Conformance suite and benchmark that both metadata stores run |
 | `internal/segment` | Format of the data segments: writer, range reads, checksums |
 | `internal/blockcache` | Cache of segments in blocks, in memory and on local disk |
@@ -87,6 +88,12 @@ $ make test-pjdfstest     # run pjdfstest (POSIX semantics) on a mount in the Li
 `make test-pynfs` builds [pynfs](https://git.linux-nfs.org/?p=cdmackay/pynfs.git) in a container and runs its NFSv4.1 tests, including those that restart the server. The tests that are expected to fail, with the reasons, are in `scripts/pynfs/expected-failures.txt`; the run fails if any other test fails. Arguments for pynfs go in `PYNFS_ARGS`, for example `make test-pynfs PYNFS_ARGS="open sequence"`.
 
 `make test` includes a test that kills a server process while clients write to it and checks, after each restart, that everything the clients were promised is there; and tests that make requests to the object store fail at random.
+
+It also runs scripted scenarios with a crash, and with a failure of S3, at every request the scenario makes (`TestExplore` in `internal/vfs`; see [ADR 0008](docs/ADR/0008-crash-point-exploration.md)). A failure names its point, which can be run alone:
+
+```console
+$ NFS4S3_EXPLORE_POINT="crash after request 3" go test -run TestExplore/file -v ./internal/vfs/
+```
 
 Tests that need S3 run against an S3 compatible server:
 
