@@ -146,6 +146,7 @@ $ make test-linux-client  # mount the server from a Linux VM and run git on it
 $ make test-pynfs         # run the pynfs NFSv4.1 protocol tests against the server
 $ make test-pjdfstest     # run pjdfstest (POSIX semantics) on a mount in the Linux VM
 $ make test-soak          # the long-running test, SOAK_SECONDS (default 600) for each of its two parts
+$ make test-tla           # model-check the TLA+ specifications in tla/ (needs Java)
 ```
 
 `make test-slatedb` and `make bench` first build the `slatedb_uniffi` shared library from the SlateDB sources into `lib/`, at the version `go.mod` requires. This needs `git` and `rustup`, and takes a few minutes the first time.
@@ -167,6 +168,8 @@ The tests with a real client start their own S3 server in a container. With `S3_
 `make test` includes a test that kills a server process while clients write to it and checks, after each restart, that everything the clients were promised is there; and tests that make requests to the object store fail at random.
 
 Failures are also injected below the AWS SDK, into the HTTP requests of the S3 client ([`github.com/fujiwara/s3fault`](https://github.com/fujiwara/s3fault)), to check what the SDK's retries absorb and what they must not do, and through a proxy in front of the S3 server, to check what the commands as a whole make of an S3 that fails; see [ADR 0009](docs/ADR/0009-s3-transport-faults.md).
+
+What happens to a request that a client sends again after a restart is also a model in TLA+, which TLC checks over every order of the steps; see [tla/](tla/README.md).
 
 It also runs scripted scenarios with a crash, and with a failure of S3, at every request the scenario makes (`TestExplore` in `internal/vfs`; see [ADR 0008](docs/ADR/0008-crash-point-exploration.md)). A failure names its point, which can be run alone:
 

@@ -1,4 +1,4 @@
-.PHONY: clean test test-slatedb test-linux-client test-pjdfstest test-pynfs test-soak bench install dist
+.PHONY: clean test test-slatedb test-linux-client test-pjdfstest test-pynfs test-soak test-tla bench install dist
 
 # The SlateDB metadata store links against a shared library through cgo.
 SLATEDB_ENV = CGO_ENABLED=1 CGO_LDFLAGS="-L$(CURDIR)/lib" LD_LIBRARY_PATH="$(CURDIR)/lib" DYLD_LIBRARY_PATH="$(CURDIR)/lib"
@@ -49,6 +49,10 @@ test-soak:
 		SERVE_ARGS="--lease-time 15s --flush-interval 2s --segment-size 4MiB --gc-interval 15s --gc-grace 20s --gc-stray-age 30s" \
 		S3FAULT_ARGS="$(SOAK_S3FAULT_ARGS)" \
 		scripts/linux-client-test.sh
+
+# Model-checks the TLA+ specifications in tla/. Needs Java.
+test-tla:
+	tla/check.sh
 
 # Runs the pynfs protocol tests against the server. Needs docker.
 test-pynfs:
