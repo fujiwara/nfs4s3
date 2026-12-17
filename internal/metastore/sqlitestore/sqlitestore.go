@@ -67,6 +67,11 @@ type Options struct {
 	// replica. The zero value uses the defaults.
 	Compaction Compaction
 
+	// OnCommit, if set, is called after every group of batches has
+	// reached the object store, with the number of batches and the time
+	// from the first of them being taken up until then.
+	OnCommit func(batches int, d time.Duration)
+
 	// OnFenced, if set, is called once, on a goroutine of its own, when
 	// the store finds that another writer has taken over. From then on
 	// every operation fails with ErrFenced.
@@ -159,6 +164,13 @@ type Store struct {
 	window   time.Duration
 	retry    time.Duration
 
+	onCommit func(batches int, d time.Duration)
+	// What Stats reports.
+	commits, batches, syncRetries atomic.Uint64
+	// pendingSince is when the group that is being committed was taken
+	// up, in Unix nanoseconds, or zero while there is none.
+	pendingSince atomic.Int64
+
 	// closing is closed when Close begins. It ends the wait of commits
 	// that cannot reach the object store.
 	closing   chan struct{}
@@ -213,6 +225,7 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 		closing:     make(chan struct{}),
 		window:      opts.GroupCommitWindow,
 		retry:       opts.RetryInterval,
+		onCommit:    opts.OnCommit,
 	}
 	if s.retry <= 0 {
 		s.retry = defaultRetryInterval
@@ -618,7 +631,46 @@ func (s *Store) collect(group []*commitRequest) []*commitRequest {
 	return group
 }
 
-func (s *Store) commitGroup(group []*commitRequest) error {
+// Stats describes the commits of a store.
+type Stats struct {
+	// Commits counts the groups of batches that reached the object
+	// store, and Batches the batches in them.
+	Commits, Batches uint64
+	// SyncRetries counts the uploads that failed and were tried again.
+	SyncRetries uint64
+	// PendingSince is when the commit in progress began, or zero when
+	// none is. A commit that has been pending for long means that the
+	// object store cannot be reached, and that everything that changes
+	// the file system waits.
+	PendingSince time.Time
+}
+
+// Stats returns the counts of the store.
+func (s *Store) Stats() Stats {
+	st := Stats{
+		Commits:     s.commits.Load(),
+		Batches:     s.batches.Load(),
+		SyncRetries: s.syncRetries.Load(),
+	}
+	if ns := s.pendingSince.Load(); ns != 0 {
+		st.PendingSince = time.Unix(0, ns)
+	}
+	return st
+}
+
+func (s *Store) commitGroup(group []*commitRequest) (err error) {
+	start := time.Now()
+	s.pendingSince.Store(start.UnixNano())
+	defer func() {
+		s.pendingSince.Store(0)
+		if err == nil {
+			s.commits.Add(1)
+			s.batches.Add(uint64(len(group)))
+			if s.onCommit != nil {
+				s.onCommit(len(group), time.Since(start))
+			}
+		}
+	}()
 	if s.fenced.Load() {
 		return metastore.ErrFenced
 	}
@@ -664,6 +716,7 @@ func (s *Store) syncUntilDone(ctx context.Context) error {
 		if err == nil || errors.Is(err, metastore.ErrFenced) {
 			return err
 		}
+		s.syncRetries.Add(1)
 		s.logger.Warn("failed to persist a commit, retrying", "error", err, "wait", wait)
 		select {
 		case <-s.closing:

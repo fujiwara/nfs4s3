@@ -13,7 +13,6 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 - **Repacking fetches every extent with a request of its own**, one after the other, and a run copies at most 1 GiB.
 - **The time a segment has been unreferenced is kept in memory.** After a restart the grace time starts again, so a server that restarts more often than `--gc-grace` deletes nothing. The `gc` command does not wait.
 - **Fragmented files are not rewritten.** A file of many small extents stays so until its segments become sparse enough to be repacked, and repacking keeps the extents as they are. The GC reports the largest number of extents of a file.
-- **The `gc` command stops a running server**, because it opens the file system as a server does. There is no way yet to ask a running server for a run.
 - **The check keeps every inode in memory**; see [ADR 0010](ADR/0010-fsck.md).
 
 ## NFS server
@@ -31,9 +30,17 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 
 - **Request volume of background compaction is not measured.** See [ADR 0002](ADR/0002-sqlite-fencing-and-compaction.md).
 - **Start-up cost grows with the database**: every start restores the whole database and uploads a new snapshot. Not measured yet.
-- **A commit waits for S3 without limit.** While S3 cannot be reached, changes of metadata, and everything that needs the locks they hold, wait. That is intended (see [ADR 0007](ADR/0007-m5-data-path.md)), but nothing reports it except the log; a metric and a health check belong to M6.
+- **A commit waits for S3 without limit.** While S3 cannot be reached, changes of metadata, and everything that needs the locks they hold, wait. That is intended (see [ADR 0007](ADR/0007-m5-data-path.md)). The metric `nfs4s3_meta_commit_pending_seconds` and `/healthz` report it; nothing else is done about it.
 - **LTX files are buffered in memory** by the replica client before upload.
 - **The SlateDB store is not tested in CI** and may drift from the interface.
+
+## Monitoring
+
+- **The admin endpoint has no authentication and no TLS.** Anyone who reaches it can read the metrics and start a run of the garbage collection. It is off unless `--admin-listen` is given.
+- **NFS statuses are numbers in the metrics** (`status="10008"`), not names.
+- **The sizes of READ and WRITE cannot be configured**, though the design lists them; they are 1 MiB.
+- **Metrics about segments and extents are as old as the last run of the garbage collection**, and missing until the first one.
+- **The object store metrics count what the server asks for**, not HTTP requests: retries inside the SDK and the parts of a multipart upload are not visible in them.
 
 ## Object store
 

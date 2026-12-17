@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fujiwara/nfs4s3/internal/metastore"
@@ -187,11 +188,72 @@ func (fs *FS) GC(ctx context.Context, opts GCOptions) (GCStats, error) {
 	fs.gcMu.Lock()
 	defer fs.gcMu.Unlock()
 	stats, err := fs.gc(ctx, opts)
+	// What a run did before it failed is done all the same.
+	fs.gcTotals.deletedSegments.Add(uint64(stats.DeletedSegments))
+	fs.gcTotals.deletedBytes.Add(stats.DeletedBytes)
+	fs.gcTotals.deletedStrays.Add(uint64(stats.DeletedStrays))
+	fs.gcTotals.repackedSegments.Add(uint64(stats.RepackedSegments))
+	fs.gcTotals.repackedBytes.Add(stats.RepackedBytes)
 	if err != nil {
+		fs.gcTotals.failures.Add(1)
 		return stats, storeError(err)
 	}
+	fs.gcTotals.runs.Add(1)
+	fs.gcTotals.lastRun.Store(time.Now().UnixNano())
 	fs.gcStats.Store(&stats)
 	return stats, nil
+}
+
+// gcTotals adds up what the runs of the GC did.
+type gcTotals struct {
+	runs, failures                  atomic.Uint64
+	deletedSegments, deletedBytes   atomic.Uint64
+	deletedStrays                   atomic.Uint64
+	repackedSegments, repackedBytes atomic.Uint64
+	lastRun                         atomic.Int64
+}
+
+// Stats is the state of the data path and the totals of the garbage
+// collection since the file system was opened.
+type Stats struct {
+	// BufferedBytes is the written data that is not persisted yet, and
+	// BufferLimit the most there may be.
+	BufferedBytes int64
+	BufferLimit   int64
+	// RefusedWrites counts the writes that were refused because the
+	// buffer was full.
+	RefusedWrites uint64
+
+	GCRuns, GCFailures uint64
+	// GCLastRun is when the last run completed, or zero.
+	GCLastRun time.Time
+	// GCLast is what the last completed run saw.
+	GCLast GCStats
+
+	DeletedSegments, DeletedBytes   uint64
+	DeletedStrays                   uint64
+	RepackedSegments, RepackedBytes uint64
+}
+
+// Stats returns the counts of the file system.
+func (fs *FS) Stats() Stats {
+	st := Stats{
+		BufferedBytes:    fs.buffered.Load(),
+		BufferLimit:      fs.opts.BufferLimit,
+		RefusedWrites:    fs.refusedWrites.Load(),
+		GCRuns:           fs.gcTotals.runs.Load(),
+		GCFailures:       fs.gcTotals.failures.Load(),
+		DeletedSegments:  fs.gcTotals.deletedSegments.Load(),
+		DeletedBytes:     fs.gcTotals.deletedBytes.Load(),
+		DeletedStrays:    fs.gcTotals.deletedStrays.Load(),
+		RepackedSegments: fs.gcTotals.repackedSegments.Load(),
+		RepackedBytes:    fs.gcTotals.repackedBytes.Load(),
+	}
+	if ns := fs.gcTotals.lastRun.Load(); ns != 0 {
+		st.GCLastRun = time.Unix(0, ns)
+	}
+	st.GCLast, _ = fs.LastGC()
+	return st
 }
 
 // LastGC returns the stats of the last run that completed, if any.

@@ -262,9 +262,13 @@ type FS struct {
 	flights *flights
 	// gcMu serializes the runs of the GC and guards gcDead: when each
 	// unreferenced segment was first seen so.
-	gcMu    sync.Mutex
-	gcDead  map[segment.ID]time.Time
-	gcStats atomic.Pointer[GCStats]
+	gcMu     sync.Mutex
+	gcDead   map[segment.ID]time.Time
+	gcStats  atomic.Pointer[GCStats]
+	gcTotals gcTotals
+
+	// refusedWrites counts the writes that found the buffer full.
+	refusedWrites atomic.Uint64
 
 	bg   context.Context
 	stop func()

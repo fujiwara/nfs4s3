@@ -223,6 +223,7 @@ func (fs *FS) Write(ctx context.Context, cred Cred, ino, offset uint64, data []b
 		// send it. Clients keep what they wrote until it is committed,
 		// so they can wait and send it again.
 		fs.wakeFlush()
+		fs.refusedWrites.Add(1)
 		return ErrBusy
 	}
 

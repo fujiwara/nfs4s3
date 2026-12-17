@@ -66,8 +66,15 @@ type ServeCmd struct {
 	GCStrayAge      time.Duration `name:"gc-stray-age" help:"How old an object that the metadata does not know must be before it is deleted." default:"24h" env:"NFS4S3_GC_STRAY_AGE"`
 	RepackThreshold float64       `help:"Segments of which less than this share is still in use are rewritten. 0 disables rewriting." default:"0.5" env:"NFS4S3_REPACK_THRESHOLD"`
 
+	AdminListen     string        `help:"Address for the HTTP endpoint with /metrics (Prometheus), /healthz, and POST /gc. Not served when empty. It has no authentication: keep it off public networks." env:"NFS4S3_ADMIN_LISTEN"`
+	HealthStall     time.Duration `help:"How long a change may wait for S3 before /healthz reports the server as unhealthy." default:"30s" env:"NFS4S3_HEALTH_STALL"`
+	SegmentSize     Size          `help:"Size at which a segment, the unit of upload of file data, is closed." default:"32MiB" env:"NFS4S3_SEGMENT_SIZE"`
+	InlineThreshold Size          `help:"Writes up to this size are stored with the metadata instead of in a segment." default:"4KiB" env:"NFS4S3_INLINE_THRESHOLD"`
+
 	// onListen, if set, is called with the address the server listens on.
-	onListen func(net.Addr)
+	// onAdminListen is the same for the admin endpoint.
+	onAdminListen func(net.Addr)
+	onListen      func(net.Addr)
 }
 
 // GCCmd runs the garbage collection.
@@ -146,13 +153,19 @@ func (cli *CLI) run(ctx context.Context, command string) error {
 // openStores opens the object store and the metadata store of the file
 // system. Opening the metadata store takes it over from any other process
 // that has it open.
-func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced func()) (objstore.Store, metastore.Store, error) {
+func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced func(), m *metrics) (objstore.Store, *sqlitestore.Store, error) {
 	if cli.Serve.GroupCommitWindow < 0 {
 		return nil, nil, errors.New("the group commit window must not be negative")
 	}
-	objs, err := cli.openObjects(ctx)
+	s3, err := cli.openObjects(ctx)
 	if err != nil {
 		return nil, nil, err
+	}
+	var objs objstore.Store = s3
+	var onCommit func(int, time.Duration)
+	if m != nil {
+		objs = objstore.NewObserved(s3, m.observeS3)
+		onCommit = m.observeCommit
 	}
 	dir, err := cli.localDir()
 	if err != nil {
@@ -169,6 +182,7 @@ func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced fu
 		Prefix:      cli.FSID + "/meta",
 		Dir:         dir,
 		OnFenced:    onFenced,
+		OnCommit:    onCommit,
 		Logger:      logger,
 
 		GroupCommitWindow: cli.Serve.GroupCommitWindow,
@@ -179,7 +193,7 @@ func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced fu
 	return objs, meta, nil
 }
 
-func (cli *CLI) openObjects(ctx context.Context) (objstore.Store, error) {
+func (cli *CLI) openObjects(ctx context.Context) (*objstore.S3, error) {
 	return objstore.NewS3(ctx, objstore.S3Config{
 		Bucket:       cli.Bucket,
 		Region:       cli.Region,
@@ -227,7 +241,7 @@ func (cli *CLI) init(ctx context.Context, logger *slog.Logger) (err error) {
 	if err != nil || mode > 0o7777 {
 		return fmt.Errorf("invalid --root-mode %q", cli.Init.RootMode)
 	}
-	_, meta, err := cli.openStores(ctx, logger, nil)
+	_, meta, err := cli.openStores(ctx, logger, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -254,7 +268,7 @@ func (cli *CLI) gc(ctx context.Context, logger *slog.Logger) (err error) {
 		return errors.New("the repack threshold must be between 0 and 1, and the stray age must not be negative")
 	}
 	shutdown := context.WithoutCancel(ctx)
-	objs, meta, err := cli.openStores(ctx, logger, nil)
+	objs, meta, err := cli.openStores(ctx, logger, nil, nil)
 	if err != nil {
 		return err
 	}
@@ -355,7 +369,11 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 	// A server that lost the file system to another one can only stop.
 	// The metadata store notices even when no request is being served.
 	fenced := func() { cancel(metastore.ErrFenced) }
-	objs, meta, err := cli.openStores(ctx, logger, fenced)
+	var m *metrics
+	if cli.Serve.AdminListen != "" {
+		m = newMetrics()
+	}
+	objs, meta, err := cli.openStores(ctx, logger, fenced, m)
 	if err != nil {
 		return err
 	}
@@ -381,16 +399,19 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 	if gcInterval <= 0 {
 		gcInterval = -1
 	}
+	gcOpts := vfs.GCOptions{
+		Grace:           cli.Serve.GCGrace,
+		StrayAge:        cli.Serve.GCStrayAge,
+		RepackThreshold: cli.Serve.RepackThreshold,
+		RepackLimit:     vfs.DefaultGCOptions().RepackLimit,
+	}
 	fs, err := vfs.Open(ctx, meta, objs, vfs.Options{
 		FSID:              cli.FSID,
 		DisableRootSquash: cli.Serve.NoRootSquash,
 		GCInterval:        gcInterval,
-		GC: vfs.GCOptions{
-			Grace:           cli.Serve.GCGrace,
-			StrayAge:        cli.Serve.GCStrayAge,
-			RepackThreshold: cli.Serve.RepackThreshold,
-			RepackLimit:     vfs.DefaultGCOptions().RepackLimit,
-		},
+		SegmentTargetSize: int64(cli.Serve.SegmentSize),
+		InlineThreshold:   int(cli.Serve.InlineThreshold),
+		GC:                gcOpts,
 		FlushInterval:     flush,
 		BufferLimit:       int64(cli.Serve.BufferLimit),
 		GroupCommitWindow: cli.Serve.GroupCommitWindow,
@@ -411,11 +432,40 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 		}
 	}()
 
-	srv := nfs4.NewServer(fs, nfs4.Config{
+	cfg := nfs4.Config{
 		LeaseTime: cli.Serve.LeaseTime,
 		Logger:    logger,
 		OnFenced:  func(error) { fenced() },
-	})
+	}
+	if m != nil {
+		cfg.Observe = m.observeNFS
+	}
+	srv := nfs4.NewServer(fs, cfg)
+	if m != nil {
+		m.watch(fs, srv, meta, cache)
+		al, err := net.Listen("tcp", cli.Serve.AdminListen)
+		if err != nil {
+			return err
+		}
+		a := &admin{
+			metrics: m,
+			pending: func() time.Time { return meta.Stats().PendingSince },
+			stall:   cli.Serve.HealthStall,
+			gc:      func(ctx context.Context) (vfs.GCStats, error) { return fs.GC(ctx, gcOpts) },
+		}
+		adminDone := make(chan error, 1)
+		go func() { adminDone <- a.serve(ctx, al) }()
+		defer func() {
+			cancel(nil)
+			if aerr := <-adminDone; aerr != nil {
+				err = errors.Join(err, fmt.Errorf("admin endpoint: %w", aerr))
+			}
+		}()
+		logger.Info("serving the admin endpoint", "listen", al.Addr().String())
+		if cli.Serve.onAdminListen != nil {
+			cli.Serve.onAdminListen(al.Addr())
+		}
+	}
 	l, err := net.Listen("tcp", cli.Serve.Listen)
 	if err != nil {
 		return err

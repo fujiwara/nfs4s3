@@ -32,6 +32,9 @@ type Config struct {
 	// OnFenced, if set, is called once when the metadata store reports
 	// that another server has taken over the file system.
 	OnFenced func(error)
+	// Observe, if set, is called for every operation of every COMPOUND
+	// with its name, its status and the time it took.
+	Observe func(op string, status uint32, d time.Duration)
 	// Logger receives errors, and at the debug level every operation.
 	Logger *slog.Logger
 	// Now is the clock. Default time.Now.
@@ -107,6 +110,30 @@ func NewServer(fs *vfs.FS, cfg Config) *Server {
 	// crypto/rand.Read never fails.
 	_, _ = rand.Read(s.writeVerifier[:])
 	return s
+}
+
+// Stats is the state the server holds for its clients.
+type Stats struct {
+	Clients  int // with a confirmed client ID
+	Sessions int
+	Opens    int
+	Locks    int // lock owners with locks on a file, not ranges
+	// Grace is whether the server is in its grace period.
+	Grace bool
+}
+
+// Stats returns the counts of the state table.
+func (s *Server) Stats() Stats {
+	t := s.state
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return Stats{
+		Clients:  len(t.confirmed),
+		Sessions: len(t.sessions),
+		Opens:    len(t.opens),
+		Locks:    len(t.locks),
+		Grace:    t.grace,
+	}
 }
 
 // unlockState gives up the lock of the state table, and then tells the VFS
@@ -376,6 +403,7 @@ func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.Acce
 		e.Uint32(resultOp)
 		statusAt := e.Len()
 		e.Uint32(OK)
+		started := time.Now()
 		switch {
 		case resultOp == opIllegal:
 			status = ErrOpIllegal
@@ -413,6 +441,13 @@ func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.Acce
 			e.SetUint32(statusAt, status)
 		}
 		done++
+		if s.cfg.Observe != nil {
+			name := opNames[resultOp]
+			if name == "" {
+				name = "UNKNOWN"
+			}
+			s.cfg.Observe(name, status, time.Since(started))
+		}
 		if s.log.Enabled(ctx, slog.LevelDebug) {
 			name := opNames[resultOp]
 			if name == "" {

@@ -6,7 +6,7 @@ The design is described in [docs/design.md](docs/design.md) (in Japanese).
 
 ## Status
 
-Work in progress. Milestones M0 (storage foundation), M1 (VFS), M2 (minimal NFSv4.1), M3 (open state, share reservations and leases), M4 (byte-range locks, grace period and reclaim) and M5 (durability, group commit, cache, read-ahead and backpressure) of the design are implemented: the server can be mounted, clients keep their open files and locks across a restart of the server, and it rides out failures of S3. Of M6 (operations), the consistency check and the garbage collection are implemented; metrics and the long-running test are not. Its performance on a real S3 has not been measured. Do not store data on it that you cannot lose.
+Work in progress. Milestones M0 (storage foundation), M1 (VFS), M2 (minimal NFSv4.1), M3 (open state, share reservations and leases), M4 (byte-range locks, grace period and reclaim) and M5 (durability, group commit, cache, read-ahead and backpressure) of the design are implemented: the server can be mounted, clients keep their open files and locks across a restart of the server, and it rides out failures of S3. Of M6 (operations), the consistency check, the garbage collection and the metrics are implemented; the long-running test is not. Its performance on a real S3 has not been measured. Do not store data on it that you cannot lose.
 
 | Package | Contents |
 | --- | --- |
@@ -70,7 +70,35 @@ Data in S3 is never overwritten. A file that is overwritten, truncated or remove
 - A segment of which less than `--repack-threshold` (default 0.5) is still in use is rewritten: what is in use is copied into a new segment, and the old one becomes unreferenced.
 - An object that the metadata does not know, which a server leaves behind when it stops right after an upload, is deleted when it is older than `--gc-stray-age` (default 24h).
 
-`nfs4s3 gc` does the same once, without serving and without the waiting times. It opens the file system as `serve` does, so a server that serves it stops.
+`nfs4s3 gc` does the same once, without serving and without the waiting times. It opens the file system as `serve` does, so a server that serves it stops. To have a running server collect now, send `POST /gc` to its admin endpoint.
+
+### Monitoring
+
+With `--admin-listen 127.0.0.1:9090`, `serve` answers HTTP on that address:
+
+| Path | |
+| --- | --- |
+| `GET /metrics` | Metrics in the Prometheus format |
+| `GET /healthz` | `200` while the server can persist changes; `503` when a change has been waiting for S3 for longer than `--health-stall` (default 30s) |
+| `POST /gc` | Runs the garbage collection now and answers with its summary |
+
+The endpoint has no authentication. Keep it on an address that only the monitoring can reach.
+
+The metrics, all prefixed `nfs4s3_`:
+
+| Metric | |
+| --- | --- |
+| `nfs_operations_total{op,status}`, `nfs_operation_duration_seconds{op}` | NFSv4.1 operations. `status` is the number of the NFS status: `0` is success, `10008` (`NFS4ERR_DELAY`) is what clients get while S3 fails or the write buffer is full |
+| `nfs_clients`, `nfs_sessions`, `nfs_opens`, `nfs_locks`, `nfs_grace` | State held for clients, and whether the grace period after a start is on |
+| `s3_requests_total{op,result}`, `s3_request_duration_seconds{op}` | Requests to S3, which is what S3 bills |
+| `meta_commits_total`, `meta_batches_total`, `meta_commit_duration_seconds`, `meta_sync_retries_total` | Uploads of metadata. Batches per commit is how many changes share one upload |
+| `meta_commit_pending_seconds` | How long the change in progress has been waiting for S3. While it grows, nothing can change the file system |
+| `write_buffer_bytes`, `write_buffer_limit_bytes`, `write_refused_total` | Written data not uploaded yet, and writes that clients had to repeat because the buffer was full |
+| `cache_blocks_total{source}` | Blocks read from the cache in memory, from the cache on disk, and from S3 |
+| `gc_runs_total`, `gc_failures_total`, `gc_last_run_timestamp_seconds`, `gc_deleted_segments_total`, `gc_deleted_bytes_total`, `gc_deleted_strays_total`, `gc_repacked_segments_total`, `gc_repacked_bytes_total` | What the garbage collection did |
+| `segments`, `segment_bytes`, `segment_live_bytes`, `segments_waiting`, `segments_by_live_ratio{ratio}`, `extents`, `file_extents_max` | What the last run of the garbage collection saw: how much is stored, how much of it is in use, and how fragmented the worst file is |
+
+The metrics of Litestream (`litestream_`) and of the Go runtime are served as well.
 
 ### Durability
 
@@ -86,6 +114,8 @@ Data in S3 is never overwritten. A file that is overwritten, truncated or remove
 | `--group-commit-window` | `0s` | How long to wait for more changes before uploading, so that they share one segment and one upload of metadata. It trades latency for requests to S3. Without it, only changes that arrive while an upload is running share the next one |
 | `--cache-memory` | `256MiB` | Memory for the cache of file data read from S3. `0` disables the cache |
 | `--cache-disk` | `1GiB` | Disk space below `--dir` for the data that falls out of the memory cache. `0` disables it |
+| `--segment-size` | `32MiB` | Size at which a segment, the object that file data is uploaded in, is closed |
+| `--inline-threshold` | `4KiB` | Writes up to this size are stored with the metadata instead of in a segment |
 | `--read-ahead` | `8MiB` | How far ahead of a sequential read data is fetched from S3. `0` disables it |
 
 Sizes take the units `KiB`, `MiB`, `GiB` and `TiB`.

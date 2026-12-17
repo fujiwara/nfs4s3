@@ -71,9 +71,12 @@ func (f *failingStore) Put(ctx context.Context, key string, body io.Reader, opts
 func TestCommitRetriesSync(t *testing.T) {
 	ctx := t.Context()
 	flaky := &failingStore{Store: objstore.NewMemory()}
+	var observed atomic.Int64
 	open := func() *Store {
 		t.Helper()
-		s, err := Open(ctx, Options{ObjectStore: flaky, Prefix: "meta", Dir: t.TempDir()})
+		s, err := Open(ctx, Options{ObjectStore: flaky, Prefix: "meta", Dir: t.TempDir(), OnCommit: func(batches int, d time.Duration) {
+			observed.Add(int64(batches))
+		}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -96,6 +99,12 @@ func TestCommitRetriesSync(t *testing.T) {
 	}
 	if err := commit(s, "ok"); err != nil {
 		t.Fatalf("Commit after the failure: %v", err)
+	}
+	if st := s.Stats(); st.Commits != 2 || st.Batches != 2 || st.SyncRetries != 2 || !st.PendingSince.IsZero() {
+		t.Errorf("Stats = %+v, want 2 commits, 2 batches, 2 retries and nothing pending", st)
+	}
+	if n := observed.Load(); n != 2 {
+		t.Errorf("OnCommit saw %d batches, want 2", n)
 	}
 
 	next := open()
@@ -138,6 +147,11 @@ func TestCloseEndsRetries(t *testing.T) {
 	case err := <-result:
 		t.Fatalf("Commit returned %v while the object store was failing", err)
 	case <-time.After(50 * time.Millisecond):
+	}
+	// The commit that waits is what tells that the object store is out
+	// of reach.
+	if st := s.Stats(); st.PendingSince.IsZero() || time.Since(st.PendingSince) < 50*time.Millisecond || st.Commits != 0 || st.SyncRetries == 0 {
+		t.Errorf("Stats during the failure = %+v", st)
 	}
 	// Close reports what it could not persist either.
 	_ = s.Close(ctx)

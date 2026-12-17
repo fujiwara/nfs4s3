@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -379,7 +381,14 @@ func TestObjectStoreFailure(t *testing.T) {
 // faster than the object store takes the data.
 func TestWriteBackpressure(t *testing.T) {
 	stores := newTestStores(t)
-	s := startTestServer(t, stores.open(t, func(o *vfs.Options) { o.BufferLimit = 150_000 }), Config{})
+	var obsMu sync.Mutex
+	observed := make(map[string]int)
+	fs := stores.open(t, func(o *vfs.Options) { o.BufferLimit = 150_000 })
+	s := startTestServer(t, fs, Config{Observe: func(op string, status uint32, d time.Duration) {
+		obsMu.Lock()
+		observed[fmt.Sprint(op, "=", status)]++
+		obsMu.Unlock()
+	}})
 	c := s.connect(t, alice)
 	fh, id := c.createFile("f", shareAccessBoth, shareDenyNone)
 	release := make(chan struct{})
@@ -414,5 +423,18 @@ func TestWriteBackpressure(t *testing.T) {
 	c.ok(putfh(fh), c.getattr(&a))
 	if a.size != 300_000 {
 		t.Errorf("size = %d", a.size)
+	}
+
+	// What the server reports about all this.
+	obsMu.Lock()
+	if observed[fmt.Sprint("WRITE=", OK)] != 3 || observed[fmt.Sprint("WRITE=", ErrDelay)] < 1 || observed[fmt.Sprint("COMMIT=", OK)] != 1 {
+		t.Errorf("observed operations: %v", observed)
+	}
+	obsMu.Unlock()
+	if st := fs.Stats(); st.RefusedWrites < 1 || st.BufferedBytes != 0 || st.BufferLimit != 150_000 {
+		t.Errorf("stats of the file system: %+v", st)
+	}
+	if st := s.srv.Stats(); st.Clients != 1 || st.Sessions != 1 || st.Opens != 1 || st.Locks != 0 || st.Grace {
+		t.Errorf("stats of the server: %+v", st)
 	}
 }
