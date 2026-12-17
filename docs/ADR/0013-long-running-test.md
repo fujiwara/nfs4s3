@@ -60,6 +60,8 @@ Deletions now run 16 at a time. Their commits share uploads of the metadata, as 
 
 ## Consequences
 
+- The tests that read while the GC runs use no grace time, so that deletions happen at all within seconds. Without it a read can find its segment repacked and deleted more often in a row than the two times it starts over by itself, which showed once the deletions became fast. The readers of those tests therefore try again when a segment is gone; a segment that is missing for good still fails them, and the check. With a grace time, which a server always has, the retries of the read are a reserve and not the mechanism.
+
 - The long-running tests are not part of `go test ./...` beyond a few seconds, and not in CI.
 - The client test needs KVM. How long "long" has to be is not settled: the runs above are minutes, not days, and not on a real S3.
 - A restart forgets which segments were seen dead, so their grace time starts again (ADR 0011). With restarts every few minutes that shows as garbage that waits; it does not accumulate.

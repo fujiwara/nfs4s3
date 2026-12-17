@@ -681,8 +681,19 @@ func truncateTo(b []byte, size int) []byte {
 
 func readFile(ctx context.Context, fs *FS, ino uint64) ([]byte, error) {
 	var out []byte
+	missing := 0
 	for {
 		data, eof, err := fs.Read(ctx, alice, ino, uint64(len(out)), 32<<10)
+		// The tests that read during a GC run it without a grace
+		// time, back to back. A read then can find its segment
+		// repacked and deleted more often in a row than it starts
+		// over by itself (readRetries); the grace time is what
+		// prevents that otherwise. A segment that is gone for good
+		// stays an error, and the check of the store finds it too.
+		if errors.Is(err, objstore.ErrNotFound) && missing < 50 {
+			missing++
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
