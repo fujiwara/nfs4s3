@@ -52,6 +52,24 @@ Against versitygw, with the SDK's defaults (three attempts):
 - A download whose body breaks off is an error for the reader, for whole objects and for ranges.
 - A server that never answers costs three attempts of the timeout each, not forever.
 
+Added with s3fault v0.0.2, which can hang requests, hold replies back, cut uploads, answer 200 with an error, and tell the attempts of one call apart:
+
+- The three requests of a throttled write are attempts 1, 2 and 3 of one call of the SDK.
+- A request that hangs ends when its caller's context does, for every operation the store uses, and is not tried again for a caller that left.
+- A conditional write whose reply comes after the caller's deadline has stored the object, was sent once, and returns the deadline: the same uncertainty as a lost reply, and the same answer to the caller's second write.
+- An upload that breaks off in the middle stores nothing. A plain write is sent again; a conditional write is not, and the caller's own retry gets through.
+- A part of a multipart upload that breaks off is sent again whole.
+- A completion of a multipart upload that S3 answers with 200 and an error in the body is an error, not a success. It is tried again, also for a conditional write: unlike a lost reply, the answer says that nothing happened.
+
+### The commands through a proxy
+
+`s3fault` can also stand in front of the S3 server as a reverse proxy (`Transport.Handler`). `TestCommandsOnFailingS3` gives the address of such a proxy to the commands as their endpoint, so they run with their own client, unchanged, as a built binary would:
+
+- `init` without S3 fails and leaves nothing; with the reply to its conditional write lost, it fails with the uncertainty, and doing it again creates the file system, which `fsck` finds whole.
+- `fsck` fails when a download of the metadata breaks off, instead of checking half of it.
+- A server that loses S3 keeps answering its admin endpoint, reports the garbage collection it could not do, and shuts down when asked.
+- `gc` fails when it cannot delete, and the next `gc` does the work.
+
 ## Consequences
 
 - `ErrPreconditionFailed` from `S3.Put` now means that a request of the caller was answered with 412, never that a hidden retry was.

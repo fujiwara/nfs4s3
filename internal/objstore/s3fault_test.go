@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -36,7 +37,33 @@ func newFaultyS3(t *testing.T) (*objstore.S3, *s3fault.Transport) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// What the transport saw explains most failures.
+	t.Cleanup(func() {
+		if t.Failed() {
+			for _, r := range faults.Requests() {
+				t.Log(r)
+			}
+		}
+	})
 	return store, faults
+}
+
+// attempts returns the attempt numbers of the requests of an operation,
+// and whether they all belong to one call of the SDK.
+func attempts(faults *s3fault.Transport, op string) (numbers []int, oneCall bool) {
+	oneCall = true
+	var id string
+	for _, r := range faults.Requests() {
+		if r.Request.Op != op {
+			continue
+		}
+		numbers = append(numbers, r.Request.Attempt)
+		if id != "" && r.Request.InvocationID != id {
+			oneCall = false
+		}
+		id = r.Request.InvocationID
+	}
+	return numbers, oneCall
 }
 
 // TestS3Faults checks how the store behaves when requests fail below the
@@ -113,6 +140,11 @@ func TestS3Faults(t *testing.T) {
 		if n := faults.Count(s3fault.PutObject); n != 3 {
 			t.Errorf("%d attempts, want 3", n)
 		}
+		// The three requests are the attempts of one call, not three
+		// calls.
+		if got, oneCall := attempts(faults, s3fault.PutObject); !slices.Equal(got, []int{1, 2, 3}) || !oneCall {
+			t.Errorf("attempts %v (of one call: %v), want 1 2 3 of one call", got, oneCall)
+		}
 		arm(s3fault.PutObject, 3, s3fault.SlowDown)
 		if err := put("slow/3", small, conditional); err == nil || errors.Is(err, objstore.ErrPreconditionFailed) {
 			t.Errorf("three 503s: %v, want an error", err)
@@ -165,6 +197,116 @@ func TestS3Faults(t *testing.T) {
 		}
 	})
 
+	// A caller that gives up must get its call back, whatever S3 does.
+	t.Run("a call ends when its caller gives up", func(t *testing.T) {
+		if err := put("hang/get", small, objstore.PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		for name, call := range map[string]func(ctx context.Context) error{
+			s3fault.HeadObject: func(ctx context.Context) error { _, err := store.Head(ctx, "hang/get"); return err },
+			s3fault.GetObject: func(ctx context.Context) error {
+				rc, _, err := store.Get(ctx, "hang/get")
+				if err == nil {
+					rc.Close()
+				}
+				return err
+			},
+			s3fault.PutObject: func(ctx context.Context) error {
+				_, err := store.Put(ctx, "hang/put", bytes.NewReader(small), objstore.PutOptions{})
+				return err
+			},
+			s3fault.DeleteObject: func(ctx context.Context) error { return store.Delete(ctx, "hang/none") },
+			s3fault.ListObjectsV2: func(ctx context.Context) error {
+				for _, err := range store.List(ctx, "hang/") {
+					if err != nil {
+						return err
+					}
+				}
+				return nil
+			},
+		} {
+			arm(name, 1000, s3fault.Hang)
+			ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+			start := time.Now()
+			err := call(ctx)
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("%s: %v, want the deadline", name, err)
+			}
+			if d := time.Since(start); d > 5*time.Second {
+				t.Errorf("%s: returned after %s", name, d)
+			}
+			// The SDK does not try again for a caller that left.
+			if n := faults.Count(name); n != 1 {
+				t.Errorf("%s: %d attempts, want 1", name, n)
+			}
+		}
+		faults.SetHook(nil)
+		if stored("hang/put") {
+			t.Error("a request that was not sent stored an object")
+		}
+	})
+
+	// The timeout of a call that succeeded: S3 did what was asked, and
+	// the caller gave up waiting for the answer. For a conditional
+	// write that is the same uncertainty as a lost reply.
+	t.Run("a conditional write that times out may have happened", func(t *testing.T) {
+		for name, kind := range map[string]s3fault.Fault{"hang": s3fault.HangReply, "delay": s3fault.DelayReply(2 * time.Second)} {
+			key := "cond/timeout-" + name
+			arm(s3fault.PutObject, 1, kind)
+			ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+			_, err := store.Put(ctx, key, bytes.NewReader(small), conditional)
+			cancel()
+			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, objstore.ErrPreconditionFailed) {
+				t.Errorf("%s: Put = %v, want the deadline", name, err)
+			}
+			if n := faults.Count(s3fault.PutObject); n != 1 {
+				t.Errorf("%s: %d attempts, want 1", name, n)
+			}
+			if !stored(key) {
+				t.Errorf("%s: the object is not there", name)
+			}
+			if err := put(key, small, conditional); !errors.Is(err, objstore.ErrPreconditionFailed) {
+				t.Errorf("%s: second Put = %v, want ErrPreconditionFailed", name, err)
+			}
+		}
+	})
+
+	// An upload that breaks off in the middle must not leave a short
+	// object, and is sent again where that is safe.
+	t.Run("an upload that breaks off", func(t *testing.T) {
+		data := bytes.Repeat([]byte("0123456789abcdef"), 4096)
+		arm(s3fault.PutObject, 1, s3fault.TruncateRequestBody(1000))
+		if err := put("upload/plain", data, objstore.PutOptions{}); err != nil {
+			t.Fatalf("plain Put: %v", err)
+		}
+		if n := faults.Count(s3fault.PutObject); n != 2 {
+			t.Errorf("plain: %d attempts, want 2", n)
+		}
+		if got := mustGet(t, store, "upload/plain"); !bytes.Equal(got, data) {
+			t.Errorf("plain: %d bytes stored, want %d", len(got), len(data))
+		}
+
+		arm(s3fault.PutObject, 1, s3fault.TruncateRequestBody(1000))
+		err := put("upload/cond", data, conditional)
+		if !errors.Is(err, s3fault.ErrInjected) || errors.Is(err, objstore.ErrPreconditionFailed) {
+			t.Errorf("conditional Put = %v, want the connection error", err)
+		}
+		if n := faults.Count(s3fault.PutObject); n != 1 {
+			t.Errorf("conditional: %d attempts, want 1", n)
+		}
+		if stored("upload/cond") {
+			t.Error("half an upload stored an object")
+		}
+		// The caller tries again and gets through.
+		if err := put("upload/cond", data, conditional); err != nil {
+			t.Errorf("second conditional Put: %v", err)
+		}
+		if got := mustGet(t, store, "upload/cond"); !bytes.Equal(got, data) {
+			t.Errorf("conditional: %d bytes stored, want %d", len(got), len(data))
+		}
+	})
+
 	t.Run("multipart", func(t *testing.T) {
 		// Above the uploader's multipart threshold of 16 MiB.
 		big := make([]byte, 20<<20)
@@ -199,6 +341,45 @@ func TestS3Faults(t *testing.T) {
 		}
 		if n := faults.Count(s3fault.CompleteMultipartUpload); n != 1 {
 			t.Errorf("%d completions, want 1", n)
+		}
+
+		// A part whose upload breaks off in the middle is sent again
+		// whole.
+		arm(s3fault.UploadPart, 1, s3fault.TruncateRequestBody(1<<20))
+		if err := put("big/cut", big, conditional); err != nil {
+			t.Fatalf("Put with a part that breaks off: %v", err)
+		}
+		if got := mustGet(t, store, "big/cut"); !bytes.Equal(got, big) {
+			t.Error("content mismatch after a part broke off")
+		}
+
+		// S3 can answer a completion with 200 OK and an error in the
+		// body. Taking the status for success would lose the object.
+		arm(s3fault.CompleteMultipartUpload, 1000, s3fault.Status(http.StatusOK, "InternalError", "We encountered an internal error. Please try again."))
+		err = put("big/200", big, conditional)
+		if err == nil {
+			t.Error("Put succeeded though every completion answered with an error in a 200")
+		}
+		if errors.Is(err, objstore.ErrPreconditionFailed) || errors.Is(err, objstore.ErrNotFound) {
+			t.Errorf("Put = %v", err)
+		}
+		// The SDK reads it as the error it is and tries again: unlike a
+		// lost reply, it says that the completion did not happen.
+		if n := faults.Count(s3fault.CompleteMultipartUpload); n != 3 {
+			t.Errorf("%d completions, want 3", n)
+		}
+		faults.SetHook(nil)
+		if stored("big/200") {
+			t.Error("a completion that was never sent stored an object")
+		}
+		// Once is absorbed by the second attempt.
+		arm(s3fault.CompleteMultipartUpload, 1, s3fault.Status(http.StatusOK, "InternalError", "We encountered an internal error. Please try again."))
+		err = put("big/200-once", big, conditional)
+		if err != nil || faults.Count(s3fault.CompleteMultipartUpload) != 2 {
+			t.Errorf("Put = %v after %d completions, want success after 2", err, faults.Count(s3fault.CompleteMultipartUpload))
+		}
+		if got := mustGet(t, store, "big/200-once"); !bytes.Equal(got, big) {
+			t.Error("content mismatch after an error in a 200")
 		}
 		faults.SetHook(nil)
 	})

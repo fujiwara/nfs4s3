@@ -159,7 +159,7 @@ Every test in the VM ends with `nfs4s3 fsck --verify-data`, a `nfs4s3 gc`, and t
 
 `make test` includes a test that kills a server process while clients write to it and checks, after each restart, that everything the clients were promised is there; and tests that make requests to the object store fail at random.
 
-Failures are also injected below the AWS SDK, into the HTTP requests of the S3 client ([`github.com/fujiwara/s3fault`](https://github.com/fujiwara/s3fault)), to check what the SDK's retries absorb and what they must not do; see [ADR 0009](docs/ADR/0009-s3-transport-faults.md).
+Failures are also injected below the AWS SDK, into the HTTP requests of the S3 client ([`github.com/fujiwara/s3fault`](https://github.com/fujiwara/s3fault)), to check what the SDK's retries absorb and what they must not do, and through a proxy in front of the S3 server, to check what the commands as a whole make of an S3 that fails; see [ADR 0009](docs/ADR/0009-s3-transport-faults.md).
 
 It also runs scripted scenarios with a crash, and with a failure of S3, at every request the scenario makes (`TestExplore` in `internal/vfs`; see [ADR 0008](docs/ADR/0008-crash-point-exploration.md)). A failure names its point, which can be run alone:
 
