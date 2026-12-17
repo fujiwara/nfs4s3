@@ -158,6 +158,12 @@ func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n 
 	if err := validName(name); err != nil {
 		return Attr{}, false, ChangeInfo{}, err
 	}
+	if result, done, err := fs.onceResult(ctx); err != nil {
+		return Attr{}, false, ChangeInfo{}, err
+	} else if done {
+		attr, cinfo, err := fs.onceCreated(ctx, result)
+		return attr, true, cinfo, err
+	}
 	// Reserve the number before taking the lock: it may need a commit.
 	ino, err := fs.allocIno(ctx)
 	if err != nil {
@@ -243,6 +249,9 @@ func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n 
 	putInode(&b, n)
 	putInode(&b, d)
 	b.Put(direntKey(dir, name), dirent{Ino: ino, Type: n.Type}.encode())
+	if err := putOnce(ctx, &b, encodeOnceCreate(n, cinfo)); err != nil {
+		return Attr{}, false, ChangeInfo{}, err
+	}
 	if err := fs.meta.Commit(ctx, &b); err != nil {
 		return Attr{}, false, ChangeInfo{}, err
 	}
@@ -254,6 +263,15 @@ func (fs *FS) Link(ctx context.Context, cred Cred, ino, dir uint64, name string)
 	cred = fs.squash(cred)
 	if err := validName(name); err != nil {
 		return ChangeInfo{}, err
+	}
+	if result, done, err := fs.onceResult(ctx); err != nil {
+		return ChangeInfo{}, err
+	} else if done {
+		changes, err := decodeOnceChanges(result, 1)
+		if err != nil {
+			return ChangeInfo{}, err
+		}
+		return changes[0], nil
 	}
 	defer fs.lock(ino, dir)()
 	d, err := fs.getDir(ctx, dir)
@@ -292,6 +310,9 @@ func (fs *FS) Link(ctx context.Context, cred Cred, ino, dir uint64, name string)
 	putInode(&b, n)
 	putInode(&b, d)
 	b.Put(direntKey(dir, name), dirent{Ino: ino, Type: n.Type}.encode())
+	if err := putOnce(ctx, &b, appendChangeInfo(nil, cinfo)); err != nil {
+		return ChangeInfo{}, err
+	}
 	if err := fs.meta.Commit(ctx, &b); err != nil {
 		return ChangeInfo{}, err
 	}
@@ -362,6 +383,15 @@ func (fs *FS) Remove(ctx context.Context, cred Cred, dir uint64, name string) (C
 	if err := validName(name); err != nil {
 		return ChangeInfo{}, err
 	}
+	if result, done, err := fs.onceResult(ctx); err != nil {
+		return ChangeInfo{}, err
+	} else if done {
+		changes, err := decodeOnceChanges(result, 1)
+		if err != nil {
+			return ChangeInfo{}, err
+		}
+		return changes[0], nil
+	}
 	entries, unlock, err := fs.lockEntries(ctx, entryRef{dir, name})
 	if err != nil {
 		return ChangeInfo{}, err
@@ -397,6 +427,9 @@ func (fs *FS) Remove(ctx context.Context, cred Cred, dir uint64, name string) (C
 	fs.touchModified(d)
 	cinfo.After = d.Change
 	putInode(&b, d)
+	if err := putOnce(ctx, &b, appendChangeInfo(nil, cinfo)); err != nil {
+		return ChangeInfo{}, err
+	}
 	if err := fs.meta.Commit(ctx, &b); err != nil {
 		return ChangeInfo{}, err
 	}
@@ -460,6 +493,15 @@ func (fs *FS) Rename(ctx context.Context, cred Cred, srcDir uint64, srcName stri
 	}
 	if err := validName(dstName); err != nil {
 		return src, dst, err
+	}
+	if result, done, err := fs.onceResult(ctx); err != nil {
+		return src, dst, err
+	} else if done {
+		changes, err := decodeOnceChanges(result, 2)
+		if err != nil {
+			return src, dst, err
+		}
+		return changes[0], changes[1], nil
 	}
 	if srcDir != dstDir {
 		fs.renameMu.Lock()
@@ -561,6 +603,9 @@ func (fs *FS) Rename(ctx context.Context, cred Cred, srcDir uint64, srcName stri
 		fs.touchModified(dd)
 		after.After = dd.Change
 		putInode(&b, dd)
+	}
+	if err := putOnce(ctx, &b, appendChangeInfo(appendChangeInfo(nil, before), after)); err != nil {
+		return src, dst, err
 	}
 	if err := fs.meta.Commit(ctx, &b); err != nil {
 		return src, dst, err

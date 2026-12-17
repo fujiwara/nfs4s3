@@ -148,6 +148,8 @@ func (s *Server) unlockState() {
 	t := s.state
 	released, owners, graceEnded := t.released, t.changedOwners, t.graceEnded
 	t.released, t.changedOwners, t.graceEnded = nil, nil, false
+	ended := t.endedSessions
+	t.endedSessions = nil
 	opens, locks := t.reclaimedOpens, t.reclaimedLocks
 	t.mu.Unlock()
 	// This must happen even when the request that caused it is
@@ -161,6 +163,7 @@ func (s *Server) unlockState() {
 	for _, owner := range owners {
 		s.syncRecord(ctx, owner)
 	}
+	s.forgetSessions(ctx, ended)
 	if graceEnded {
 		s.log.Info("the grace period is over", "reclaimed_opens", opens, "reclaimed_locks", locks)
 		// Nobody can reclaim an open of a file without a name now.
@@ -225,6 +228,9 @@ func (s *Server) recover(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("reading the client records: %w", err)
 	}
+	if err := s.loadReplays(ctx); err != nil {
+		return err
+	}
 	if len(names) == 0 {
 		// Nobody to wait for.
 		return s.fs.ReclaimOrphans(ctx)
@@ -251,7 +257,15 @@ func (s *Server) expireClients() {
 	s.state.mu.Lock()
 	s.state.inGrace(now)
 	n := s.state.expire(now, s.cfg.LeaseTime)
+	var dead []sessionID
+	if s.state.dead != nil && now.After(s.state.deadUntil) {
+		for id := range s.state.dead {
+			dead = append(dead, id)
+		}
+		s.state.dead = nil
+	}
 	s.unlockState()
+	s.forgetSessions(context.Background(), dead)
 	if n > 0 {
 		s.log.Info("expired clients", "count", n)
 	}
@@ -355,6 +369,22 @@ type compound struct {
 	// replay is the cached reply of a request that was sent again.
 	replay   []byte
 	replayed bool
+
+	// args is the encoded request.
+	args []byte
+	// sessionID, slotID and seq are those of SEQUENCE.
+	sessionID sessionID
+	slotID    uint32
+	seq       uint32
+	// highestAt is where the highest slot the client uses is in args.
+	highestAt int
+	// tag names the request in the stored results of its operations.
+	tag    requestTag
+	hasTag bool
+	// replaying says that the request is one of a session of an earlier
+	// instance of the server, which carried out part of it: see
+	// replay.go.
+	replaying bool
 }
 
 func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.AcceptStat) {
@@ -365,7 +395,7 @@ func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.Acce
 	if d.Err() != nil {
 		return nil, rpc.GarbageArgs
 	}
-	c := &compound{Server: s, ctx: ctx, d: d, e: xdr.NewEncoder(make([]byte, 0, 512)), ops: ops, requestSize: len(call.Args)}
+	c := &compound{Server: s, ctx: ctx, d: d, e: xdr.NewEncoder(make([]byte, 0, 512)), ops: ops, requestSize: len(call.Args), args: call.Args}
 	c.principal = principal{flavor: call.Cred.Flavor, uid: call.Cred.UID, gid: call.Cred.GID}
 	switch call.Cred.Flavor {
 	case rpc.AuthSys:
@@ -415,7 +445,13 @@ func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.Acce
 		case !known:
 			status = ErrNotsupp
 		default:
-			if status = c.checkPosition(op); status == OK {
+			switch status = c.checkPosition(op); {
+			case status != OK:
+			case c.replaying && !replayable[op]:
+				// Nothing is known of the client any more. It
+				// comes again with a session of this instance.
+				status = ErrDelay
+			default:
 				status = handler(c)
 			}
 		}
@@ -476,6 +512,11 @@ func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.Acce
 	}
 	reply := e.Bytes()
 	c.finishSlot(reply, countAt)
+	if c.replaying {
+		s.state.mu.Lock()
+		delete(s.state.deadBusy, deadSlot{c.sessionID, c.slotID})
+		s.state.mu.Unlock()
+	}
 	return reply, rpc.Success
 }
 

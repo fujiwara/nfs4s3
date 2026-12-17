@@ -16,6 +16,9 @@ import (
 //	S <segment ID>               segment: total bytes and creation time
 //	S <segment ID> <free ID>     bytes of the segment that became unreferenced
 //	C <name>                     counter or other file system wide value
+//	O <ino>                      file without a name that is still open
+//	L <hash of a name>           client of the server
+//	R <request ID>               result of a request that must not be carried out twice
 const (
 	kindInode   = 'I'
 	kindDirent  = 'D'
@@ -24,6 +27,7 @@ const (
 	kindConfig  = 'C'
 	kindOrphan  = 'O'
 	kindClient  = 'L'
+	kindOnce    = 'R'
 )
 
 var (

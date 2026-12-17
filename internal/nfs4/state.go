@@ -111,6 +111,12 @@ type openKey struct {
 	ino    uint64
 }
 
+// deadSlot is a slot of a session of an earlier instance of the server.
+type deadSlot struct {
+	session sessionID
+	slot    uint32
+}
+
 // stateTable holds the clients, sessions and opens. All of it lives in
 // memory and is gone after a restart, which clients notice by their client
 // ID and sessions being unknown.
@@ -152,6 +158,19 @@ type stateTable struct {
 	// reclaimedOpens and reclaimedLocks count the reclaims of the
 	// grace period.
 	reclaimedOpens, reclaimedLocks int
+	// dead holds the requests of the sessions of earlier instances of
+	// the server that changed the file system: by session and slot,
+	// the tags of their stored results. See replay.go.
+	dead map[sessionID]map[uint32][]requestTag
+	// deadBusy is the slots of those sessions with a request that is
+	// being carried out again.
+	deadBusy map[deadSlot]bool
+	// deadUntil is when the clients of those sessions have had their
+	// time to send a request again.
+	deadUntil time.Time
+	// endedSessions collects the sessions that are gone, whose stored
+	// results unlockState deletes.
+	endedSessions []sessionID
 	// changedOwners collects the client owners whose record may have
 	// to be written or deleted.
 	changedOwners []string
@@ -264,6 +283,7 @@ func (t *stateTable) newClient(owner string, v verifier, p principal, now time.T
 func (t *stateTable) removeClient(c *client) {
 	for id := range c.sessions {
 		delete(t.sessions, id)
+		t.endedSessions = append(t.endedSessions, id)
 	}
 	for _, o := range c.opens {
 		t.removeOpen(o)
@@ -282,6 +302,11 @@ func (t *stateTable) newSession(c *client, fore channelAttrs) *session {
 	s := &session{client: c, fore: fore, slots: make([]slot, fore.maxRequests)}
 	binary.BigEndian.PutUint64(s.id[:], c.id)
 	binary.BigEndian.PutUint64(s.id[8:], t.next())
+	for t.dead[s.id] != nil {
+		// An instance that started within the same second made
+		// this ID.
+		binary.BigEndian.PutUint64(s.id[8:], t.next())
+	}
 	t.sessions[s.id] = s
 	c.sessions[s.id] = s
 	return s
@@ -289,6 +314,7 @@ func (t *stateTable) newSession(c *client, fore channelAttrs) *session {
 
 func (t *stateTable) removeSession(s *session) {
 	delete(t.sessions, s.id)
+	t.endedSessions = append(t.endedSessions, s.id)
 	delete(s.client.sessions, s.id)
 }
 

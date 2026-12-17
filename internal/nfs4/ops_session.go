@@ -3,6 +3,7 @@ package nfs4
 import (
 	"github.com/fujiwara/nfs4s3/internal/rpc"
 	"github.com/fujiwara/nfs4s3/internal/xdr"
+	"slices"
 )
 
 func decodeVerifier(d *xdr.Decoder) (v verifier) {
@@ -260,7 +261,8 @@ func (c *compound) opDestroySession() uint32 {
 	}
 	t := c.state
 	t.mu.Lock()
-	defer t.mu.Unlock()
+	// Which also deletes the stored results of the session.
+	defer c.unlockState()
 	s := t.sessions[id]
 	if s == nil {
 		return ErrBadsession
@@ -322,17 +324,45 @@ func (c *compound) opSequence() uint32 {
 	id := decodeSessionID(d)
 	seq := d.Uint32()
 	slotID := d.Uint32()
-	d.Uint32() // highest slot the client uses
+	c.highestAt = len(c.args) - len(d.Remaining())
+	highestUsed := d.Uint32() // highest slot the client uses
 	cacheThis := d.Bool()
 	if d.Err() != nil {
 		return ErrBadxdr
 	}
+	c.sessionID, c.slotID, c.seq = id, slotID, seq
 
 	t := c.state
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s := t.sessions[id]
 	if s == nil {
+		if slices.Contains(t.dead[id][slotID], c.requestTag()) {
+			// A request that an earlier instance of the server
+			// carried out, at least in part, sent again.
+			busy := deadSlot{id, slotID}
+			if t.deadBusy[busy] {
+				return ErrDelay
+			}
+			if t.deadBusy == nil {
+				t.deadBusy = make(map[deadSlot]bool)
+			}
+			t.deadBusy[busy] = true
+			c.replaying = true
+			c.log.Debug("answering a request of a session of an earlier instance again", "slot", slotID, "sequence", seq)
+			e := c.e
+			e.Fixed(id[:])
+			e.Uint32(seq)
+			e.Uint32(slotID)
+			e.Uint32(highestUsed)
+			e.Uint32(highestUsed)
+			e.Uint32(0) // status flags
+			c.sequenceEnd = e.Len()
+			return OK
+		}
+		if tags := t.dead[id][slotID]; tags != nil {
+			c.log.Debug("a request for a session of an earlier instance matches no stored result", "slot", slotID, "sequence", seq, "stored", len(tags))
+		}
 		return ErrBadsession
 	}
 	if slotID >= uint32(len(s.slots)) {

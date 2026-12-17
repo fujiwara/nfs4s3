@@ -42,4 +42,4 @@ They are written by hand and say what the design does. Tests state the same beha
 ## Consequences
 
 - A check that needs Java and is not part of `go test`. It takes seconds.
-- A model proves nothing about the code. It is cheap where the question is whether a design can work at all, and it is the place to try a persistent session before building it.
+- A model proves nothing about the code. It is cheap where the question is whether a design can work at all, and it was the place to try storing replies before building it (ADR 0018).

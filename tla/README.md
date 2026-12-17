@@ -28,17 +28,17 @@ The properties:
 
 | Configuration | Server | Result |
 |---|---|---|
-| `Replay.fails.cfg` | replies in memory, can go away at any step: nfs4s3 when it is killed, or when a stop does not wait | violated |
+| `Replay.fails.cfg` | replies in memory, can go away at any step: nfs4s3 before it stored replies | violated |
 | `Replay.drain.cfg` | replies in memory, only ever stopped after the calls in progress were answered: `--shutdown-timeout` | holds |
-| `Replay.cfg` | the reply of a call stored in the commit of its change (a persistent session), going away at any step | holds |
+| `Replay.cfg` | the reply of a call stored in the commit of its change, going away at any step: nfs4s3 as it is ([ADR 0018](../docs/ADR/0018-repeated-requests.md)) | holds |
 
 The violations that TLC finds for `Replay.fails.cfg`:
 
-- `ReplyMatches`: a client creates a name, the server goes away after the commit, the call is executed again and the client is told that the name exists. This is the error an application sees, see [the known issues](../docs/known-issues.md).
+- `ReplyMatches`: a client creates a name, the server goes away after the commit, the call is executed again and the client is told that the name exists. This is the error an application saw.
 - `EffectOnce`: client `a` creates a name and client `b` removes it, the server goes away before it answers either, and the call of `a` is executed again: the name that `b` removed is back. With the calls the other way round, a repeated remove deletes what another client created meanwhile.
 
 `Replay.cfg` stores a reply only for a call that changed the directory. That is enough: a call that failed and is executed again changed nothing the first time, and its client was told nothing.
 
 ## What the models are not
 
-They are models of the design, written by hand, and nothing holds the code to them. Tests state the same behavior of the code: `TestRepeatAfterRestart` in `internal/nfs4` (a call executed again after a restart) and `TestDrain` in `internal/rpc` (calls in progress are answered when the server stops).
+They are models of the design, written by hand, and nothing holds the code to them. Tests state the same behavior of the code: `TestRepeatAfterRestart` in `internal/nfs4` (a call sent again after a restart is answered and not executed again) and `TestDrain` in `internal/rpc` (calls in progress are answered when the server stops).

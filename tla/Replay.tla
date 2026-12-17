@@ -11,12 +11,12 @@
 (* The model compares three servers:                                       *)
 (*                                                                         *)
 (*   - one that keeps its replies in memory only and can go away at any    *)
-(*     step (Crashes): nfs4s3 when it is killed, or when a stop does not   *)
-(*     wait for the calls in progress;                                     *)
+(*     step (Crashes): nfs4s3 before it stored replies, when it was killed *)
+(*     or when a stop did not wait for the calls in progress;              *)
 (*   - the same server when it only ever stops after the calls in progress *)
 (*     were answered (Stops): --shutdown-timeout;                          *)
 (*   - one that stores the reply of a call in the commit of its change     *)
-(*     (Persist): a persistent session, which nfs4s3 does not have.        *)
+(*     (Persist): nfs4s3 as it is, see docs/ADR/0018.                      *)
 (***************************************************************************)
 EXTENDS Naturals
 

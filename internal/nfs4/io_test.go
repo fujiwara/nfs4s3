@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -309,21 +310,23 @@ func TestExclusiveCreateAcrossRestart(t *testing.T) {
 	}
 }
 
-// A client that did not get the reply to a request before the server died
-// sends it again to the next instance. The replies of a session do not
-// outlive the server, so a rename, a remove or a link that was done is
-// executed a second time and fails. This test states that behavior; see
-// docs/known-issues.md.
+// A request that changed the file system is not carried out a second time
+// when the client sends it again after the server was killed: the next
+// instance answers it as the first would have.
 func TestRepeatAfterRestart(t *testing.T) {
 	stores := newTestStores(t)
-	start := func() *testClient {
-		s := startTestServer(t, stores.open(t), Config{})
+	now := time.Now()
+	var clock atomic.Int64
+	cfg := Config{Now: func() time.Time { return now.Add(time.Duration(clock.Load())) }}
+	start := func() (*testServer, *testClient) {
+		s := startTestServer(t, stores.open(t), cfg)
 		s.endGrace()
-		return s.connect(t, alice)
+		return s, s.connect(t, alice)
 	}
 	var res openResult
-	var fh []byte
-	c := start()
+	var fh, dirFH []byte
+	var removed, removedAgain changeInfo
+	_, c := start()
 	for _, name := range []string{"renamed", "removed", "linked"} {
 		c.ok(putrootfh(), open(openArgs{access: shareAccessBoth, create: true, name: name, attrs: modeAttr(0o644)}, &res))
 	}
@@ -331,26 +334,162 @@ func TestRepeatAfterRestart(t *testing.T) {
 	requests := []struct {
 		name string
 		ops  []op
-		want uint32
+		sent []byte
 	}{
-		{"rename", []op{putrootfh(), savefh(), rename("renamed", "new")}, ErrNoent},
-		{"remove", []op{putrootfh(), remove("removed", nil)}, ErrNoent},
-		{"link", []op{putfh(fh), savefh(), putrootfh(), link("link")}, ErrExist},
+		{name: "rename", ops: []op{putrootfh(), savefh(), rename("renamed", "new")}},
+		{name: "remove", ops: []op{putrootfh(), remove("removed", &removed)}},
+		{name: "link", ops: []op{putfh(fh), savefh(), putrootfh(), link("link")}},
+		{name: "mkdir", ops: []op{putrootfh(), mkdir("dir", 0o755), getfh(&dirFH)}},
+		// Two changes in one request.
+		{name: "two", ops: []op{putrootfh(), mkdir("first", 0o755), putrootfh(), mkdir("second", 0o755)}},
 	}
-	for _, r := range requests {
-		c.ok(r.ops...)
+	// Each on a slot of its own, as requests that are in progress at the
+	// same time are.
+	for i := range requests {
+		r := &requests[i]
+		r.ops = append([]op{c.sequence(1, uint32(i+1))}, r.ops...)
+		if res := c.raw(1, r.ops...); res.status != OK {
+			t.Fatalf("%s: status %d", r.name, res.status)
+		}
+		r.sent = c.lastRequest
 	}
+	firstDir, firstRemoved := dirFH, removed
+	// One that fails, and one that changes nothing.
+	failed := []op{c.sequence(1, 6), putrootfh(), remove("missing", nil)}
+	if res := c.raw(1, failed...); res.status != ErrNoent {
+		t.Fatalf("remove of a missing name: status %d", res.status)
+	}
+	failedSent := c.lastRequest
+	reading := []op{c.sequence(2, 6), putrootfh(), lookup("new")}
+	if res := c.raw(1, reading...); res.status != OK {
+		t.Fatalf("lookup: status %d", res.status)
+	}
+	readingSent := c.lastRequest
+	// One with an operation that needs the state of the client.
+	withOpen := []op{c.sequence(1, 7), putrootfh(), mkdir("third", 0o755), putrootfh(),
+		open(openArgs{access: shareAccessBoth, create: true, name: "f", attrs: modeAttr(0o644)}, &res)}
+	if res := c.raw(1, withOpen...); res.status != OK {
+		t.Fatalf("mkdir and open: status %d", res.status)
+	}
+	withOpenSent := c.lastRequest
+	old := c.session
 
 	// The server is gone before the client has read the replies.
-	c = start()
+	srv, c := start()
+	// Someone uses the names that became free.
+	c.ok(putrootfh(), open(openArgs{access: shareAccessBoth, create: true, name: "removed", attrs: modeAttr(0o644)}, &res))
+	c.ok(putrootfh(), open(openArgs{access: shareAccessBoth, create: true, name: "renamed", attrs: modeAttr(0o644)}, &res))
+	c.ok(putrootfh(), remove("second", nil))
+
+	// The client sends the requests again, with the session it had.
+	again := srv.dial(t, alice)
+	again.session = old
 	for _, r := range requests {
-		t.Run(r.name, func(t *testing.T) { c.fail(r.want, r.ops...) })
+		for range 2 {
+			// The Linux client encodes the request again, with the
+			// highest slot that it uses then.
+			const highestSlotAt = 44
+			r.sent[highestSlotAt+3]++
+			if res := again.send(r.sent, r.ops); res.status != OK {
+				t.Errorf("%s again: status %d from operation %d", r.name, res.status, len(res.statuses)-1)
+			}
+		}
 	}
-	// What the requests did is there.
+	if !bytes.Equal(dirFH, firstDir) {
+		t.Errorf("mkdir again returned the file handle %x, want %x", dirFH, firstDir)
+	}
+	if removed != firstRemoved {
+		t.Errorf("remove again returned %+v, want %+v", removed, firstRemoved)
+	}
+	// Nothing was done a second time.
 	c.ok(putrootfh(), lookup("new"))
 	c.ok(putrootfh(), lookup("link"))
-	c.fail(ErrNoent, putrootfh(), lookup("renamed"))
-	c.fail(ErrNoent, putrootfh(), lookup("removed"))
+	c.ok(putrootfh(), lookup("renamed"))
+	c.ok(putrootfh(), lookup("removed"))
+	c.ok(putrootfh(), lookup("first"))
+	c.fail(ErrNoent, putrootfh(), lookup("second"))
+
+	// Every other request for the old session is refused, as before:
+	// those that changed nothing, any with another sequence ID, and
+	// the same operations in another request.
+	if res := again.send(failedSent, failed); res.status != ErrBadsession {
+		t.Errorf("the failed request again: status %d", res.status)
+	}
+	if res := again.send(readingSent, reading); res.status != ErrBadsession {
+		t.Errorf("the reading request again: status %d", res.status)
+	}
+	if res := again.raw(1, again.sequence(2, 2), putrootfh(), remove("removed", &removedAgain)); res.status != ErrBadsession {
+		t.Errorf("another request on the slot: status %d", res.status)
+	}
+	if res := again.raw(1, again.sequence(1, 2), putrootfh(), remove("renamed", &removedAgain)); res.status != ErrBadsession {
+		t.Errorf("another request with the sequence ID: status %d", res.status)
+	}
+	// A request with an operation that needs the state of the client
+	// gets as far as that operation, and the client tries again, which
+	// takes it to a new session.
+	if res := again.send(withOpenSent, withOpen); res.status != ErrDelay || len(res.statuses) != 5 {
+		t.Errorf("mkdir and open again: status %d from operation %d", res.status, len(res.statuses)-1)
+	}
+
+	// After another restart they are still answered.
+	srv, c = start()
+	again = srv.dial(t, alice)
+	again.session = old
+	for _, r := range requests {
+		if res := again.send(r.sent, r.ops); res.status != OK {
+			t.Errorf("%s after two restarts: status %d from operation %d", r.name, res.status, len(res.statuses)-1)
+		}
+	}
+	c.ok(putrootfh(), lookup("removed"))
+
+	// Until the clients have had their time to come back.
+	// Seven results of the first session, and one of the second
+	// instance's, which is as dead now.
+	records, err := srv.fs.OnceRecords(t.Context())
+	if err != nil || len(records) != 8 {
+		t.Fatalf("%d stored results, %v; want 8", len(records), err)
+	}
+	clock.Store(int64(2*srv.srv.cfg.LeaseTime + time.Second))
+	srv.srv.expireClients()
+	if records, err = srv.fs.OnceRecords(t.Context()); err != nil || len(records) != 0 {
+		t.Errorf("%d stored results after the time to send requests again, %v", len(records), err)
+	}
+	for _, r := range requests {
+		if res := again.send(r.sent, r.ops); res.status != ErrBadsession {
+			t.Errorf("%s after its time: status %d", r.name, res.status)
+		}
+	}
+}
+
+// The stored results of a session go with the session.
+func TestStoredResultsEndWithSession(t *testing.T) {
+	s := newTestServer(t)
+	count := func() int {
+		t.Helper()
+		records, err := s.fs.OnceRecords(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(records)
+	}
+	c := s.connect(t, alice)
+	c.ok(putrootfh(), mkdir("a", 0o755))
+	c.ok(putrootfh(), remove("a", nil))
+	// One slot and one position: the second result replaced the first.
+	if n := count(); n != 1 {
+		t.Errorf("%d stored results, want 1", n)
+	}
+	// A request that fails stores nothing.
+	c.fail(ErrNoent, putrootfh(), remove("a", nil))
+	if n := count(); n != 1 {
+		t.Errorf("%d stored results after a failed request, want 1", n)
+	}
+	if r := c.raw(1, destroySession(c.session)); r.status != OK {
+		t.Fatalf("DESTROY_SESSION: %d", r.status)
+	}
+	if n := count(); n != 0 {
+		t.Errorf("%d stored results after the session was destroyed", n)
+	}
 }
 
 func TestWantDelegation(t *testing.T) {

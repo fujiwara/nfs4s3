@@ -318,14 +318,14 @@ func (c *compound) opCreate() uint32 {
 	)
 	switch typ {
 	case nf4Dir:
-		a, cinfo, err = c.fs.Mkdir(c.ctx, c.cred, c.fh.ino, name, mode)
+		a, cinfo, err = c.fs.Mkdir(c.onceCtx(), c.cred, c.fh.ino, name, mode)
 	case nf4Lnk:
 		if target == "" {
 			return ErrInval
 		}
-		a, cinfo, err = c.fs.Symlink(c.ctx, c.cred, c.fh.ino, name, target)
+		a, cinfo, err = c.fs.Symlink(c.onceCtx(), c.cred, c.fh.ino, name, target)
 	default:
-		a, cinfo, err = c.fs.Mknod(c.ctx, c.cred, c.fh.ino, name, vtype, mode, rdev)
+		a, cinfo, err = c.fs.Mknod(c.onceCtx(), c.cred, c.fh.ino, name, vtype, mode, rdev)
 	}
 	if errors.Is(err, vfs.ErrNotDir) {
 		return c.notDir(c.fh.ino)
@@ -337,7 +337,8 @@ func (c *compound) opCreate() uint32 {
 		// The mode of a symbolic link means nothing.
 		attrs.Mode = nil
 	}
-	if st := c.applyAttrs(a.Ino, &attrs); st != OK {
+	// In a replay, what the request made may be gone again.
+	if st := c.applyAttrs(a.Ino, &attrs); st != OK && !(c.replaying && st == ErrStale) {
 		return st
 	}
 	c.setFH(&a)
@@ -354,7 +355,7 @@ func (c *compound) opRemove() uint32 {
 	if !c.fh.set {
 		return ErrNofilehandle
 	}
-	cinfo, err := c.fs.Remove(c.ctx, c.cred, c.fh.ino, name)
+	cinfo, err := c.fs.Remove(c.onceCtx(), c.cred, c.fh.ino, name)
 	if errors.Is(err, vfs.ErrNotDir) {
 		return c.notDir(c.fh.ino)
 	}
@@ -383,7 +384,7 @@ func (c *compound) opRename() uint32 {
 	if newStatus != OK {
 		return newStatus
 	}
-	src, dst, err := c.fs.Rename(c.ctx, c.cred, c.savedFH.ino, oldName, c.fh.ino, newName)
+	src, dst, err := c.fs.Rename(c.onceCtx(), c.cred, c.savedFH.ino, oldName, c.fh.ino, newName)
 	if err != nil {
 		return c.status(err)
 	}
@@ -400,7 +401,7 @@ func (c *compound) opLink() uint32 {
 	if !c.fh.set || !c.savedFH.set {
 		return ErrNofilehandle
 	}
-	cinfo, err := c.fs.Link(c.ctx, c.cred, c.savedFH.ino, c.fh.ino, name)
+	cinfo, err := c.fs.Link(c.onceCtx(), c.cred, c.savedFH.ino, c.fh.ino, name)
 	if errors.Is(err, vfs.ErrPerm) {
 		// The only thing Link refuses this way is a directory.
 		if a, aerr := c.fs.GetAttr(c.ctx, c.savedFH.ino); aerr == nil && a.Type == vfs.TypeDirectory {
