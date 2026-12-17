@@ -40,6 +40,20 @@ resource "aws_iam_role_policy_attachment" "ssm" {
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 }
 
+# What the collector needs to send metrics to the OTLP endpoint of CloudWatch.
+data "aws_iam_policy_document" "metrics" {
+  statement {
+    actions   = ["cloudwatch:PutMetricData"]
+    resources = ["*"]
+  }
+}
+
+resource "aws_iam_role_policy" "metrics" {
+  name   = "metrics"
+  role   = aws_iam_role.instance.id
+  policy = data.aws_iam_policy_document.metrics.json
+}
+
 resource "aws_iam_role_policy" "bucket" {
   name   = "bucket"
   role   = aws_iam_role.instance.id
@@ -57,7 +71,11 @@ resource "aws_instance" "server" {
   subnet_id              = aws_subnet.this.id
   vpc_security_group_ids = [aws_security_group.server.id]
   iam_instance_profile   = aws_iam_instance_profile.instance.name
-  user_data              = file("${path.module}/server.sh")
+  user_data = templatefile("${path.module}/server.sh", {
+    region          = var.region
+    otelcol_version = var.otelcol_version
+    otelcol_config  = base64encode(file("${path.module}/otelcol.yaml"))
+  })
 
   metadata_options {
     http_tokens = "required"

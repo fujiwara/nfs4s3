@@ -43,6 +43,12 @@ variable "client_volume_size" {
   default     = 50
 }
 
+variable "otelcol_version" {
+  description = "Release of the OpenTelemetry Collector (contrib) on the server."
+  type        = string
+  default     = "0.167.0"
+}
+
 variable "enable_efs" {
   description = "Create the EFS file system of the comparison."
   type        = bool

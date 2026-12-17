@@ -41,7 +41,17 @@ $ terraform destroy   # the bucket is emptied and removed with the rest
 
 The state stays local and is not committed. The AMI is the current Ubuntu 24.04 unless `ami_id` is set; the one that was used is an output and is recorded with the results. `enable_efs=false` leaves EFS out.
 
-An OpenTelemetry collector runs on the server and writes the metrics to a file. That also covers a gap: the metrics have not been sent to a real collector yet.
+### Metrics
+
+An OpenTelemetry Collector (contrib, a pinned release) runs on the server as the relay. Its configuration is [`bench/terraform/otelcol.yaml`](../bench/terraform/otelcol.yaml):
+
+- It receives the metrics of `nfs4s3` over OTLP on `127.0.0.1:4318` (`OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_METRIC_EXPORT_INTERVAL=10000`, since a workload lasts a minute), and reads those of the machine itself (CPU, memory, disk, network), so that ZeroFS, which sends nothing, is at least seen from outside.
+- It sends them to the OTLP endpoint of CloudWatch (`https://monitoring.<region>.amazonaws.com/v1/metrics`, signed with SigV4 by the instance's role, which may `cloudwatch:PutMetricData`), where they are queried with PromQL while the run goes on.
+- It also writes them to a file, which goes into the results: what is in CloudWatch is not something a reader of the repository can look at.
+
+That also covers a gap: the metrics have not been sent to a real collector yet.
+
+To be found out in the run, because the documentation does not say: whether the endpoint exists in ap-northeast-1, and whether it takes the histograms and cumulative sums as the SDK sends them. If it does not, the file is the record, and the collector converts what it can.
 
 ## Workloads
 
@@ -102,7 +112,7 @@ This is a comparison on one machine size with one client, by the author of one o
 - From the server's metrics, per workload: the duration of each NFS operation; the requests to S3 by operation (`nfs4s3.s3.attempts`) and their duration; commits of the metadata and their duration; the write buffer and refused writes.
 - Derived: requests to S3, and their cost, per GiB written, per GiB read cold, and per 1,000 files created; for EFS the cost of the same from its charges for throughput.
 - For ZeroFS and `nfs4s3`: the size of what is in the bucket after workloads 1 and 6, against the size of the files.
-- CPU and memory of the server (`pidstat`), `/proc/self/mountstats` of the client.
+- CPU, memory, disk and network of the server, from the collector, for every target; `/proc/self/mountstats` of the client.
 
 ## The 121 ms of `WRITE`
 
@@ -144,7 +154,8 @@ On-demand prices for ap-northeast-1 from the AWS price lists (`pricing.us-east-1
 | EFS, Elastic throughput, writes | $0.07 per GB | about 12 GiB | $0.84 |
 | EFS, Elastic throughput, reads | $0.04 per GB | about 9 GiB | $0.36 |
 | EFS storage | $0.36 per GB-month | up to 5 GiB for a day | $0.06 |
-| Request metrics in CloudWatch | $0.30 per metric-month | about 32 metrics for 8 hours | $0.11 |
+| Request metrics of S3 in CloudWatch | $0.30 per metric-month | about 32 metrics for 8 hours | $0.11 |
+| Metrics sent to CloudWatch over OTLP | $0.50 per GB (the price for US East; that for Tokyo was not found) | about 0.1 GB | $0.05 |
 | Transfer | | none: same region, gateway endpoint | |
 | Total | | | about $6.4 |
 
@@ -154,7 +165,7 @@ The amounts are the estimates, not the prices: the requests of `nfs4s3` come fro
 
 ## Needed before it can run
 
-- The go-ahead to run `terraform apply` with the profile that was set up for the test on S3, or a profile for it. It creates a VPC, two EC2 instances, a bucket, an EFS file system and an IAM role.
+- The go-ahead to run `terraform apply` with the profile that was set up for the test on S3, or a profile for it. It creates a VPC, two EC2 instances, a bucket, an EFS file system and an IAM role, and the server sends metrics to CloudWatch.
 - The fio job files and the script that runs them on each target.
 
 ## Not in this plan

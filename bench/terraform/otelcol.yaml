@@ -1,0 +1,59 @@
+# The collector on the benchmark server. It takes the metrics of the file
+# server over OTLP and those of the machine, sends them to CloudWatch, and
+# keeps a copy in a file that goes into the results.
+
+extensions:
+  sigv4auth:
+    region: ${env:AWS_REGION}
+    service: monitoring
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+
+  hostmetrics:
+    collection_interval: 10s
+    scrapers:
+      cpu:
+      load:
+      memory:
+      disk:
+      network:
+
+processors:
+  resourcedetection:
+    detectors: [ec2]
+    ec2:
+      resource_attributes:
+        host.id:
+          enabled: true
+        host.type:
+          enabled: true
+        cloud.availability_zone:
+          enabled: true
+
+  # CloudWatch takes at most 1,000 data points in a request.
+  batch:
+    send_batch_size: 200
+    send_batch_max_size: 1000
+    timeout: 10s
+
+exporters:
+  otlphttp/cloudwatch:
+    metrics_endpoint: https://monitoring.${env:AWS_REGION}.amazonaws.com/v1/metrics
+    compression: gzip
+    auth:
+      authenticator: sigv4auth
+
+  file:
+    path: /data/metrics/metrics.jsonl
+
+service:
+  extensions: [sigv4auth]
+  pipelines:
+    metrics:
+      receivers: [otlp, hostmetrics]
+      processors: [resourcedetection, batch]
+      exporters: [otlphttp/cloudwatch, file]
