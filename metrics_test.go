@@ -206,8 +206,9 @@ func TestMetricsOfRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.observeNFS("WRITE", 0, time.Millisecond)
-	m.observeNFS("WRITE", 10008, time.Millisecond)
+	m.observeNFS("WRITE", "unstable", 0, time.Millisecond)
+	m.observeNFS("WRITE", "unstable", 10008, time.Millisecond)
+	m.observeLockWait("inode_read", time.Millisecond)
 	m.observeS3(objstore.OpPut, time.Millisecond, nil)
 	m.observeS3(objstore.OpHead, time.Millisecond, fmt.Errorf("wrapped: %w", objstore.ErrNotFound))
 	m.observeS3(objstore.OpPut, time.Millisecond, objstore.ErrPreconditionFailed)
@@ -226,7 +227,8 @@ func TestMetricsOfRequests(t *testing.T) {
 		`nfs4s3.s3.attempt.duration_count{operation="PutObject"} 2`+"\n",
 		`nfs4s3.nfs.operations{op="WRITE",status="0"} 1`+"\n",
 		`nfs4s3.nfs.operations{op="WRITE",status="10008"} 1`+"\n",
-		`nfs4s3.nfs.operation.duration_count{op="WRITE"} 2`+"\n",
+		`nfs4s3.nfs.operation.duration_count{op="WRITE",stable="unstable"} 2`+"\n",
+		`nfs4s3.lock.wait.duration_count{lock="inode_read"} 1`+"\n",
 		`nfs4s3.s3.requests{op="put",result="ok"} 1`+"\n",
 		`nfs4s3.s3.requests{op="head",result="not_found"} 1`+"\n",
 		`nfs4s3.s3.requests{op="put",result="precondition_failed"} 1`+"\n",

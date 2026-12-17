@@ -38,7 +38,11 @@ type Config struct {
 	OnFenced func(error)
 	// Observe, if set, is called for every operation of every COMPOUND
 	// with its name, its status and the time it took.
-	Observe func(op string, status uint32, d time.Duration)
+	// with the time it took. For WRITE, detail is how stable the client
+	// asked the data to be (unstable, data_sync, file_sync): the first
+	// only fills a buffer, the others wait for the object store. It is
+	// empty for the other operations.
+	Observe func(op, detail string, status uint32, d time.Duration)
 	// Logger receives errors, and at the debug level every operation.
 	Logger *slog.Logger
 	// Now is the clock. Default time.Now.
@@ -339,6 +343,10 @@ type compound struct {
 	d    *xdr.Decoder
 	e    *xdr.Encoder
 
+	// detail is what the current operation says about itself for
+	// Config.Observe.
+	detail string
+
 	fh      fileHandle
 	savedFH fileHandle
 	// stateid is the current stateid: the one the last operation on
@@ -487,7 +495,8 @@ func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.Acce
 			if name == "" {
 				name = "UNKNOWN"
 			}
-			s.cfg.Observe(name, status, time.Since(started))
+			s.cfg.Observe(name, c.detail, status, time.Since(started))
+			c.detail = ""
 		}
 		if s.log.Enabled(ctx, slog.LevelDebug) {
 			name := opNames[resultOp]

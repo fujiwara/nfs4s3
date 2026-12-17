@@ -601,7 +601,7 @@ func TestWriteBackpressure(t *testing.T) {
 	var obsMu sync.Mutex
 	observed := make(map[string]int)
 	fs := stores.open(t, func(o *vfs.Options) { o.BufferLimit = 150_000 })
-	s := startTestServer(t, fs, Config{Observe: func(op string, status uint32, d time.Duration) {
+	s := startTestServer(t, fs, Config{Observe: func(op, detail string, status uint32, d time.Duration) {
 		obsMu.Lock()
 		observed[fmt.Sprint(op, "=", status)]++
 		obsMu.Unlock()

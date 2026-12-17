@@ -101,6 +101,7 @@ type metrics struct {
 	s3Attempts  metric.Int64Counter
 	s3Attempt   metric.Float64Histogram
 	metaCommit  metric.Float64Histogram
+	lockWait    metric.Float64Histogram
 }
 
 // durationBuckets are in seconds, from a millisecond to eight seconds.
@@ -140,16 +141,26 @@ func newMetrics(provider metric.MeterProvider) (*metrics, error) {
 		"Time of an HTTP request to S3 until its response began or it failed, by operation of the S3 API.")
 	m.metaCommit = duration("nfs4s3.meta.commit.duration",
 		"Time to persist a group of metadata changes in the object store.")
+	m.lockWait = duration("nfs4s3.lock.wait.duration",
+		"Time an operation waited for a lock inside the server, by lock: inode_read and inode_write order the changes of an inode, file_flush lets one operation at a time flush a file. A flush holds inode_write while it waits for S3.")
 	return m, errors.Join(errs...)
 }
 
 // The requests are counted when the caller is gone, too.
 var background = context.Background()
 
-func (m *metrics) observeNFS(op string, status uint32, d time.Duration) {
+func (m *metrics) observeNFS(op, detail string, status uint32, d time.Duration) {
 	opAttr := attribute.String("op", op)
 	m.nfsOps.Add(background, 1, metric.WithAttributes(opAttr, attribute.String("status", strconv.FormatUint(uint64(status), 10))))
+	if op == "WRITE" && detail != "" {
+		m.nfsDuration.Record(background, d.Seconds(), metric.WithAttributes(opAttr, attribute.String("stable", detail)))
+		return
+	}
 	m.nfsDuration.Record(background, d.Seconds(), metric.WithAttributes(opAttr))
+}
+
+func (m *metrics) observeLockWait(lock string, d time.Duration) {
+	m.lockWait.Record(background, d.Seconds(), metric.WithAttributes(attribute.String("lock", lock)))
 }
 
 func (m *metrics) observeS3(op objstore.Op, d time.Duration, err error) {

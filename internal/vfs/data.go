@@ -124,6 +124,9 @@ type pendingAttr struct {
 // lockBuffer returns the buffer of a file with flushMu held, or nil when
 // there is none and create is false. Release it with unlockBuffer.
 func (fs *FS) lockBuffer(ino uint64, create bool) *fileBuf {
+	if fs.opts.ObserveWait != nil {
+		defer fs.observeWait("file_flush", time.Now())
+	}
 	for {
 		fs.bufMu.Lock()
 		b := fs.bufs[ino]

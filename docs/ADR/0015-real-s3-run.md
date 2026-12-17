@@ -55,6 +55,6 @@ The same test did 7.1 GB of writes in ten minutes against versitygw. The workers
 ## Consequences
 
 - The conditional writes, multipart uploads, listing and deletion that the server relies on work on Amazon S3 as on versitygw, as far as ten minutes show. No request failed, so the retries were not exercised there.
-- A WRITE takes 121 ms on average, which is long for an operation that fills a buffer. Not looked into yet.
+- A WRITE takes 121 ms on average, which is long for an operation that fills a buffer. Not looked into yet. (Since explained: these were synchronous writes, see [ADR 0021](0021-write-latency.md).)
 - There is still no benchmark and no tuning of the defaults.
 - The faults of the proxy are random, and a seed does not repeat a run: which request meets which fault depends on their order.

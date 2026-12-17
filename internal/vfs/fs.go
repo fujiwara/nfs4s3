@@ -68,6 +68,12 @@ type Options struct {
 	// segment then holds what queued up while all uploaders were busy.
 	GroupCommitWindow time.Duration
 
+	// ObserveWait, if set, is called with the time an operation waited
+	// for a lock: inode_read and inode_write are the locks that order the
+	// changes of an inode, file_flush is the one that lets a file be
+	// flushed by one operation at a time.
+	ObserveWait func(lock string, d time.Duration)
+
 	// Cache, if set, serves the reads of segments.
 	Cache *blockcache.Cache
 
@@ -404,6 +410,9 @@ func stripe(ino uint64) int {
 // operations on several inodes cannot deadlock. It returns the unlock
 // function.
 func (fs *FS) lock(inos ...uint64) func() {
+	if fs.opts.ObserveWait != nil {
+		defer fs.observeWait("inode_write", time.Now())
+	}
 	stripes := make([]int, 0, len(inos))
 	for _, ino := range inos {
 		stripes = append(stripes, stripe(ino))
@@ -422,8 +431,15 @@ func (fs *FS) lock(inos ...uint64) func() {
 
 func (fs *FS) rlock(ino uint64) func() {
 	l := &fs.locks[stripe(ino)]
+	if fs.opts.ObserveWait != nil {
+		defer fs.observeWait("inode_read", time.Now())
+	}
 	l.RLock()
 	return l.RUnlock
+}
+
+func (fs *FS) observeWait(lock string, since time.Time) {
+	fs.opts.ObserveWait(lock, time.Since(since))
 }
 
 // getInode reads an inode. It returns ErrStale when there is none, which is

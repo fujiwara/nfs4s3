@@ -455,8 +455,13 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 		RepackThreshold: cli.Serve.RepackThreshold,
 		RepackLimit:     vfs.DefaultGCOptions().RepackLimit,
 	}
+	var observeWait func(string, time.Duration)
+	if m != nil {
+		observeWait = m.observeLockWait
+	}
 	fs, err := vfs.Open(ctx, meta, objs, vfs.Options{
 		FSID:              cli.FSID,
+		ObserveWait:       observeWait,
 		DisableRootSquash: cli.Serve.NoRootSquash,
 		GCInterval:        gcInterval,
 		SegmentTargetSize: int64(cli.Serve.SegmentSize),

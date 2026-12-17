@@ -4,13 +4,13 @@ Status: planned, not run.
 
 ## What it is for
 
-The design asks for baseline numbers of performance and of requests to S3 (milestone M6). So far there are only by-products of the long-running test on a real S3 ([ADR 0015](ADR/0015-real-s3-run.md)): no throughput, no IOPS, and one number that is not understood (a mean of 121 ms for `WRITE`).
+The design asks for baseline numbers of performance and of requests to S3 (milestone M6). So far there are only by-products of the long-running test on a real S3 ([ADR 0015](ADR/0015-real-s3-run.md)): no throughput, no IOPS, and a mean of 121 ms for `WRITE` from a client outside of AWS.
 
 The run is to answer:
 
 1. How fast are sequential and random reads and writes through a Linux client, and what bounds them?
 2. How many metadata operations per second, and what does one cost in requests to S3?
-3. Why does a `WRITE` take 121 ms on average?
+3. What does a synchronous write cost inside a region? (Why it took 121 ms from outside is known, see below.)
 4. How long does a start take as the metadata grows?
 5. Where does it stand next to what one would use instead: ZeroFS, which also keeps a file system in S3, and Amazon EFS, the managed NFS?
 
@@ -116,15 +116,7 @@ This is a comparison on one machine size with one client, by the author of one o
 
 ## The 121 ms of `WRITE`
 
-Three explanations, each with the observation that tells it:
-
-| Explanation | Seen as |
-|---|---|
-| The client writes synchronously (`FILE_SYNC`), so a `WRITE` includes an upload and a commit | `WRITE` and `COMMIT` durations by workload: 4 against 5 |
-| The write buffer is full and writes wait or are refused | `write_buffer.size` at the limit, `write.refused`, `NFS4ERR_DELAY` |
-| Writes wait for a lock that a flush of the same file holds | `WRITE` slow in 5 while the buffer is far from its limit |
-
-If none of them fits, the server gets a trace of one slow `WRITE` before the benchmark is repeated.
+Answered without EC2, see [ADR 0021](ADR/0021-write-latency.md): they were synchronous writes, and each is an upload of the metadata and a look at the head, one after the other, plus the upload of a segment for data that is not stored inline. What is left for this run is the size of those numbers inside a region, from workloads 4 and 5 and the `stable` attribute of the `WRITE` durations.
 
 ## Procedure
 

@@ -375,6 +375,9 @@ func (c *compound) opRead() uint32 {
 	return OK
 }
 
+// stableNames are the values of stable_how4 as the metrics name them.
+var stableNames = [...]string{unstable4: "unstable", dataSync4: "data_sync", fileSync4: "file_sync"}
+
 func (c *compound) opWrite() uint32 {
 	id := decodeStateid(c.d)
 	offset := c.d.Uint64()
@@ -389,6 +392,7 @@ func (c *compound) opWrite() uint32 {
 	if stable > fileSync4 {
 		return ErrInval
 	}
+	c.detail = stableNames[stable]
 	if st := c.checkStateid(id, c.fh.ino, shareAccessWrite); st != OK {
 		return st
 	}
