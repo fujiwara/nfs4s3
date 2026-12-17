@@ -1,12 +1,17 @@
 # Functions for the scripts that test the server with real clients. They
 # expect $root (the repository), $work (a scratch directory) and the array
-# pids, and set s3_container, s3_args and nfs_port. The caller cleans up:
+# pids, and set s3_container, s3_args, s3_direct_args and nfs_port. The caller cleans up:
 # calls stop_nfs, kills the pids and removes the container.
 #
 # With S3_BUCKET set, they use that bucket, which must exist, with the
 # credentials and the region of the environment, instead of an S3 server of
 # their own. Every run creates a file system of its own in it (S3_FS_ID, by
 # default named after the time) and leaves it there.
+#
+# With S3FAULT_ARGS set, the server reaches the S3 server of the test through
+# the s3fault proxy with those arguments, such as "-delay-reply 50ms -fault
+# SlowDown:1%": an S3 as slow as a distant one, and one that fails. Creating
+# the file system and checking it go to the S3 server directly.
 
 free_port() {
     python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
@@ -15,6 +20,11 @@ free_port() {
 # start_s3 runs an S3 server in a container and creates a bucket.
 start_s3() {
 if [ -n "${S3_BUCKET:-}" ]; then
+    if [ -n "${S3FAULT_ARGS:-}" ]; then
+        echo "S3FAULT_ARGS needs the S3 server of the test: a real S3 does not take requests signed for a proxy" >&2
+        return 1
+    fi
+    s3_direct_args=()
     s3_bucket=$S3_BUCKET
     s3_fs_id=${S3_FS_ID:-test-$(date +%Y%m%d-%H%M%S)-$$}
     s3_args=()
@@ -66,6 +76,45 @@ for attempt in range(100):
         if attempt == 99: raise
         time.sleep(0.2)
 PY
+s3_direct_args=("${s3_args[@]}")
+if [ -n "${S3FAULT_ARGS:-}" ]; then
+    start_s3fault
+fi
+}
+
+# start_s3fault puts the s3fault proxy, in the version of go.mod, in front of
+# the S3 server.
+start_s3fault() {
+    (cd "$root" && go build -o "$work/s3fault" github.com/fujiwara/s3fault/cmd/s3fault)
+    local port
+    port=$(free_port)
+    # shellcheck disable=SC2086
+    "$work/s3fault" -listen "127.0.0.1:$port" -target "$endpoint" $S3FAULT_ARGS >"$work/s3fault.log" 2>&1 &
+    s3fault_pid=$!
+    pids+=("$s3fault_pid")
+    for _ in $(seq 100); do
+        if curl --silent --output /dev/null "http://127.0.0.1:$port"; then break; fi
+        if ! kill -0 "$s3fault_pid" 2>/dev/null; then
+            cat "$work/s3fault.log" >&2
+            return 1
+        fi
+        sleep 0.1
+    done
+    s3_args=(--endpoint "http://127.0.0.1:$port" --path-style)
+    echo "S3 through s3fault $S3FAULT_ARGS"
+}
+
+# stop_s3fault stops the proxy and prints how often it injected what.
+stop_s3fault() {
+    if [ -z "${s3fault_pid:-}" ]; then
+        return 0
+    fi
+    kill "$s3fault_pid" 2>/dev/null || true
+    while kill -0 "$s3fault_pid" 2>/dev/null; do
+        sleep 0.1
+    done
+    echo "--- s3fault ---"
+    sed -n '/ [0-9]* requests$/,$p' "$work/s3fault.log"
 }
 
 # start_nfs builds the server, creates a file system and serves it on
@@ -74,8 +123,10 @@ start_nfs() {
     go build -o "$work/nfs4s3" "$root/cmd/nfs4s3"
     nfs_port=$(free_port)
     nfs_common=(--bucket "$s3_bucket" --fs-id "$s3_fs_id" "${s3_args[@]}" --dir "$work/local")
+    # For the commands that are not under test: no proxy.
+    nfs_direct=(--bucket "$s3_bucket" --fs-id "$s3_fs_id" "${s3_direct_args[@]}" --dir "$work/local")
     nfs_serve_args=("$@")
-    "$work/nfs4s3" "${nfs_common[@]}" init --root-mode 1777
+    "$work/nfs4s3" "${nfs_direct[@]}" init --root-mode 1777
     run_nfs
 }
 

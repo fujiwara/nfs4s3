@@ -309,6 +309,50 @@ func TestExclusiveCreateAcrossRestart(t *testing.T) {
 	}
 }
 
+// A client that did not get the reply to a request before the server died
+// sends it again to the next instance. The replies of a session do not
+// outlive the server, so a rename, a remove or a link that was done is
+// executed a second time and fails. This test states that behavior; see
+// docs/known-issues.md.
+func TestRepeatAfterRestart(t *testing.T) {
+	stores := newTestStores(t)
+	start := func() *testClient {
+		s := startTestServer(t, stores.open(t), Config{})
+		s.endGrace()
+		return s.connect(t, alice)
+	}
+	var res openResult
+	var fh []byte
+	c := start()
+	for _, name := range []string{"renamed", "removed", "linked"} {
+		c.ok(putrootfh(), open(openArgs{access: shareAccessBoth, create: true, name: name, attrs: modeAttr(0o644)}, &res))
+	}
+	c.ok(putrootfh(), lookup("linked"), getfh(&fh))
+	requests := []struct {
+		name string
+		ops  []op
+		want uint32
+	}{
+		{"rename", []op{putrootfh(), savefh(), rename("renamed", "new")}, ErrNoent},
+		{"remove", []op{putrootfh(), remove("removed", nil)}, ErrNoent},
+		{"link", []op{putfh(fh), savefh(), putrootfh(), link("link")}, ErrExist},
+	}
+	for _, r := range requests {
+		c.ok(r.ops...)
+	}
+
+	// The server is gone before the client has read the replies.
+	c = start()
+	for _, r := range requests {
+		t.Run(r.name, func(t *testing.T) { c.fail(r.want, r.ops...) })
+	}
+	// What the requests did is there.
+	c.ok(putrootfh(), lookup("new"))
+	c.ok(putrootfh(), lookup("link"))
+	c.fail(ErrNoent, putrootfh(), lookup("renamed"))
+	c.fail(ErrNoent, putrootfh(), lookup("removed"))
+}
+
 func TestWantDelegation(t *testing.T) {
 	s := newTestServer(t)
 	c := s.connect(t, alice)

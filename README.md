@@ -155,6 +155,8 @@ Every test in the VM ends with `nfs4s3 fsck --verify-data`, a `nfs4s3 gc`, and t
 
 `make test-soak` first runs `TestSoak`: random operations on the VFS, checked against a model, while requests to the object store fail, the garbage collection runs back to back and the file system restarts, with the consistency check after every round. Then it does the same kind of work from the Linux VM through a mount, while the server is killed and restarted every few minutes and collects garbage every 15 seconds. See [ADR 0013](docs/ADR/0013-long-running-test.md).
 
+In the part with the Linux client the server reaches S3 through the [s3fault](https://github.com/fujiwara/s3fault) proxy, which holds every response back for 50 ms, as a distant S3 does, and fails or delays some requests (`SOAK_S3FAULT_ARGS`). Any test with a real client takes such a proxy with `S3FAULT_ARGS`, for example `S3FAULT_ARGS="-delay-reply 50ms" make test-linux-client`.
+
 The tests with a real client start their own S3 server in a container. With `S3_BUCKET` set they use that bucket instead, which must exist, with the AWS credentials and region of the environment; every run creates a file system of its own in it and leaves it there. See [ADR 0015](docs/ADR/0015-real-s3-run.md) for a run on Amazon S3 and what it costs.
 
 `make test-pynfs` builds [pynfs](https://git.linux-nfs.org/?p=cdmackay/pynfs.git) in a container and runs its NFSv4.1 tests, including those that restart the server. The tests that are expected to fail, with the reasons, are in `scripts/pynfs/expected-failures.txt`; the run fails if any other test fails. Arguments for pynfs go in `PYNFS_ARGS`, for example `make test-pynfs PYNFS_ARGS="open sequence"`.

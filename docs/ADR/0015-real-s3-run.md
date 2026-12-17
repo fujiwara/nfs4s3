@@ -24,6 +24,18 @@ Whether those renames had been done was not looked at: the workers stopped at th
 
 The server is unchanged. A real application sees that error too, as it does with other NFS servers that keep their reply cache in memory. The remedy would be a persistent session: the reply of an operation stored in the commit of that operation. It is listed in the known issues.
 
+### 3. The local tests get the latency of S3 from a proxy
+
+The failure did not need S3, only its latency. With `S3FAULT_ARGS` the scripts put the proxy of [s3fault](https://github.com/fujiwara/s3fault) (its command, added for this, in the version of `go.mod`) between the server and versitygw. Creating the file system and the checks at the end go to versitygw directly: they are not under test.
+
+With `-delay-reply 50ms` and nothing else, the ten minutes against versitygw gave three repeated requests (two `REMOVE` with `NFS4ERR_NOENT`, one `LINK` with `NFS4ERR_EXIST`), each found done, where they gave none without the delay. That confirms the explanation above.
+
+`make test-soak` now runs its client part with that delay and with faults: 0.5% `SlowDown`, 0.3% `InternalError`, 0.2% broken connections and 0.3% lost replies for reads, deletions and listings, and 500 ms more for 1% of all requests. A first run with such faults (broken connections for writes too) passed, with 307 failed requests of 27,440: 12 commits were retried, 4 requests of the client were answered with `NFS4ERR_DELAY`, one garbage collection failed and the next made up for it.
+
+Requests that write get no broken connection and lose no reply by default. Through a proxy both look the same to the client, a conditional write is not sent again then (ADR 0009), and the start of a server fails when that hits the head of the metadata store (a known issue). The test would fail for that reason about once in a hundred runs.
+
+`TestRepeatAfterRestart` in `internal/nfs4` states the behavior without timing: a rename, a remove and a link, repeated to a server that was started anew, fail with `NFS4ERR_NOENT`, `NFS4ERR_NOENT` and `NFS4ERR_EXIST`.
+
 ## The run that passed
 
 Ten minutes, four workers, the server killed three times, `--flush-interval 2s --segment-size 4MiB --gc-interval 15s --gc-grace 20s`.
@@ -45,3 +57,4 @@ The same test did 7.1 GB of writes in ten minutes against versitygw. The workers
 - The conditional writes, multipart uploads, listing and deletion that the server relies on work on Amazon S3 as on versitygw, as far as ten minutes show. No request failed, so the retries were not exercised there.
 - A WRITE takes 121 ms on average, which is long for an operation that fills a buffer. Not looked into yet.
 - There is still no benchmark and no tuning of the defaults.
+- The faults of the proxy are random, and a seed does not repeat a run: which request meets which fault depends on their order.

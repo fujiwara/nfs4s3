@@ -10,6 +10,9 @@
 #   GUEST_SCRIPT  script to run in the guest (default: scripts/linux-client-guest.sh)
 #   SERVE_ARGS    more arguments for the serve command
 #   GUEST_ENV     variable assignments for the guest script, such as "SOAK_SECONDS=600"
+#   S3_BUCKET     use this bucket of a real S3 instead of an S3 server in a container
+#   S3FAULT_ARGS  arguments for the s3fault proxy between the server and S3,
+#                 such as "-delay-reply 50ms -fault SlowDown:1%"
 #   KEEP          set to keep the work directory for inspection
 set -euo pipefail
 
@@ -104,16 +107,17 @@ stop_nfs
 while kill -0 "$(cat "$work/nfs.pid")" 2>/dev/null; do
     sleep 0.1
 done
+stop_s3fault
 consistent=ok
 check_fs() {
     echo "--- fsck $1 ---"
-    if ! "$work/nfs4s3" "${nfs_common[@]}" --log-level warn fsck --verify-data; then
+    if ! "$work/nfs4s3" "${nfs_direct[@]}" --log-level warn fsck --verify-data; then
         consistent=no
     fi
 }
 check_fs "after the server stopped"
 echo "--- gc ---"
-"$work/nfs4s3" "${nfs_common[@]}" --log-level warn gc || consistent=no
+"$work/nfs4s3" "${nfs_direct[@]}" --log-level warn gc || consistent=no
 check_fs "after the garbage collection"
 
 cp "$work/server.log" "$cache/last-server.log"
