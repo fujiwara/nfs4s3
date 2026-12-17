@@ -23,12 +23,23 @@ There are no targets to meet. The result is a table of baselines and a list of w
 | Region | ap-northeast-1, one availability zone |
 | Server | `m7gd.xlarge` (4 vCPU, 16 GiB, local NVMe for `--dir`), Ubuntu 24.04 |
 | Client | `c7g.xlarge` (4 vCPU, 8 GiB), Ubuntu 24.04, kernel 6.8 as in the client tests |
-| Network | same subnet; a gateway endpoint for S3, so that nothing goes through a NAT gateway |
-| Bucket | the test bucket that exists (objects expire after a day), a new `--fs-id` per configuration |
+| Network | a VPC of its own with one public subnet; a gateway endpoint for S3; no NAT gateway, no inbound rule from outside |
+| Bucket | a bucket of its own (objects expire after a day), a new `--fs-id` per configuration |
 | Access | Systems Manager sessions, no inbound SSH; an instance profile that can reach the one bucket |
 | Mount | `vers=4.1,hard,rsize=1048576,wsize=1048576`, and once with `nconnect=4` |
 
 Server and client are two machines because that is how it is used, and so that the client's page cache and CPU do not compete with the server.
+
+All of it, the VPC included, is defined with Terraform in [`bench/terraform`](../bench/terraform), so that the run can be repeated in any account and nothing is left after `terraform destroy`:
+
+```console
+$ cd bench/terraform
+$ terraform init
+$ terraform apply     # outputs the bucket, the instance ids, the addresses to mount
+$ terraform destroy   # the bucket is emptied and removed with the rest
+```
+
+The state stays local and is not committed. The AMI is the current Ubuntu 24.04 unless `ami_id` is set; the one that was used is an output and is recorded with the results. `enable_efs=false` leaves EFS out.
 
 An OpenTelemetry collector runs on the server and writes the metrics to a file. That also covers a gap: the metrics have not been sent to a real collector yet.
 
@@ -55,7 +66,7 @@ The same client runs the workloads 1 to 7 against three other targets. Each runs
 |---|---|---|
 | gp3 volume of the client | ext4, 3,000 IOPS and 125 MiB/s as it comes | local; the upper bound of what the client can do |
 | [ZeroFS](https://github.com/Barre/ZeroFS) | the newest release, on the server machine in place of `nfs4s3`, the same bucket under its own prefix, its cache on the local NVMe | its NFS server (NFSv3) and its own 9P client (`zerofs mount`), which its documentation recommends |
-| Amazon EFS | Regional, General Purpose, Elastic throughput, a mount target in the client's subnet | `vers=4.1,hard,rsize=1048576,wsize=1048576,noresvport`, and once with `nconnect=4` |
+| Amazon EFS | Regional, General Purpose, Elastic throughput, a mount target in the client's subnet | `vers=4.1,hard,rsize=1048576,wsize=1048576,noresvport` |
 
 So that the numbers can be compared:
 
@@ -66,6 +77,18 @@ So that the numbers can be compared:
 - EFS is Regional and not One Zone, because the bucket also keeps its data in several availability zones.
 - For workload 4, what each target promises when `fsync` returns is written down next to the number: where the data is by then (S3, a local disk, several zones). A fast `fsync` that has not reached S3 is a different thing from a slow one that has.
 - Workload 8 (start-up) runs for ZeroFS as well, and not for EFS.
+
+EFS with Elastic throughput charges for every GiB that is read or written, and counts a read or write of less than 32 KiB as 32 KiB, so 4 KiB blocks cost eight times their size. To keep that small, the jobs on EFS are bounded by size and not by time, and run once:
+
+| Workload on EFS | Bound |
+|---|---|
+| 1, 2 Sequential | one file of 2 GiB, written once and read once, with 1 job and with 4 |
+| 3 Random read | 20,000 reads per variation |
+| 4, 5 Random write | 20,000 writes per variation |
+| 6 Small files | as elsewhere: 10,000 files |
+| 7 A real tree | as elsewhere |
+
+No `nconnect` variation and no warm reads (EFS has no cache of ours to warm). That is about 12 GiB written and 9 GiB read as EFS counts them. One run in place of the median of three is weaker; the spread of the runs on the other targets says how much weaker. Bursting throughput would cost nothing per GiB, but it is not what a new file system gets and it caps a small one at its burst rate, so it would not be the EFS that one would use.
 
 The variations that are settings of `nfs4s3` (`--read-ahead`, `--flush-interval`) are not repeated on the other targets; they run with their defaults, and one further run of ZeroFS may use settings its documentation recommends for throughput, reported separately.
 
@@ -95,12 +118,12 @@ If none of them fits, the server gets a trace of one slow `WRITE` before the ben
 
 ## Procedure
 
-1. Create the instances, the endpoint, the instance profile, the EFS file system with its mount target, and the request metrics of the bucket from one CloudFormation template (to be written with the scripts, under `scripts/bench/`), so that deleting the stack removes everything.
-2. Build `nfs4s3` for linux/arm64 locally, copy it and the fio job files over. Install the release of ZeroFS for arm64 on the server and on the client.
+1. `terraform apply` in `bench/terraform`.
+2. Build `nfs4s3` for linux/arm64 locally, and copy it and the fio job files (to be written, under `bench/`) to the instances by way of the bucket. Install the release of ZeroFS for arm64 on the server and on the client.
 3. For each workload: `mkfs` with a new `--fs-id`, start the server, mount, run, collect the fio output and the metrics file, unmount, stop.
 4. `fsck --verify-data` after the workloads that write, as in the client tests.
 5. The same workloads on the gp3 volume, on ZeroFS (over NFS, then over 9P) and on EFS.
-6. Copy the results back, delete the stack and what ZeroFS left in the bucket.
+6. Copy the results back by way of the bucket, then `terraform destroy`.
 
 About six hours, most of it unattended: three for `nfs4s3` with its variations, two for ZeroFS, one for EFS and gp3.
 
@@ -113,18 +136,18 @@ Prices are from memory and to be checked before the run.
 | Two instances for 8 hours | about $3 |
 | Requests to S3 by `nfs4s3`: about 100,000 writes and 300,000 reads | about $0.6 |
 | Requests to S3 by ZeroFS | unknown; taken as the same, about $0.6 |
-| EFS, Elastic throughput: about 60 GiB written and 110 GiB read | about $8 to $10 |
+| EFS, Elastic throughput: about 12 GiB written and 9 GiB read | about $1.5 |
 | Storage in S3 and EFS: up to 40 GiB for a day | about $0.1 |
 | Request metrics in CloudWatch | cents |
 | Transfer | none: same region, gateway endpoint |
-| Total | $12 to $15 |
+| Total | $6 to $7 |
 
-The requests of `nfs4s3` are an estimate from the long-running test (16,000 writes in ten minutes at its load). EFS is most of the total, because it charges for every GiB read and written; with one run per workload in place of three it comes to about $3.
+The requests of `nfs4s3` are an estimate from the long-running test (16,000 writes in ten minutes at its load). EFS with the same jobs as the other targets would have been $8 to $10; bounded as above it is no longer the largest part.
 
 ## Needed before it can run
 
-- The go-ahead to create EC2 instances, a VPC endpoint, an EFS file system, request metrics on the bucket and an IAM role with the profile that was set up for the test on S3, or a profile for it.
-- Which VPC and subnet to use, or the default VPC.
+- The go-ahead to run `terraform apply` with the profile that was set up for the test on S3, or a profile for it. It creates a VPC, two EC2 instances, a bucket, an EFS file system and an IAM role.
+- The fio job files and the script that runs them on each target.
 
 ## Not in this plan
 
