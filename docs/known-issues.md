@@ -23,6 +23,7 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 - **Blocking locks are polled.** `READW_LT` and `WRITEW_LT` are answered like the non-blocking kinds, so a waiting client retries on its own schedule and can be overtaken.
 - **A client that misses its lease loses its state at once**, even if nobody else wants what it holds. The server is not "courteous".
 - **Removing a file that the same Linux client has open is not tested with a real client**: Linux renames such a file instead (`.nfsXXXX`). The server's own handling is covered by the Go tests only.
+- **A request that is repeated after a restart of the server can fail although it was done.** The replies of a session are kept in memory. A client that did not get the reply to a `RENAME`, `REMOVE` or `LINK` before the server died sends it again to the next instance, which finds the work done and answers `NFS4ERR_NOENT` or `NFS4ERR_EXIST`; the application sees that error. Exclusive creates are exempt (their verifier is stored). The window is the time of a commit, so it is wider on a real S3 (75 ms) than in the local tests; see [ADR 0015](ADR/0015-real-s3-run.md). Closing it means storing replies in the commit of their operation (a persistent session).
 - **The size of a reply is checked after the operations ran.** `NFS4ERR_REP_TOO_BIG` and `NFS4ERR_REP_TOO_BIG_TO_CACHE` can therefore follow an operation that already took effect. Clients size their sessions so that this does not happen.
 
 ## Metadata store (SQLite + Litestream)
@@ -49,6 +50,7 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 - **A large conditional single-part PUT that fails early can break the connection** on some servers; see the comment on `S3.Put`.
 - **A start can fail when the reply to the write of the head object is lost.** The head of the metadata store is written with `If-Match`; such a write is not sent again when its outcome is unknown (see [ADR 0009](ADR/0009-s3-transport-faults.md)), and opening the store then fails. Starting again works.
 - **Only the start of a response has a timeout** (30 s). A server that stops in the middle of a response body holds a read until its caller gives up; the block cache does after a minute, other readers have no limit of their own.
+- **Little has run against a real S3**: the long-running test with the Linux client, for ten minutes (ADR 0015). No benchmark, no other test.
 - **Failures below the SDK are tested against versitygw only.** How a real S3 answers a repeated `CompleteMultipartUpload` or a throttled request may differ.
 
 ## CI

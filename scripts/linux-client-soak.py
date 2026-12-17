@@ -8,6 +8,12 @@ files in directories of their own, and compare everything they read with
 what they wrote. Meanwhile the server is killed and started again every
 RESTART-SECONDS. At the end everything is compared once more, and again
 after mounting anew, so that nothing comes from the cache of the client.
+
+The server forgets its replies when it is killed. A client that did not get
+the reply to a rename, a link or a remove sends the request again to the new
+server, which finds the work done and answers with an error. The workers
+accept that error, when the server was restarted during the call and the
+directory is as the operation leaves it.
 """
 
 import collections
@@ -17,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 
 mnt, seconds, restart_every, nfs_port, http_port = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5]
@@ -24,6 +31,22 @@ deadline = time.time() + seconds
 failures = []
 counts = collections.Counter()
 count_lock = threading.Lock()
+restarts = 0  # counts the beginning and the end of every restart: odd during one
+
+
+def repeated(op, error, done):
+    """Runs op. If it fails with the error that a second execution gives, the
+    server was restarted meanwhile and done() says the first one happened,
+    that is no failure."""
+    before = restarts
+    try:
+        op()
+    except error:
+        if restarts == before and before % 2 == 0:
+            raise
+        if not done():
+            raise RuntimeError("an operation that was repeated after a restart failed, and it was not done before")
+        count("repeated after a restart")
 
 
 def count(what, n=1):
@@ -52,8 +75,8 @@ class Worker(threading.Thread):
         try:
             while time.time() < deadline and not failures:
                 self.step()
-        except Exception as e:
-            failures.append(f"worker {self.i}: {e!r}")
+        except Exception:
+            failures.append(f"worker {self.i}: {traceback.format_exc()}")
 
     def write(self, name, off, data, sync):
         content = self.files[name]
@@ -115,17 +138,21 @@ class Worker(threading.Thread):
             if len(names) > 1 and rng.randrange(2) == 0:
                 to = rng.choice(names)
             if self.files.get(to) is not content:
-                os.rename(self.path(name), self.path(to))
+                src, dst = self.path(name), self.path(to)
+                repeated(lambda: os.rename(src, dst), FileNotFoundError,
+                         lambda: os.path.exists(dst) and not os.path.exists(src))
                 self.files[to] = content
                 self.files.pop(name)
                 count("rename")
         elif op < 69:
             to = self.new_name()
-            os.link(self.path(name), self.path(to))
+            src, dst = self.path(name), self.path(to)
+            repeated(lambda: os.link(src, dst), FileExistsError, lambda: os.path.samefile(src, dst))
             self.files[to] = content
             count("link")
         elif op < 78:
-            os.unlink(self.path(name))
+            src = self.path(name)
+            repeated(lambda: os.unlink(src), FileNotFoundError, lambda: not os.path.exists(src))
             self.files.pop(name)
             count("remove")
         else:
@@ -148,8 +175,11 @@ def restarter():
     """Kills the server and starts it again, as a crash would."""
     while time.time() + restart_every < deadline and not failures:
         time.sleep(restart_every)
+        global restarts
+        restarts += 1
         try:
             urllib.request.urlopen(f"http://10.0.2.2:{http_port}/restart", timeout=300).read()
+            restarts += 1
             count("server restarts")
             print(f"{int(deadline - time.time())}s left: the server was restarted; {dict(counts)}", flush=True)
         except Exception as e:

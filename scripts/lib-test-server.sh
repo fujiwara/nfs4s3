@@ -1,7 +1,12 @@
 # Functions for the scripts that test the server with real clients. They
 # expect $root (the repository), $work (a scratch directory) and the array
-# pids, and set s3_container, endpoint and nfs_port. The caller cleans up:
+# pids, and set s3_container, s3_args and nfs_port. The caller cleans up:
 # calls stop_nfs, kills the pids and removes the container.
+#
+# With S3_BUCKET set, they use that bucket, which must exist, with the
+# credentials and the region of the environment, instead of an S3 server of
+# their own. Every run creates a file system of its own in it (S3_FS_ID, by
+# default named after the time) and leaves it there.
 
 free_port() {
     python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'
@@ -9,12 +14,22 @@ free_port() {
 
 # start_s3 runs an S3 server in a container and creates a bucket.
 start_s3() {
+if [ -n "${S3_BUCKET:-}" ]; then
+    s3_bucket=$S3_BUCKET
+    s3_fs_id=${S3_FS_ID:-test-$(date +%Y%m%d-%H%M%S)-$$}
+    s3_args=()
+    echo "using the bucket $s3_bucket, file system $s3_fs_id"
+    return 0
+fi
+s3_bucket=nfs4s3-test
+s3_fs_id=fs1
 export AWS_ACCESS_KEY_ID=nfs4s3test AWS_SECRET_ACCESS_KEY=nfs4s3testsecret AWS_REGION=us-east-1
 s3_container=$(docker run --detach --rm --publish 127.0.0.1::7070 \
     --env ROOT_ACCESS_KEY=$AWS_ACCESS_KEY_ID --env ROOT_SECRET_KEY=$AWS_SECRET_ACCESS_KEY \
     versity/versitygw:v1.12.0 posix /tmp)
 s3_port=$(docker port "$s3_container" 7070/tcp | head -n 1 | sed 's/.*://')
 endpoint=http://127.0.0.1:$s3_port
+s3_args=(--endpoint "$endpoint" --path-style)
 for _ in $(seq 100); do
     if curl --silent --output /dev/null "$endpoint"; then break; fi
     sleep 0.1
@@ -58,7 +73,7 @@ PY
 start_nfs() {
     go build -o "$work/nfs4s3" "$root/cmd/nfs4s3"
     nfs_port=$(free_port)
-    nfs_common=(--bucket nfs4s3-test --fs-id fs1 --endpoint "$endpoint" --path-style --dir "$work/local")
+    nfs_common=(--bucket "$s3_bucket" --fs-id "$s3_fs_id" "${s3_args[@]}" --dir "$work/local")
     nfs_serve_args=("$@")
     "$work/nfs4s3" "${nfs_common[@]}" init --root-mode 1777
     run_nfs
