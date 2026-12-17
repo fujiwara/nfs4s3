@@ -405,6 +405,73 @@ func TestGCLeavesFlightsAlone(t *testing.T) {
 	env.checkStore(true)
 }
 
+// TestGCLeavesNewFlightsAlone checks the same for a segment that is created
+// after the run of the GC began: it is among the records the run reads as
+// soon as one of its flushes has committed.
+func TestGCLeavesNewFlightsAlone(t *testing.T) {
+	env := newEnv(t, func(o *Options) {
+		o.GroupCommitWindow = 100 * time.Millisecond
+		o.Uploaders = 1
+	})
+	ctx := t.Context()
+	a := env.create(alice, RootIno, "a", 0o644)
+	b := env.create(alice, RootIno, "b", 0o644)
+
+	release := make(chan struct{})
+	letGo := sync.OnceFunc(func() { close(release) })
+	defer letGo()
+	var wg sync.WaitGroup
+	var once sync.Once
+	env.fs.gcBeforeScan = func() {
+		once.Do(func() {
+			env.write(alice, a.Ino, 0, pattern(10_000, 1))
+			env.write(alice, b.Ino, 0, pattern(10_000, 2))
+			// Hold the commit of the flush of b, and let all others pass.
+			held := make(chan struct{})
+			var holdOnce sync.Once
+			env.disk.SetHook(func(batch *metastore.Batch) error {
+				for _, op := range batch.Ops() {
+					if string(op.Key) == string(inodeKey(b.Ino)) {
+						holdOnce.Do(func() {
+							close(held)
+							<-release
+						})
+					}
+				}
+				return nil
+			})
+			for _, ino := range []uint64{a.Ino, b.Ino} {
+				wg.Go(func() {
+					if err := env.fs.Commit(ctx, ino); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			<-held
+			// The flush of a is through. Remove a: the segment they
+			// share has a record and no reference, and b's are still
+			// to come.
+			for env.attr(a.Ino).Size != 10_000 || len(env.scanAll(extentPrefix(a.Ino))) == 0 {
+				time.Sleep(time.Millisecond)
+			}
+			if _, err := env.fs.Remove(ctx, alice, RootIno, "a"); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	if s := env.gc(eager); s.DeletedSegments != 0 || s.Segments != 0 {
+		t.Errorf("GC during the flight: %+v", s)
+	}
+	if n := len(env.segmentObjects()); n != 1 {
+		t.Fatalf("%d objects, want 1", n)
+	}
+	letGo()
+	wg.Wait()
+	env.disk.SetHook(nil)
+	wantContent(t, env.readAll(alice, b.Ino), pattern(10_000, 2))
+	env.checkStore(true)
+}
+
 // TestGCAccounting checks that bytes a crash left unaccounted are found.
 func TestGCAccounting(t *testing.T) {
 	env := newEnv(t, func(o *Options) {

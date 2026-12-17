@@ -269,11 +269,9 @@ func (fs *FS) LastGC() (GCStats, bool) {
 func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 	var stats GCStats
 
-	// The segments to judge are those that are settled now. Whatever
-	// refers to them is committed, so the scan of the extents below
-	// cannot miss a reference: references to a settled segment only go
-	// away. Segments that appear later are left to the next run.
-	unsettled := fs.flights.unsettled()
+	if fs.gcBeforeScan != nil {
+		fs.gcBeforeScan()
+	}
 	segments := make(map[segment.ID]*gcSegment)
 	err := fs.scan(ctx, []byte{kindSegment}, nil, func(kv metastore.KV) (bool, error) {
 		if len(kv.Key) != 17 {
@@ -284,13 +282,24 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 		if len(kv.Value) != 17 || kv.Value[0] != 1 {
 			return false, fmt.Errorf("%w: record of segment %s", ErrCorrupt, id)
 		}
-		if !unsettled[id] {
-			segments[id] = &gcSegment{id: id, total: binary.BigEndian.Uint64(kv.Value[1:])}
-		}
+		segments[id] = &gcSegment{id: id, total: binary.BigEndian.Uint64(kv.Value[1:])}
 		return true, nil
 	})
 	if err != nil {
 		return stats, err
+	}
+	// The segments to judge are those of them that are settled now.
+	// Whatever refers to them is committed, so the scan of the extents
+	// below cannot miss a reference: references to a settled segment
+	// only go away.
+	//
+	// This must be asked after the records were read, not before. A
+	// segment that was created in between would be unknown to the
+	// answer and yet be among the records, as soon as the first of its
+	// flushes has committed, and be judged while another flush has yet
+	// to commit its reference (tla/Gc.tla).
+	for id := range fs.flights.unsettled() {
+		delete(segments, id)
 	}
 
 	var curIno, curExtents uint64
