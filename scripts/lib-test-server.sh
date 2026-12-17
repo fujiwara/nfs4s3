@@ -154,13 +154,14 @@ stop_nfs() {
     fi
 }
 
-# restart_nfs kills the server, as a crash would, and starts it again.
+# restart_nfs kills the server, as a crash would, and starts it again. With
+# RESTART_SIGNAL=TERM it stops the server as an operator would instead.
 restart_nfs() {
-    kill -KILL "$nfs_pid"
+    kill "-${RESTART_SIGNAL:-KILL}" "$nfs_pid"
     while kill -0 "$nfs_pid" 2>/dev/null; do
         sleep 0.05
     done
-    echo "--- the server was killed and starts again ---" >>"$work/server.log"
+    echo "--- the server was stopped with ${RESTART_SIGNAL:-KILL} and starts again ---" >>"$work/server.log"
     run_nfs
 }
 

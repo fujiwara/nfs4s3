@@ -13,7 +13,8 @@ The server forgets its replies when it is killed. A client that did not get
 the reply to a rename, a link or a remove sends the request again to the new
 server, which finds the work done and answers with an error. The workers
 accept that error, when the server was restarted during the call and the
-directory is as the operation leaves it.
+directory is as the operation leaves it, and make the client forget what it
+has cached, which is wrong after an error for something that happened.
 """
 
 import collections
@@ -47,6 +48,12 @@ def repeated(op, error, done):
         if not done():
             raise RuntimeError("an operation that was repeated after a restart failed, and it was not done before")
         count("repeated after a restart")
+        # The client believes the error. After a rename that it takes for
+        # failed, it goes on using what it had cached for the names: the
+        # target still is the file that the rename replaced, for as long
+        # as that file has another link. Make it look again.
+        with open("/proc/sys/vm/drop_caches", "w") as f:
+            f.write("2\n")
 
 
 def count(what, n=1):
@@ -63,6 +70,10 @@ class Worker(threading.Thread):
         self.rng = random.Random(i)
         self.files = {}  # name -> bytearray; hard links share one
         self.seq = 0
+        self.journal = collections.deque(maxlen=60)  # the last operations, for a failure
+
+    def note(self, *what):
+        self.journal.append(f"{time.strftime('%H:%M:%S')} restarts={restarts} " + " ".join(str(w) for w in what))
 
     def path(self, name):
         return f"{self.dir}/{name}"
@@ -76,7 +87,7 @@ class Worker(threading.Thread):
             while time.time() < deadline and not failures:
                 self.step()
         except Exception:
-            failures.append(f"worker {self.i}: {traceback.format_exc()}")
+            failures.append(f"worker {self.i}: {traceback.format_exc()}the last operations of worker {self.i}:\n  " + "\n  ".join(self.journal))
 
     def write(self, name, off, data, sync):
         content = self.files[name]
@@ -107,6 +118,7 @@ class Worker(threading.Thread):
         if not names or (op < 8 and len(names) < 12):
             name = self.new_name()
             data = rng.randbytes(rng.randrange(0, 200_000))
+            self.note("create", name, len(data))
             with open(self.path(name), "xb") as f:
                 f.write(data)
             self.files[name] = bytearray(data)
@@ -118,15 +130,19 @@ class Worker(threading.Thread):
         if op < 40:
             # Overwrite somewhere, or past the end, which leaves a hole.
             off = rng.randrange(0, len(content) + 50_000)
-            self.write(name, off, rng.randbytes(rng.randrange(1, 100_000)), rng.randrange(4) == 0)
+            data, sync = rng.randbytes(rng.randrange(1, 100_000)), rng.randrange(4) == 0
+            self.note("write", name, "at", off, "bytes", len(data), "size before", len(content), "sync" if sync else "")
+            self.write(name, off, data, sync)
             count("overwrite")
         elif op < 48:
             # A large write, of a few megabytes.
             if len(content) < 1_000_000:
+                self.note("append large to", name, "size before", len(content))
                 self.write(name, len(content), rng.randbytes(rng.randrange(1_000_000, 3_000_000)), False)
                 count("append large")
         elif op < 56:
             size = rng.randrange(0, len(content) + 20_000)
+            self.note("truncate", name, "from", len(content), "to", size)
             os.truncate(self.path(name), size)
             if size <= len(content):
                 content[size:] = b""
@@ -139,6 +155,7 @@ class Worker(threading.Thread):
                 to = rng.choice(names)
             if self.files.get(to) is not content:
                 src, dst = self.path(name), self.path(to)
+                self.note("rename", name, len(content), "to", to, len(self.files[to]) if to in self.files else "(new)")
                 repeated(lambda: os.rename(src, dst), FileNotFoundError,
                          lambda: os.path.exists(dst) and not os.path.exists(src))
                 self.files[to] = content
@@ -147,15 +164,18 @@ class Worker(threading.Thread):
         elif op < 69:
             to = self.new_name()
             src, dst = self.path(name), self.path(to)
+            self.note("link", name, len(content), "as", to)
             repeated(lambda: os.link(src, dst), FileExistsError, lambda: os.path.samefile(src, dst))
             self.files[to] = content
             count("link")
         elif op < 78:
             src = self.path(name)
+            self.note("remove", name, len(content))
             repeated(lambda: os.unlink(src), FileNotFoundError, lambda: not os.path.exists(src))
             self.files.pop(name)
             count("remove")
         else:
+            self.note("read", name, len(content))
             self.check(name)
             count("read")
 

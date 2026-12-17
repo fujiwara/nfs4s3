@@ -26,6 +26,10 @@ type Config struct {
 	// Slots is the number of requests a session may have in progress.
 	// Default 64.
 	Slots uint32
+	// DrainTimeout is how long requests in progress get to finish and
+	// to be answered when the server stops. See rpc.Server. 0 closes the
+	// connections at once.
+	DrainTimeout time.Duration
 	// LeaseTime is the lease time announced to clients. Default 90
 	// seconds.
 	LeaseTime time.Duration
@@ -281,6 +285,7 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 		Handler:       s.Handle,
 		MaxRecordSize: int(s.maxRequestSize()),
 		MaxConcurrent: int(s.cfg.Slots),
+		DrainTimeout:  s.cfg.DrainTimeout,
 		Logger:        s.log,
 	}
 	return srv.Serve(ctx, l)

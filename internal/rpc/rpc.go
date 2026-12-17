@@ -13,6 +13,7 @@ import (
 	"net"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/fujiwara/nfs4s3/internal/xdr"
 )
@@ -94,6 +95,14 @@ type Server struct {
 	// this many calls in progress.
 	MaxConcurrent int
 
+	// DrainTimeout is how long the calls in progress get to finish, and
+	// to be answered, after the context of Serve is done. The server
+	// reads no more calls then. A client whose call was executed gets its
+	// reply that way and does not send the call again to the next server.
+	// After the timeout, or with 0 at once, the calls are canceled and
+	// the connections are closed.
+	DrainTimeout time.Duration
+
 	// OnDisconnect, if set, is called when a connection has closed and
 	// its calls have finished.
 	OnDisconnect func(conn uint64)
@@ -111,8 +120,8 @@ func (s *Server) logger() *slog.Logger {
 }
 
 // Serve accepts connections until the context is done or the listener
-// fails, and returns when all connections have finished. It closes the
-// listener.
+// fails, and returns when all connections have finished, which calls in
+// progress hold up for no longer than DrainTimeout. It closes the listener.
 func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
@@ -136,7 +145,29 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 	id := s.nextConn.Add(1)
 	log := s.logger().With("remote", c.RemoteAddr().String())
 	log.Debug("connection opened")
-	stop := context.AfterFunc(ctx, func() { c.Close() })
+	// The calls outlive the context of the server by the time they get
+	// to finish.
+	callCtx, cancelCalls := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelCalls()
+	closed := make(chan struct{})
+	defer close(closed)
+	stop := context.AfterFunc(ctx, func() {
+		if s.DrainTimeout > 0 {
+			// Ends the read of the next call. The calls in progress
+			// still write their replies.
+			c.SetReadDeadline(time.Now())
+			timer := time.NewTimer(s.DrainTimeout)
+			defer timer.Stop()
+			select {
+			case <-closed:
+				return
+			case <-timer.C:
+				log.Warn("calls did not finish in time, closing connection", "timeout", s.DrainTimeout)
+			}
+		}
+		cancelCalls()
+		c.Close()
+	})
 	defer stop()
 
 	maxRecord := s.MaxRecordSize
@@ -175,13 +206,17 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 		slots <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			if reply := s.handle(ctx, id, record); reply != nil {
+			if reply := s.handle(callCtx, id, record); reply != nil {
 				write(reply)
 			}
 		})
 	}
-	c.Close()
+	if ctx.Err() == nil || s.DrainTimeout <= 0 {
+		// The client is gone, or broke the protocol.
+		c.Close()
+	}
 	wg.Wait()
+	c.Close()
 	if s.OnDisconnect != nil {
 		s.OnDisconnect(id)
 	}

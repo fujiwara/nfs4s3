@@ -69,6 +69,7 @@ type ServeCmd struct {
 	RepackThreshold float64       `help:"Segments of which less than this share is still in use are rewritten. 0 disables rewriting." default:"0.5" env:"NFS4S3_REPACK_THRESHOLD"`
 
 	AdminListen     string        `help:"Address for the HTTP endpoint with /healthz and POST /gc. Not served when empty. It has no authentication: keep it off public networks." env:"NFS4S3_ADMIN_LISTEN"`
+	ShutdownTimeout time.Duration `help:"How long requests in progress get to finish and to be answered when the server is stopped. Their clients would send them again to the next server, which fails for a rename, a remove or a link that was done. 0 closes the connections at once." default:"10s" env:"NFS4S3_SHUTDOWN_TIMEOUT"`
 	HealthStall     time.Duration `help:"How long a change may wait for S3 before /healthz reports the server as unhealthy." default:"30s" env:"NFS4S3_HEALTH_STALL"`
 	SegmentSize     Size          `help:"Size at which a segment, the unit of upload of file data, is closed." default:"32MiB" env:"NFS4S3_SEGMENT_SIZE"`
 	InlineThreshold Size          `help:"Writes up to this size are stored with the metadata instead of in a segment." default:"4KiB" env:"NFS4S3_INLINE_THRESHOLD"`
@@ -482,9 +483,10 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 	}()
 
 	cfg := nfs4.Config{
-		LeaseTime: cli.Serve.LeaseTime,
-		Logger:    logger,
-		OnFenced:  func(error) { fenced() },
+		LeaseTime:    cli.Serve.LeaseTime,
+		DrainTimeout: cli.Serve.ShutdownTimeout,
+		Logger:       logger,
+		OnFenced:     func(error) { fenced() },
 	}
 	if m != nil {
 		cfg.Observe = m.observeNFS

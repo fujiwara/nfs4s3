@@ -295,6 +295,98 @@ func TestConcurrentConnections(t *testing.T) {
 	}
 }
 
+// A server that stops lets the calls in progress finish and answers them,
+// for as long as DrainTimeout allows, and takes no new ones.
+func TestDrain(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		timeout time.Duration
+		answer  bool // the call finishes within the timeout
+	}{
+		{"calls finish", 10 * time.Second, true},
+		{"calls take too long", 50 * time.Millisecond, false},
+		{"no draining", 0, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			l, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			started := make(chan struct{}, 2)
+			finish := make(chan struct{})
+			canceled := make(chan struct{}, 2)
+			s := &Server{Program: testProgram, Version: testVersion, DrainTimeout: c.timeout}
+			s.Handler = func(ctx context.Context, call *Call) ([]byte, AcceptStat) {
+				started <- struct{}{}
+				select {
+				case <-finish:
+					return []byte("done"), Success
+				case <-ctx.Done():
+					canceled <- struct{}{}
+					return nil, SystemErr
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			served := make(chan error, 1)
+			go func() { served <- s.Serve(ctx, l) }()
+
+			client := dial(t, l.Addr().String())
+			type result struct {
+				res []byte
+				err error
+			}
+			results := make(chan result, 1)
+			go func() {
+				res, err := client.Call(1, nil)
+				results <- result{res, err}
+			}()
+			<-started
+			cancel()
+			if c.answer {
+				// The call still runs after the server was told to stop.
+				select {
+				case <-canceled:
+					t.Fatal("the call was canceled")
+				case err := <-served:
+					t.Fatalf("Serve returned with a call in progress: %v", err)
+				case <-time.After(100 * time.Millisecond):
+				}
+				// Another client is not served.
+				if other, err := Dial(l.Addr().String(), testProgram, testVersion); err == nil {
+					other.Close()
+					t.Error("a stopping server accepted a connection")
+				}
+				close(finish)
+				if r := <-results; r.err != nil || string(r.res) != "done" {
+					t.Errorf("the call in progress: %q, %v", r.res, r.err)
+				}
+			} else {
+				select {
+				case <-canceled:
+				case <-time.After(10 * time.Second):
+					t.Fatal("the call was not canceled")
+				}
+				if r := <-results; r.err == nil {
+					t.Errorf("the call in progress was answered: %q", r.res)
+				}
+			}
+			select {
+			case err := <-served:
+				if err != nil {
+					t.Errorf("Serve: %v", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("Serve did not return")
+			}
+			// The connection is closed in the end.
+			if _, err := client.Call(0, nil); err == nil {
+				t.Error("a call after the server stopped was answered")
+			}
+		})
+	}
+}
+
 func FuzzHandle(f *testing.F) {
 	f.Add(callHeader(1, rpcVersion, 1))
 	f.Add(append(callHeader(1, rpcVersion, 1), 1, 2, 3, 4))

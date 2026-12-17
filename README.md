@@ -50,6 +50,8 @@ Users are identified by the numeric UID and GID the client sends (AUTH_SYS), so 
 
 `--dir` names a local directory for the working copy of the metadata and for the cache of file data (default: a directory in the user's cache directory). Its content is replaced at every start, so it needs no backup.
 
+When the server is stopped (`SIGTERM`, `SIGINT`), it reads no more requests, finishes those in progress and answers them, for up to `--shutdown-timeout` (default 10s), and closes the connections then. A client whose request was done but not answered would send it again to the next server, where a rename, a remove or a link that was done fails. That still happens when the server is killed or crashes; see [the known issues](docs/known-issues.md).
+
 ### Checking the file system
 
 ```console
