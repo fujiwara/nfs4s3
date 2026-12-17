@@ -662,12 +662,16 @@ func (fs *FS) SetAttr(ctx context.Context, cred Cred, ino uint64, sa SetAttr) (A
 	}
 	now := fs.now()
 	if sa.Size != nil {
-		// Tell the reads that copied the buffer of a file before
-		// this to start over; see Read.
-		fs.truncations.Add(1)
 		if buf != nil {
 			fs.truncateBuffer(buf, *sa.Size)
 		}
+		// Tell the reads that copied the buffer of a file before
+		// this to start over; see Read. Counting after the buffer
+		// was cut is what makes that complete: a read that sees the
+		// new count also sees the new buffer. Counted first, a read
+		// could take the new count with the old buffer, and lay
+		// data from before the truncation over the file after it.
+		fs.truncations.Add(1)
 		if *sa.Size < n.Size {
 			if err := fs.removeExtents(ctx, &b, ino, *sa.Size); err != nil {
 				return Attr{}, err
