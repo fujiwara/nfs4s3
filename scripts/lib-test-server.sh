@@ -66,7 +66,7 @@ start_nfs() {
 
 # run_nfs starts the server and waits until it accepts connections.
 run_nfs() {
-    "$work/nfs4s3" "${nfs_common[@]}" --log-level "${LOG_LEVEL:-info}" serve --listen "127.0.0.1:$nfs_port" "${nfs_serve_args[@]}" \
+    "$work/nfs4s3" "${nfs_common[@]}" --log-level "${LOG_LEVEL:-info}" --log-format text serve --listen "127.0.0.1:$nfs_port" "${nfs_serve_args[@]}" \
         >>"$work/server.log" 2>&1 &
     nfs_pid=$!
     echo "$nfs_pid" >"$work/nfs.pid"

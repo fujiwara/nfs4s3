@@ -1,7 +1,9 @@
 package nfs4s3
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net"
@@ -206,5 +208,50 @@ func TestInitAndServe(t *testing.T) {
 	collect.GC.RepackThreshold = 2
 	if err := collect.gc(t.Context(), logger); err == nil {
 		t.Error("gc with a threshold of 2: expected an error")
+	}
+}
+
+func TestNewLogger(t *testing.T) {
+	var buf bytes.Buffer
+	// JSON is the default.
+	for _, format := range []string{"", "json"} {
+		buf.Reset()
+		logger, err := NewLogger(&buf, "info", format)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logger.Debug("hidden")
+		logger.Info("hello", "bucket", "b", "n", 3)
+		var rec map[string]any
+		if err := json.Unmarshal(buf.Bytes(), &rec); err != nil {
+			t.Fatalf("format %q: %v in %q", format, err, buf.String())
+		}
+		if rec["msg"] != "hello" || rec["level"] != "INFO" || rec["bucket"] != "b" || rec["n"] != float64(3) || rec["time"] == nil {
+			t.Errorf("format %q: %v", format, rec)
+		}
+	}
+	buf.Reset()
+	logger, err := NewLogger(&buf, "debug", "text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger.Debug("shown", "k", "v")
+	if out := buf.String(); !strings.Contains(out, "level=DEBUG msg=shown k=v") {
+		t.Errorf("text: %q", out)
+	}
+	buf.Reset()
+	if logger, err = NewLogger(&buf, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	logger.Debug("hidden")
+	logger.Warn("shown")
+	if out := buf.String(); strings.Contains(out, "hidden") || !strings.Contains(out, `"level":"WARN"`) {
+		t.Errorf("default level: %q", out)
+	}
+	if _, err := NewLogger(&buf, "loud", "json"); err == nil {
+		t.Error("level loud: expected an error")
+	}
+	if _, err := NewLogger(&buf, "info", "xml"); err == nil {
+		t.Error("format xml: expected an error")
 	}
 }

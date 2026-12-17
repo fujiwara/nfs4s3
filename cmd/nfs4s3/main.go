@@ -10,6 +10,11 @@ import (
 )
 
 func main() {
+	// Until the flags are read, and for what goes wrong while reading
+	// them: JSON on the standard error output, as later.
+	if logger, err := app.NewLogger(os.Stderr, "", ""); err == nil {
+		slog.SetDefault(logger)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), signals()...)
 	defer stop()
 	if err := run(ctx); err != nil {

@@ -109,6 +109,10 @@ The metrics, all prefixed `nfs4s3.`:
 
 Durations are histograms in seconds, sizes are in bytes, and counters are cumulative. The metrics that Litestream (`litestream_`) and the Go runtime (`go_`, `process_`) keep for Prometheus are sent along, under their Prometheus names.
 
+### Logs
+
+Logs are written to the standard error output, one JSON object a line (`log/slog`), from `--log-level` (`debug`, `info`, `warn`, `error`; `info` by default) on. That includes the logs of Litestream and the error that ends the process. `--log-format text` writes `key=value` lines instead. The reports of `fsck` and `gc` go to the standard output.
+
 ### Durability
 
 - A change of metadata (create, remove, rename, chmod and so on), a write with `O_SYNC`, and `fsync` or `close` on the client are answered after S3 has the data. A server that is killed loses none of it.

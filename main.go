@@ -34,7 +34,7 @@ type CLI struct {
 	PathStyle bool   `help:"Use path-style addressing, which most S3 compatible servers need." env:"NFS4S3_PATH_STYLE"`
 	Dir       string `help:"Local directory for the working copy of the metadata. Its content is replaced at every start. Default: a directory per file system in the user's cache directory." env:"NFS4S3_DIR" type:"path"`
 	LogLevel  string `help:"Log level." default:"info" enum:"debug,info,warn,error" env:"NFS4S3_LOG_LEVEL"`
-	LogFormat string `help:"Log format." default:"text" enum:"text,json" env:"NFS4S3_LOG_FORMAT"`
+	LogFormat string `help:"Log format. Logs go to the standard error output." default:"json" enum:"json,text" env:"NFS4S3_LOG_FORMAT"`
 
 	Init    InitCmd    `cmd:"" help:"Create an empty file system."`
 	Serve   ServeCmd   `cmd:"" help:"Serve the file system over NFSv4.1."`
@@ -124,20 +124,38 @@ func RunArgs(ctx context.Context, args []string) error {
 	return cli.run(ctx, kctx.Command())
 }
 
+// NewLogger returns a logger that writes to w in the format "json" or
+// "text", from the level on. An empty format is JSON, an empty level is
+// info.
+func NewLogger(w io.Writer, level, format string) (*slog.Logger, error) {
+	var l slog.Level
+	if level != "" {
+		if err := l.UnmarshalText([]byte(level)); err != nil {
+			return nil, err
+		}
+	}
+	opts := &slog.HandlerOptions{Level: l}
+	switch format {
+	case "", "json":
+		return slog.New(slog.NewJSONHandler(w, opts)), nil
+	case "text":
+		return slog.New(slog.NewTextHandler(w, opts)), nil
+	}
+	return nil, fmt.Errorf("unknown log format %q", format)
+}
+
 func (cli *CLI) run(ctx context.Context, command string) error {
 	if command == "version" {
 		fmt.Println("nfs4s3", Version)
 		return nil
 	}
-	var level slog.Level
-	if err := level.UnmarshalText([]byte(cli.LogLevel)); err != nil {
+	logger, err := NewLogger(os.Stderr, cli.LogLevel, cli.LogFormat)
+	if err != nil {
 		return err
 	}
-	var handler slog.Handler = slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level})
-	if cli.LogFormat == "json" {
-		handler = slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: level})
-	}
-	logger := slog.New(handler)
+	// For what does not get the logger handed: libraries that log to
+	// the default one, and the package log.
+	slog.SetDefault(logger)
 
 	if cli.Bucket == "" || cli.FSID == "" {
 		return errors.New("--bucket and --fs-id are required")
