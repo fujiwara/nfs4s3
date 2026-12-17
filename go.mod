@@ -10,6 +10,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.1
 	github.com/aws/smithy-go v1.31.0
 	github.com/benbjohnson/litestream v0.5.21
+	github.com/fujiwara/s3fault v0.0.0-20261217025506-a7fda8f6d859
 	github.com/superfly/ltx v0.5.3
 	golang.org/x/sys v0.50.0
 	modernc.org/sqlite v1.49.1

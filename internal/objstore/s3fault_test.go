@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/fujiwara/nfs4s3/internal/objstore"
-	"github.com/fujiwara/nfs4s3/internal/testutil/s3fault"
 	"github.com/fujiwara/nfs4s3/internal/testutil/s3test"
+	"github.com/fujiwara/s3fault"
 )
 
 // newFaultyS3 returns a store on a real S3 compatible server whose HTTP

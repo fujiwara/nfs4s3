@@ -10,7 +10,7 @@ The failure tests so far inject at the `objstore.Store` interface, above the AWS
 
 ### 1. `s3fault`, a transport that fails the requests of the S3 client
 
-`internal/testutil/s3fault` is an `http.RoundTripper` that wraps the transport of the SDK's HTTP client (`S3Config.WrapTransport`). A hook sees every HTTP request, so every attempt of the SDK, as an S3 operation with its bucket, its key and whether it is conditional, and chooses a fault:
+`s3fault` is an `http.RoundTripper` that wraps the transport of the SDK's HTTP client (`S3Config.WrapTransport`). A hook sees every HTTP request, so every attempt of the SDK, as an S3 operation with its bucket, its key and whether it is conditional, and chooses a fault:
 
 - pass,
 - fail before sending,
@@ -21,7 +21,7 @@ The failure tests so far inject at the `objstore.Store` interface, above the AWS
 
 Requests that pass go to the real server of the test (versitygw). The transport counts the requests per operation.
 
-The package is written to be moved out of this repository, because other programs that reach S3 through the SDK need the same tests. It therefore imports the standard library only: it tells operations apart by method, query and headers, not through the SDK, so it does not tie its users to a version of the SDK. It reads path-style and virtual-hosted requests (the host names of AWS are recognized; another endpoint is named with `WithEndpointHost`), and names the operations beyond those this server uses: copies, batch deletes, listings of versions and uploads, and the sub-resources of buckets and objects. Its tests send the calls of a real SDK client through it, in each style of addressing, and check what they are taken for.
+The package started in this repository as `internal/testutil/s3fault` and now lives in [github.com/fujiwara/s3fault](https://github.com/fujiwara/s3fault), because other programs that reach S3 through the SDK need the same tests. It imports the standard library only: it tells operations apart by method, query and headers, not through the SDK, so it does not tie its users to a version of the SDK.
 
 ### 2. A conditional write is not sent again when its outcome is unknown
 
