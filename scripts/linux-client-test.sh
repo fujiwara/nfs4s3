@@ -100,7 +100,6 @@ fi
 
 # Whatever the guest did, the file system must be consistent afterwards: as
 # the server leaves it, and again after a garbage collection.
-curl --silent --max-time 10 --output "$work/metrics.txt" "http://127.0.0.1:$admin_port/metrics" || true
 stop_nfs
 while kill -0 "$(cat "$work/nfs.pid")" 2>/dev/null; do
     sleep 0.1
@@ -118,9 +117,6 @@ echo "--- gc ---"
 check_fs "after the garbage collection"
 
 cp "$work/server.log" "$cache/last-server.log"
-if [ -s "$work/metrics.txt" ]; then
-    cp "$work/metrics.txt" "$cache/last-metrics.txt"
-fi
 if grep -q 'NFS4S3-TEST-EXIT=0' "$work/console.log" && [ $reclaimed = ok ] && [ $consistent = ok ]; then
     echo "PASS"
 else

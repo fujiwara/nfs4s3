@@ -2,6 +2,8 @@
 
 Date: 2026-12-17
 
+Partly superseded by [ADR 0014](0014-opentelemetry-metrics.md): the metrics are sent with OpenTelemetry instead of being served for Prometheus, and are no longer tied to the admin endpoint. Decisions 2 to 6 stand, with other names for the metrics.
+
 ## Context
 
 M6 asks for metrics in the Prometheus format and a health check. The design lists what to watch: NFS operations with their latency and errors, the state held for clients, requests to S3, the data path (buffer, cache, segments, extents per file), and the metrics of the metadata store. Two earlier notes waited for this: a commit that waits for S3 without limit was only visible in the log (ADR 0007), and a running server could not be asked for a GC run (ADR 0011).

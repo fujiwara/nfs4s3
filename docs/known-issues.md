@@ -29,14 +29,17 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 
 - **Request volume of background compaction is not measured.** See [ADR 0002](ADR/0002-sqlite-fencing-and-compaction.md).
 - **Start-up cost grows with the database**: every start restores the whole database and uploads a new snapshot. Not measured yet.
-- **A commit waits for S3 without limit.** While S3 cannot be reached, changes of metadata, and everything that needs the locks they hold, wait. That is intended (see [ADR 0007](ADR/0007-m5-data-path.md)). The metric `nfs4s3_meta_commit_pending_seconds` and `/healthz` report it; nothing else is done about it.
+- **A commit waits for S3 without limit.** While S3 cannot be reached, changes of metadata, and everything that needs the locks they hold, wait. That is intended (see [ADR 0007](ADR/0007-m5-data-path.md)). The metric `nfs4s3.meta.commit.pending` and `/healthz` report it; nothing else is done about it.
 - **LTX files are buffered in memory** by the replica client before upload.
 - **The SlateDB store is not tested in CI** and may drift from the interface.
 
 ## Monitoring
 
-- **The admin endpoint has no authentication and no TLS.** Anyone who reaches it can read the metrics and start a run of the garbage collection. It is off unless `--admin-listen` is given.
+- **The admin endpoint has no authentication and no TLS.** Anyone who reaches it can start a run of the garbage collection. It is off unless `--admin-listen` is given.
 - **NFS statuses are numbers in the metrics** (`status="10008"`), not names.
+- **Metrics are pushed with OTLP over HTTP only.** There is no gRPC exporter and no endpoint to scrape; a collector can offer both. Histograms that recorded nothing yet are not sent.
+- **The metrics of Litestream and the Go runtime keep their Prometheus names**; they are bridged, not instrumented with OpenTelemetry.
+- **No traces and no logs are sent**, only metrics.
 - **The sizes of READ and WRITE cannot be configured**, though the design lists them; they are 1 MiB.
 - **Metrics about segments and extents are as old as the last run of the garbage collection**, and missing until the first one.
 - **The object store metrics count what the server asks for**, not HTTP requests: retries inside the SDK and the parts of a multipart upload are not visible in them.

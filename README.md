@@ -78,27 +78,36 @@ With `--admin-listen 127.0.0.1:9090`, `serve` answers HTTP on that address:
 
 | Path | |
 | --- | --- |
-| `GET /metrics` | Metrics in the Prometheus format |
 | `GET /healthz` | `200` while the server can persist changes; `503` when a change has been waiting for S3 for longer than `--health-stall` (default 30s) |
 | `POST /gc` | Runs the garbage collection now and answers with its summary |
 
 The endpoint has no authentication. Keep it on an address that only the monitoring can reach.
 
-The metrics, all prefixed `nfs4s3_`:
+### Metrics
+
+`serve` sends metrics with [OpenTelemetry](https://opentelemetry.io/) (OTLP over HTTP) when the environment says where to:
+
+```console
+$ OTEL_EXPORTER_OTLP_ENDPOINT=http://collector:4318 nfs4s3 serve --bucket my-bucket --fs-id fs1
+```
+
+Without `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`, nothing is measured or sent. The exporter reads the [standard variables](https://opentelemetry.io/docs/specs/otel/configuration/sdk-environment-variables/): `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_METRIC_EXPORT_INTERVAL` (milliseconds, 60000 by default), `OTEL_SERVICE_NAME` (`nfs4s3` by default), `OTEL_RESOURCE_ATTRIBUTES`, and so on. The only protocol is `http/protobuf`. The resource also carries `nfs4s3.bucket`, `nfs4s3.fs_id` and `host.name`.
+
+The metrics, all prefixed `nfs4s3.`:
 
 | Metric | |
 | --- | --- |
-| `nfs_operations_total{op,status}`, `nfs_operation_duration_seconds{op}` | NFSv4.1 operations. `status` is the number of the NFS status: `0` is success, `10008` (`NFS4ERR_DELAY`) is what clients get while S3 fails or the write buffer is full |
-| `nfs_clients`, `nfs_sessions`, `nfs_opens`, `nfs_locks`, `nfs_grace` | State held for clients, and whether the grace period after a start is on |
-| `s3_requests_total{op,result}`, `s3_request_duration_seconds{op}` | Requests to S3, which is what S3 bills |
-| `meta_commits_total`, `meta_batches_total`, `meta_commit_duration_seconds`, `meta_sync_retries_total` | Uploads of metadata. Batches per commit is how many changes share one upload |
-| `meta_commit_pending_seconds` | How long the change in progress has been waiting for S3. While it grows, nothing can change the file system |
-| `write_buffer_bytes`, `write_buffer_limit_bytes`, `write_refused_total` | Written data not uploaded yet, and writes that clients had to repeat because the buffer was full |
-| `cache_blocks_total{source}` | Blocks read from the cache in memory, from the cache on disk, and from S3 |
-| `gc_runs_total`, `gc_failures_total`, `gc_last_run_timestamp_seconds`, `gc_deleted_segments_total`, `gc_deleted_bytes_total`, `gc_deleted_strays_total`, `gc_repacked_segments_total`, `gc_repacked_bytes_total` | What the garbage collection did |
-| `segments`, `segment_bytes`, `segment_live_bytes`, `segments_waiting`, `segments_by_live_ratio{ratio}`, `extents`, `file_extents_max` | What the last run of the garbage collection saw: how much is stored, how much of it is in use, and how fragmented the worst file is |
+| `nfs.operations{op,status}`, `nfs.operation.duration{op}` | NFSv4.1 operations. `status` is the number of the NFS status: `0` is success, `10008` (`NFS4ERR_DELAY`) is what clients get while S3 fails or the write buffer is full |
+| `nfs.clients`, `nfs.sessions`, `nfs.opens`, `nfs.locks`, `nfs.grace` | State held for clients, and whether the grace period after a start is on |
+| `s3.requests{op,result}`, `s3.request.duration{op}` | Requests to S3, which is what S3 bills |
+| `meta.commits`, `meta.batches`, `meta.commit.duration`, `meta.sync_retries` | Uploads of metadata. Batches per commit is how many changes share one upload |
+| `meta.commit.pending` | How long the change in progress has been waiting for S3, in seconds. While it grows, nothing can change the file system |
+| `write_buffer.size`, `write_buffer.limit`, `write.refused` | Written data not uploaded yet, and writes that clients had to repeat because the buffer was full |
+| `cache.blocks{source}` | Blocks read from the cache in memory, from the cache on disk, and from S3 |
+| `gc.runs`, `gc.failures`, `gc.last_run`, `gc.deleted.segments`, `gc.deleted.size`, `gc.deleted.strays`, `gc.repacked.segments`, `gc.repacked.size` | What the garbage collection did |
+| `segments`, `segments.size`, `segments.live_size`, `segments.waiting`, `segments.by_live_ratio{ratio}`, `extents`, `file.extents.max` | What the last run of the garbage collection saw: how much is stored, how much of it is in use, and how fragmented the worst file is |
 
-The metrics of Litestream (`litestream_`) and of the Go runtime are served as well.
+Durations are histograms in seconds, sizes are in bytes, and counters are cumulative. The metrics that Litestream (`litestream_`) and the Go runtime (`go_`, `process_`) keep for Prometheus are sent along, under their Prometheus names.
 
 ### Durability
 

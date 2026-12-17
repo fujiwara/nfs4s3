@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"io"
 	"log/slog"
 	"net"
@@ -66,7 +68,7 @@ type ServeCmd struct {
 	GCStrayAge      time.Duration `name:"gc-stray-age" help:"How old an object that the metadata does not know must be before it is deleted." default:"24h" env:"NFS4S3_GC_STRAY_AGE"`
 	RepackThreshold float64       `help:"Segments of which less than this share is still in use are rewritten. 0 disables rewriting." default:"0.5" env:"NFS4S3_REPACK_THRESHOLD"`
 
-	AdminListen     string        `help:"Address for the HTTP endpoint with /metrics (Prometheus), /healthz, and POST /gc. Not served when empty. It has no authentication: keep it off public networks." env:"NFS4S3_ADMIN_LISTEN"`
+	AdminListen     string        `help:"Address for the HTTP endpoint with /healthz and POST /gc. Not served when empty. It has no authentication: keep it off public networks." env:"NFS4S3_ADMIN_LISTEN"`
 	HealthStall     time.Duration `help:"How long a change may wait for S3 before /healthz reports the server as unhealthy." default:"30s" env:"NFS4S3_HEALTH_STALL"`
 	SegmentSize     Size          `help:"Size at which a segment, the unit of upload of file data, is closed." default:"32MiB" env:"NFS4S3_SEGMENT_SIZE"`
 	InlineThreshold Size          `help:"Writes up to this size are stored with the metadata instead of in a segment." default:"4KiB" env:"NFS4S3_INLINE_THRESHOLD"`
@@ -74,7 +76,10 @@ type ServeCmd struct {
 	// onListen, if set, is called with the address the server listens on.
 	// onAdminListen is the same for the admin endpoint.
 	onAdminListen func(net.Addr)
-	onListen      func(net.Addr)
+	// metricReader, if set, reads the metrics, whether or not they are
+	// exported.
+	metricReader sdkmetric.Reader
+	onListen     func(net.Addr)
 }
 
 // GCCmd runs the garbage collection.
@@ -369,9 +374,28 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 	// A server that lost the file system to another one can only stop.
 	// The metadata store notices even when no request is being served.
 	fenced := func() { cancel(metastore.ErrFenced) }
+	// Metrics are measured when the environment says where to send them.
 	var m *metrics
-	if cli.Serve.AdminListen != "" {
-		m = newMetrics()
+	provider, err := cli.newMeterProvider(ctx, cli.Serve.metricReader)
+	if err != nil {
+		return err
+	}
+	if provider != nil {
+		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
+			logger.Warn("metrics", "error", err)
+		}))
+		defer func() {
+			// Send what was measured last.
+			flush, cancel := context.WithTimeout(shutdown, 5*time.Second)
+			defer cancel()
+			if serr := provider.Shutdown(flush); serr != nil {
+				logger.Warn("the last metrics were not exported", "error", serr)
+			}
+		}()
+		if m, err = newMetrics(provider); err != nil {
+			return err
+		}
+		logger.Info("exporting metrics")
 	}
 	objs, meta, err := cli.openStores(ctx, logger, fenced, m)
 	if err != nil {
@@ -442,13 +466,16 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 	}
 	srv := nfs4.NewServer(fs, cfg)
 	if m != nil {
-		m.watch(fs, srv, meta, cache)
+		if err := m.watch(fs, srv, meta, cache); err != nil {
+			return err
+		}
+	}
+	if cli.Serve.AdminListen != "" {
 		al, err := net.Listen("tcp", cli.Serve.AdminListen)
 		if err != nil {
 			return err
 		}
 		a := &admin{
-			metrics: m,
 			pending: func() time.Time { return meta.Stats().PendingSince },
 			stall:   cli.Serve.HealthStall,
 			gc:      func(ctx context.Context) (vfs.GCStats, error) { return fs.GC(ctx, gcOpts) },
@@ -474,7 +501,8 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 	if cli.Serve.onListen != nil {
 		cli.Serve.onListen(l.Addr())
 	}
-	if err := srv.Serve(ctx, l); err != nil {
+	// Being asked to stop while still starting is not a failure.
+	if err := srv.Serve(ctx, l); err != nil && !(errors.Is(err, context.Canceled) && ctx.Err() != nil) {
 		return err
 	}
 	if cause := context.Cause(ctx); errors.Is(cause, metastore.ErrFenced) {
