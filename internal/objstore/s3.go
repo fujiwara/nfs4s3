@@ -7,8 +7,10 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -27,7 +29,20 @@ type S3Config struct {
 	// UsePathStyle forces path-style addressing, which most S3 compatible
 	// servers need.
 	UsePathStyle bool
+
+	// ResponseTimeout is how long the server may take to start its
+	// response once a request has been sent. Without a limit, a
+	// connection that went dead silently would hold a request forever.
+	// Default 30 seconds.
+	ResponseTimeout time.Duration
+
+	// WrapTransport, if set, is given the HTTP transport of the client
+	// and returns the one to use. Tests inject failures with it.
+	WrapTransport func(http.RoundTripper) http.RoundTripper
 }
+
+// DefaultResponseTimeout is the default of S3Config.ResponseTimeout.
+const DefaultResponseTimeout = 30 * time.Second
 
 // S3 is a Store backed by an S3 general purpose bucket. Credentials come
 // from the default AWS credential chain.
@@ -60,11 +75,62 @@ func NewS3(ctx context.Context, cfg S3Config) (*S3, error) {
 		o.UsePathStyle = cfg.UsePathStyle
 		// Range reads carry no checksum to validate; do not log each one.
 		o.DisableLogOutputChecksumValidationSkipped = true
+		tr := awshttp.NewBuildableClient().GetTransport()
+		tr.ResponseHeaderTimeout = cfg.ResponseTimeout
+		if tr.ResponseHeaderTimeout <= 0 {
+			tr.ResponseHeaderTimeout = DefaultResponseTimeout
+		}
+		var rt http.RoundTripper = tr
+		if cfg.WrapTransport != nil {
+			rt = cfg.WrapTransport(rt)
+		}
+		o.HTTPClient = &http.Client{Transport: conditionalTransport{rt}}
 	})
 	return NewS3FromClient(client, cfg.Bucket), nil
 }
 
-// NewS3FromClient wraps an existing client.
+// conditionalTransport keeps the SDK from sending a conditional write again
+// after a failure that leaves open whether the first attempt was carried out.
+//
+// The SDK retries a request whose connection failed. If the server had
+// already carried out a write with If-None-Match or If-Match, the second
+// attempt fails its condition, and the caller is told that someone else
+// wrote the object when it was its own write. Without the retry the caller
+// gets the connection error, and knows that it does not know.
+//
+// Responses of the server, such as 503, are still retried: they say that
+// the write was not carried out.
+type conditionalTransport struct {
+	base http.RoundTripper
+}
+
+func (t conditionalTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if err != nil && (req.Header.Get("If-None-Match") != "" || req.Header.Get("If-Match") != "") &&
+		req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return nil, &ambiguousWriteError{err}
+	}
+	return resp, err
+}
+
+// ambiguousWriteError is the failure of a conditional write that may have
+// been carried out.
+type ambiguousWriteError struct {
+	err error
+}
+
+func (e *ambiguousWriteError) Error() string {
+	return "conditional write may or may not have been applied: " + e.err.Error()
+}
+
+func (e *ambiguousWriteError) Unwrap() error { return e.err }
+
+// RetryableError tells the retryer of the SDK not to try again.
+func (e *ambiguousWriteError) RetryableError() bool { return false }
+
+// NewS3FromClient wraps an existing client. The client keeps its own HTTP
+// transport, without the timeout and the handling of conditional writes
+// that NewS3 sets up.
 func NewS3FromClient(client *s3.Client, bucket string) *S3 {
 	return &S3{client: client, uploader: transfermanager.New(client), bucket: bucket}
 }
