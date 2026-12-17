@@ -3,9 +3,13 @@ package nfs4
 import (
 	"bytes"
 	"context"
+	"errors"
 	"testing"
+	"time"
 
+	"github.com/fujiwara/nfs4s3/internal/objstore"
 	"github.com/fujiwara/nfs4s3/internal/rpc"
+	"github.com/fujiwara/nfs4s3/internal/vfs"
 	"github.com/fujiwara/nfs4s3/internal/xdr"
 )
 
@@ -329,4 +333,86 @@ func FuzzCompound(f *testing.F) {
 			t.Fatalf("malformed reply %x", reply)
 		}
 	})
+}
+
+// TestObjectStoreFailure checks that a client is asked to wait when the
+// object store fails, and that nothing is lost when it works again.
+func TestObjectStoreFailure(t *testing.T) {
+	stores := newTestStores(t)
+	s := startTestServer(t, stores.open(t), Config{})
+	c := s.connect(t, alice)
+	fh, id := c.createFile("f", shareAccessBoth, shareDenyNone)
+	data := pattern(100_000, 3)
+	var w writeResult
+	c.ok(putfh(fh), write(id, 0, unstable4, data, &w))
+
+	injected := errors.New("injected failure")
+	stores.objs.SetHook(func(objstore.Op, string) error { return injected })
+	var v verifier
+	c.fail(ErrDelay, putfh(fh), commit(&v))
+	c.fail(ErrDelay, putfh(fh), write(id, 0, fileSync4, data[:10], &w))
+	// What is buffered can still be read.
+	var got []byte
+	var eof bool
+	c.ok(putfh(fh), read(id, 0, 1<<20, &got, &eof))
+	if !bytes.Equal(got, data) {
+		t.Error("the buffered data cannot be read during the failure")
+	}
+
+	stores.objs.SetHook(nil)
+	c.ok(putfh(fh), commit(&v))
+	if v != w.verifier {
+		t.Error("the write verifier changed")
+	}
+	// Reading the committed data from the object store fails the same
+	// way.
+	stores.objs.SetHook(func(objstore.Op, string) error { return injected })
+	c.fail(ErrDelay, putfh(fh), read(id, 0, 1<<20, &got, &eof))
+	stores.objs.SetHook(nil)
+	c.ok(putfh(fh), read(id, 0, 1<<20, &got, &eof))
+	if !bytes.Equal(got, data) {
+		t.Error("the data differs after the failure")
+	}
+}
+
+// TestWriteBackpressure checks that a client is asked to wait when it writes
+// faster than the object store takes the data.
+func TestWriteBackpressure(t *testing.T) {
+	stores := newTestStores(t)
+	s := startTestServer(t, stores.open(t, func(o *vfs.Options) { o.BufferLimit = 150_000 }), Config{})
+	c := s.connect(t, alice)
+	fh, id := c.createFile("f", shareAccessBoth, shareDenyNone)
+	release := make(chan struct{})
+	stores.objs.SetHook(func(op objstore.Op, key string) error {
+		if op == objstore.OpPut {
+			<-release
+		}
+		return nil
+	})
+	data := pattern(100_000, 4)
+	var w writeResult
+	c.ok(putfh(fh), write(id, 0, unstable4, data, &w))
+	c.ok(putfh(fh), write(id, 100_000, unstable4, data, &w))
+	c.fail(ErrDelay, putfh(fh), write(id, 200_000, unstable4, data, &w))
+
+	close(release)
+	// The client tries again, as the status asks it to.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		r := c.run(putfh(fh), write(id, 200_000, unstable4, data, &w))
+		if r.status == OK {
+			break
+		}
+		if r.status != ErrDelay || time.Now().After(deadline) {
+			t.Fatalf("write after the uploads went through: status %d", r.status)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	var v verifier
+	c.ok(putfh(fh), commit(&v))
+	var a attrs
+	c.ok(putfh(fh), c.getattr(&a))
+	if a.size != 300_000 {
+		t.Errorf("size = %d", a.size)
+	}
 }

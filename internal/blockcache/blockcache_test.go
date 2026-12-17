@@ -1,0 +1,411 @@
+package blockcache
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/fujiwara/nfs4s3/internal/objstore"
+)
+
+const testBlock = 1000
+
+func newTestCache(t *testing.T, objects map[string][]byte, modify ...func(*Options)) (*Cache, *objstore.Inject) {
+	t.Helper()
+	store := objstore.NewInject(objstore.NewMemory())
+	for key, data := range objects {
+		if _, err := store.Put(t.Context(), key, bytes.NewReader(data), objstore.PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := Options{BlockSize: testBlock, MemoryBytes: 10 * testBlock}
+	for _, fn := range modify {
+		fn(&opts)
+	}
+	c, err := New(store, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(c.Close)
+	return c, store
+}
+
+func testData(n int, seed uint64) []byte {
+	r := rand.New(rand.NewPCG(seed, 0))
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte(r.Uint32())
+	}
+	return b
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func TestReadAt(t *testing.T) {
+	// The last block is short.
+	data := testData(5*testBlock+123, 1)
+	c, store := newTestCache(t, map[string][]byte{"a": data})
+	ctx := t.Context()
+	for _, r := range [][2]int64{
+		{0, 1}, {0, testBlock}, {1, testBlock}, {testBlock - 1, 2}, {500, 3000},
+		{0, int64(len(data))}, {5 * testBlock, 123}, {5*testBlock + 122, 1}, {7, 0},
+	} {
+		got, err := c.ReadAt(ctx, "a", r[0], r[1])
+		if err != nil {
+			t.Fatalf("ReadAt(%d, %d): %v", r[0], r[1], err)
+		}
+		if !bytes.Equal(got, data[r[0]:r[0]+r[1]]) {
+			t.Errorf("ReadAt(%d, %d) returned other bytes than were stored", r[0], r[1])
+		}
+	}
+	// Every block was fetched once.
+	if n := store.Count(objstore.OpGetRange); n != 6 {
+		t.Errorf("%d range requests, want 6", n)
+	}
+	if s := c.Stats(); s.Misses != 6 || s.MemoryHits == 0 {
+		t.Errorf("stats %+v, want 6 misses and hits from memory", s)
+	}
+
+	if _, err := c.ReadAt(ctx, "a", int64(len(data))-1, 2); err == nil {
+		t.Error("a read past the end of the object succeeded")
+	}
+	if _, err := c.ReadAt(ctx, "a", 10*testBlock, 1); err == nil {
+		t.Error("a read of a block past the end of the object succeeded")
+	}
+	if _, err := c.ReadAt(ctx, "missing", 0, 1); !errors.Is(err, objstore.ErrNotFound) {
+		t.Errorf("read of a missing object: %v, want ErrNotFound", err)
+	}
+}
+
+// TestSingleFetch checks that concurrent reads of a block share one request.
+func TestSingleFetch(t *testing.T) {
+	data := testData(testBlock, 2)
+	c, store := newTestCache(t, map[string][]byte{"a": data})
+	release := make(chan struct{})
+	store.SetHook(func(op objstore.Op, key string) error {
+		<-release
+		return nil
+	})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			got, err := c.ReadAt(t.Context(), "a", 10, 100)
+			if err != nil || !bytes.Equal(got, data[10:110]) {
+				t.Errorf("ReadAt: %v", err)
+			}
+		})
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	if n := store.Count(objstore.OpGetRange); n != 1 {
+		t.Errorf("%d range requests, want 1", n)
+	}
+}
+
+// TestFailedFetchIsNotCached checks that a read after a failed one tries
+// again, and that a reader that gives up does not fail the others.
+func TestFailedFetchIsNotCached(t *testing.T) {
+	data := testData(testBlock, 3)
+	c, store := newTestCache(t, map[string][]byte{"a": data})
+	injected := errors.New("injected failure")
+	store.SetHook(func(objstore.Op, string) error { return injected })
+	if _, err := c.ReadAt(t.Context(), "a", 0, 10); !errors.Is(err, injected) {
+		t.Fatalf("ReadAt = %v, want the injected failure", err)
+	}
+	store.SetHook(nil)
+	if _, err := c.ReadAt(t.Context(), "a", 0, 10); err != nil {
+		t.Fatalf("ReadAt after the failure: %v", err)
+	}
+
+	// A reader that gives up waiting for a block leaves the load to the
+	// others.
+	if _, err := store.Put(t.Context(), "b", bytes.NewReader(data), objstore.PutOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	release := make(chan struct{})
+	started := make(chan struct{}, 1)
+	store.SetHook(func(objstore.Op, string) error {
+		started <- struct{}{}
+		<-release
+		return nil
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	gaveUp := make(chan error, 1)
+	go func() {
+		_, err := c.ReadAt(ctx, "b", 0, 10)
+		gaveUp <- err
+	}()
+	<-started
+	other := make(chan error, 1)
+	go func() {
+		_, err := c.ReadAt(t.Context(), "b", 0, 10)
+		other <- err
+	}()
+	cancel()
+	if err := <-gaveUp; !errors.Is(err, context.Canceled) {
+		t.Errorf("the reader that gave up got %v", err)
+	}
+	close(release)
+	if err := <-other; err != nil {
+		t.Errorf("the reader that kept waiting got %v", err)
+	}
+}
+
+func TestMemoryEviction(t *testing.T) {
+	data := testData(30*testBlock, 4)
+	c, store := newTestCache(t, map[string][]byte{"a": data})
+	ctx := t.Context()
+	for n := range int64(30) {
+		if _, err := c.ReadAt(ctx, "a", n*testBlock, testBlock); err != nil {
+			t.Fatal(err)
+		}
+	}
+	c.mu.Lock()
+	memBytes, blocks := c.memBytes, len(c.mem)
+	c.mu.Unlock()
+	if memBytes > 10*testBlock || blocks != 10 {
+		t.Errorf("memory holds %d bytes in %d blocks, want 10 blocks", memBytes, blocks)
+	}
+	// The most recent blocks are still there, the oldest are not.
+	before := store.Count(objstore.OpGetRange)
+	if _, err := c.ReadAt(ctx, "a", 29*testBlock, testBlock); err != nil {
+		t.Fatal(err)
+	}
+	if n := store.Count(objstore.OpGetRange) - before; n != 0 {
+		t.Errorf("a recent block took %d requests", n)
+	}
+	if _, err := c.ReadAt(ctx, "a", 0, testBlock); err != nil {
+		t.Fatal(err)
+	}
+	if n := store.Count(objstore.OpGetRange) - before; n != 1 {
+		t.Errorf("an evicted block took %d requests, want 1", n)
+	}
+}
+
+func TestDiskTier(t *testing.T) {
+	data := testData(30*testBlock, 5)
+	dir := t.TempDir()
+	if err := os.WriteFile(dir+"/stale", []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, store := newTestCache(t, map[string][]byte{"a": data}, func(o *Options) {
+		o.MemoryBytes = 2 * testBlock
+		o.DiskBytes = 8 * testBlock
+		o.Dir = dir
+	})
+	if _, err := os.Stat(dir + "/stale"); !os.IsNotExist(err) {
+		t.Errorf("the directory was not emptied: %v", err)
+	}
+	ctx := t.Context()
+	onDisk := func() int {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.disk)
+	}
+	// Read slowly enough for the disk to keep up.
+	for n := range int64(6) {
+		if _, err := c.ReadAt(ctx, "a", n*testBlock, testBlock); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "blocks to reach the disk", func() bool { return onDisk() == max(0, int(n)-1) })
+	}
+	before := store.Count(objstore.OpGetRange)
+	for n := range int64(4) {
+		got, err := c.ReadAt(ctx, "a", n*testBlock+1, testBlock-1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, data[n*testBlock+1:(n+1)*testBlock]) {
+			t.Errorf("block %d read from the disk differs", n)
+		}
+	}
+	if n := store.Count(objstore.OpGetRange) - before; n != 0 {
+		t.Errorf("blocks on disk took %d requests", n)
+	}
+	if s := c.Stats(); s.DiskHits != 4 {
+		t.Errorf("stats %+v, want 4 disk hits", s)
+	}
+
+	// The disk tier is bounded too.
+	for n := range int64(30) {
+		if _, err := c.ReadAt(ctx, "a", n*testBlock, testBlock); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, "the spill queue to drain", func() bool { return len(c.spill) == 0 })
+	c.Close()
+	c.mu.Lock()
+	diskBytes := c.diskBytes
+	c.mu.Unlock()
+	if diskBytes > 8*testBlock {
+		t.Errorf("the disk tier holds %d bytes, want at most %d", diskBytes, 8*testBlock)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) > 8 {
+		t.Errorf("%d files in the cache directory, want at most 8", len(entries))
+	}
+}
+
+// TestLostDiskFile checks that a block whose file is gone is fetched again.
+func TestLostDiskFile(t *testing.T) {
+	data := testData(4*testBlock, 6)
+	dir := t.TempDir()
+	c, store := newTestCache(t, map[string][]byte{"a": data}, func(o *Options) {
+		o.MemoryBytes = testBlock
+		o.DiskBytes = 8 * testBlock
+		o.Dir = dir
+	})
+	ctx := t.Context()
+	for n := range int64(2) {
+		if _, err := c.ReadAt(ctx, "a", n*testBlock, testBlock); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFor(t, "block 0 to reach the disk", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.disk) == 1
+	})
+	if err := os.Remove(c.path(blockID{"a", 0})); err != nil {
+		t.Fatal(err)
+	}
+	before := store.Count(objstore.OpGetRange)
+	got, err := c.ReadAt(ctx, "a", 0, testBlock)
+	if err != nil || !bytes.Equal(got, data[:testBlock]) {
+		t.Fatalf("ReadAt after the file was lost: %v", err)
+	}
+	if n := store.Count(objstore.OpGetRange) - before; n != 1 {
+		t.Errorf("%d requests, want 1", n)
+	}
+
+	// The same for a file whose content was damaged. Reading block 0
+	// has moved block 1 to the disk.
+	waitFor(t, "block 1 to reach the disk", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		_, ok := c.disk[blockID{"a", 1}]
+		return ok
+	})
+	path := c.path(blockID{"a", 1})
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[10] ^= 0xff
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = c.ReadAt(ctx, "a", testBlock, testBlock)
+	if err != nil || !bytes.Equal(got, data[testBlock:2*testBlock]) {
+		t.Fatalf("ReadAt after the file was damaged: %v", err)
+	}
+	if n := store.Count(objstore.OpGetRange) - before; n != 2 {
+		t.Errorf("%d requests, want 2", n)
+	}
+}
+
+func TestPrefetch(t *testing.T) {
+	data := testData(20*testBlock, 7)
+	c, store := newTestCache(t, map[string][]byte{"a": data}, func(o *Options) {
+		o.MemoryBytes = 20 * testBlock
+		o.Prefetchers = 3
+	})
+	release := make(chan struct{})
+	store.SetHook(func(objstore.Op, string) error { <-release; return nil })
+	// Only as many blocks as there are prefetchers are on their way.
+	c.Prefetch("a", 0, 10*testBlock)
+	c.mu.Lock()
+	flying := len(c.flights)
+	c.mu.Unlock()
+	if flying != 3 {
+		t.Errorf("%d blocks being prefetched, want 3", flying)
+	}
+	close(release)
+	waitFor(t, "the prefetch", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.mem) == 3 && len(c.flights) == 0
+	})
+	before := store.Count(objstore.OpGetRange)
+	if _, err := c.ReadAt(t.Context(), "a", 0, 3*testBlock); err != nil {
+		t.Fatal(err)
+	}
+	if n := store.Count(objstore.OpGetRange) - before; n != 0 {
+		t.Errorf("reading prefetched blocks took %d requests", n)
+	}
+	// A prefetch of what is there already, or of nothing, does nothing.
+	c.Prefetch("a", 0, 3*testBlock)
+	c.Prefetch("a", 0, 0)
+	c.Prefetch("missing", 0, 1)
+	waitFor(t, "the failed prefetch", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.flights) == 0
+	})
+}
+
+func TestConcurrentReads(t *testing.T) {
+	objects := make(map[string][]byte)
+	for i := range 4 {
+		objects[fmt.Sprint(i)] = testData(20*testBlock+i, uint64(10+i))
+	}
+	c, _ := newTestCache(t, objects, func(o *Options) {
+		o.MemoryBytes = 5 * testBlock
+		o.DiskBytes = 20 * testBlock
+		o.Dir = t.TempDir()
+	})
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Go(func() {
+			r := rand.New(rand.NewPCG(uint64(w), 0))
+			for range 300 {
+				key := fmt.Sprint(r.IntN(4))
+				data := objects[key]
+				off := r.IntN(len(data) - 1)
+				length := 1 + r.IntN(min(3*testBlock, len(data)-off))
+				if r.IntN(4) == 0 {
+					c.Prefetch(key, int64(off), int64(length))
+					continue
+				}
+				got, err := c.ReadAt(t.Context(), key, int64(off), int64(length))
+				if err != nil {
+					t.Errorf("ReadAt(%s, %d, %d): %v", key, off, length, err)
+					return
+				}
+				if !bytes.Equal(got, data[off:off+length]) {
+					t.Errorf("ReadAt(%s, %d, %d) returned other bytes than were stored", key, off, length)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
+func TestOptions(t *testing.T) {
+	if _, err := New(objstore.NewMemory(), Options{DiskBytes: 1}); err == nil {
+		t.Error("a disk cache without a directory was accepted")
+	}
+	if _, err := New(objstore.NewMemory(), Options{MemoryBytes: -1}); err == nil {
+		t.Error("a negative size was accepted")
+	}
+}

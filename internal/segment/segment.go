@@ -66,6 +66,11 @@ func checksum(data []byte) uint32 {
 	return crc32.Checksum(data, crcTable)
 }
 
+// Checksum returns the checksum of the data of a record.
+func Checksum(data []byte) uint32 {
+	return checksum(data)
+}
+
 // Header is the leading part of a segment.
 type Header struct {
 	Version uint32

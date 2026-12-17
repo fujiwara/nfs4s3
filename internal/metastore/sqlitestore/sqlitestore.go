@@ -52,6 +52,17 @@ type Options struct {
 	// negative value disables the check.
 	FenceCheckInterval time.Duration
 
+	// GroupCommitWindow is how long the store waits for more batches
+	// after the first one of a group has arrived. All batches of a group
+	// share one upload. Zero does not wait: a group is then what arrived
+	// during the upload of the previous one.
+	GroupCommitWindow time.Duration
+
+	// RetryInterval is how long a commit waits before it tries again to
+	// reach the object store. The wait doubles with every failure, up to
+	// five seconds. Default 100 ms.
+	RetryInterval time.Duration
+
 	// Compaction tunes how Litestream merges and expires the files of the
 	// replica. The zero value uses the defaults.
 	Compaction Compaction
@@ -145,6 +156,13 @@ type Store struct {
 
 	requests chan *commitRequest
 	done     chan struct{}
+	window   time.Duration
+	retry    time.Duration
+
+	// closing is closed when Close begins. It ends the wait of commits
+	// that cannot reach the object store.
+	closing   chan struct{}
+	closeOnce sync.Once
 
 	// background stops the fence check and the cleanup of old generations.
 	background context.CancelFunc
@@ -192,6 +210,12 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 		headKey:     headKey(opts.Prefix),
 		requests:    make(chan *commitRequest, maxGroupSize),
 		done:        make(chan struct{}),
+		closing:     make(chan struct{}),
+		window:      opts.GroupCommitWindow,
+		retry:       opts.RetryInterval,
+	}
+	if s.retry <= 0 {
+		s.retry = defaultRetryInterval
 	}
 	h, etag, err := claimHead(ctx, s.objectStore, s.headKey)
 	if err != nil {
@@ -545,6 +569,9 @@ func (s *Store) commitLoop() {
 	defer close(s.done)
 	for req := range s.requests {
 		group := []*commitRequest{req}
+		if s.window > 0 {
+			group = s.collect(group)
+		}
 	drain:
 		for len(group) < maxGroupSize {
 			select {
@@ -562,6 +589,26 @@ func (s *Store) commitLoop() {
 			r.err <- err
 		}
 	}
+}
+
+// collect adds to the group the requests that arrive within the window.
+func (s *Store) collect(group []*commitRequest) []*commitRequest {
+	timer := time.NewTimer(s.window)
+	defer timer.Stop()
+	for len(group) < maxGroupSize {
+		select {
+		case next, ok := <-s.requests:
+			if !ok {
+				return group
+			}
+			group = append(group, next)
+		case <-timer.C:
+			return group
+		case <-s.closing:
+			return group
+		}
+	}
+	return group
 }
 
 func (s *Store) commitGroup(group []*commitRequest) error {
@@ -590,10 +637,38 @@ func (s *Store) commitGroup(group []*commitRequest) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("sqlitestore: commit: %w", err)
 	}
-	return s.sync(ctx)
+	return s.syncUntilDone(ctx)
+}
+
+const (
+	defaultRetryInterval = 100 * time.Millisecond
+	maxRetryInterval     = 5 * time.Second
+)
+
+// syncUntilDone syncs, and tries again for as long as the object store
+// fails. From here on the group is committed locally, where readers see it,
+// so reporting a failure would let callers go on with a state that a crash
+// can still take back. The callers wait instead, and with them whatever
+// they keep locked. Only being fenced or closed ends the wait.
+func (s *Store) syncUntilDone(ctx context.Context) error {
+	wait := s.retry
+	for {
+		err := s.sync(ctx)
+		if err == nil || errors.Is(err, metastore.ErrFenced) {
+			return err
+		}
+		s.logger.Warn("failed to persist a commit, retrying", "error", err, "wait", wait)
+		select {
+		case <-s.closing:
+			return fmt.Errorf("%w before the commit was persisted: %w", metastore.ErrClosed, err)
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, maxRetryInterval)
+	}
 }
 
 func (s *Store) Close(ctx context.Context) error {
+	s.closeOnce.Do(func() { close(s.closing) })
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {

@@ -533,6 +533,14 @@ func (c *compound) status(err error) uint32 {
 		return ErrWrongType
 	case errors.Is(err, vfs.ErrBadCookie):
 		return ErrBadCookie
+	case errors.Is(err, vfs.ErrBusy):
+		return ErrDelay
+	case errors.Is(err, vfs.ErrUnavailable):
+		// The object store failed. The client waits and tries again,
+		// as it would with a server that does not answer, instead of
+		// passing an I/O error to its application.
+		c.log.Warn("the object store failed, asking the client to retry", "error", err)
+		return ErrDelay
 	case errors.Is(err, metastore.ErrFenced):
 		c.onFenced(err)
 		return ErrServerfault

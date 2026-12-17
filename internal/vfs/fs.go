@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/fujiwara/nfs4s3/internal/blockcache"
 	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/objstore"
 )
@@ -53,9 +54,26 @@ type Options struct {
 	// Default 32 MiB.
 	SegmentTargetSize int64
 
-	// BufferLimit is the amount of buffered writes above which a write
-	// flushes its file before it returns. Default 256 MiB.
+	// BufferLimit bounds the buffered writes. Above half of it, the
+	// buffers are flushed in the background; above all of it, writes
+	// that would only be buffered fail with ErrBusy. Default 256 MiB.
 	BufferLimit int64
+
+	// Uploaders is the number of segments uploaded at a time. Default 4.
+	Uploaders int
+
+	// GroupCommitWindow is how long an uploader waits for the data of
+	// more flushes before it uploads a segment. Zero does not wait: a
+	// segment then holds what queued up while all uploaders were busy.
+	GroupCommitWindow time.Duration
+
+	// Cache, if set, serves the reads of segments.
+	Cache *blockcache.Cache
+
+	// ReadAhead is how far ahead of a sequential read segments are loaded
+	// into the cache. Default 8 MiB; negative disables. It has no effect
+	// without a cache.
+	ReadAhead int64
 
 	// FlushInterval is how long written data may stay in the buffer
 	// before it is flushed in the background. Default 5 seconds; negative
@@ -88,6 +106,15 @@ func (o *Options) setDefaults() error {
 	}
 	if o.BufferLimit == 0 {
 		o.BufferLimit = 256 << 20
+	}
+	if o.Uploaders == 0 {
+		o.Uploaders = 4
+	}
+	if o.ReadAhead == 0 {
+		o.ReadAhead = 8 << 20
+	}
+	if o.BufferLimit < 0 || o.Uploaders < 0 || o.GroupCommitWindow < 0 {
+		return errors.New("vfs: negative option")
 	}
 	if o.FlushInterval == 0 {
 		o.FlushInterval = 5 * time.Second
@@ -194,6 +221,16 @@ type FS struct {
 	bufs     map[uint64]*fileBuf
 	buffered atomic.Int64
 
+	packer *packer
+	// flushNow wakes the background flush before its time.
+	flushNow chan struct{}
+
+	// Where the sequential reads of files have got to.
+	raMu    sync.Mutex
+	ra      map[uint64]*readState
+	raSlots chan struct{}
+
+	bg   context.Context
 	stop func()
 	wg   sync.WaitGroup
 }
@@ -231,22 +268,24 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 		bufs:     make(map[uint64]*fileBuf),
 		holds:    make(map[uint64]int),
 		inoBatch: inoBatch, scanPageSize: scanPageSize,
+		flushNow: make(chan struct{}, 1),
+		ra:       make(map[uint64]*readState),
+		raSlots:  make(chan struct{}, readAheadSlots),
 	}
-
-	bg, cancel := context.WithCancel(context.Background())
-	fs.stop = cancel
-	if opts.FlushInterval > 0 {
-		fs.wg.Go(func() { fs.flushLoop(bg) })
-	}
+	fs.packer = newPacker(fs, opts.Uploaders, opts.GroupCommitWindow)
+	fs.bg, fs.stop = context.WithCancel(context.Background())
+	fs.wg.Go(func() { fs.flushLoop(fs.bg) })
 	return fs, nil
 }
 
 // Close flushes the buffered writes and stops the background work. It does
-// not close the stores.
+// not close the stores or the cache.
 func (fs *FS) Close(ctx context.Context) error {
 	fs.stop()
 	fs.wg.Wait()
-	return fs.Sync(ctx)
+	err := fs.Sync(ctx)
+	fs.packer.close()
+	return err
 }
 
 // ID returns the numeric ID of the file system, which was chosen at random

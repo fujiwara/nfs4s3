@@ -35,6 +35,28 @@ func TestRunArgs(t *testing.T) {
 	}
 }
 
+func TestSize(t *testing.T) {
+	for text, want := range map[string]int64{
+		"0": 0, "123": 123, "10b": 10, "4KiB": 4 << 10, "256MiB": 256 << 20, "1GiB": 1 << 30,
+		"2g": 2 << 30, "64 M": 64 << 20, "3TB": 3 << 40,
+	} {
+		var s Size
+		if err := s.UnmarshalText([]byte(text)); err != nil || int64(s) != want {
+			t.Errorf("%q = %d, %v, want %d", text, s, err, want)
+		}
+	}
+	for _, text := range []string{"", "MiB", "-1", "1.5G", "1XB", "9999999999999GiB"} {
+		var s Size
+		if err := s.UnmarshalText([]byte(text)); err == nil {
+			t.Errorf("%q was accepted as %d", text, s)
+		}
+	}
+	ctx := t.Context()
+	if err := RunArgs(ctx, []string{"--bucket", "b", "--fs-id", "f", "serve", "--cache-memory", "lots"}); err == nil || !strings.Contains(err.Error(), "invalid size") {
+		t.Errorf("invalid size on the command line: %v", err)
+	}
+}
+
 // startServe runs the serve command and returns its address and a function
 // that waits for it to end.
 func startServe(t *testing.T, ctx context.Context, cli CLI) (string, func() error) {
@@ -43,6 +65,7 @@ func startServe(t *testing.T, ctx context.Context, cli CLI) (string, func() erro
 	done := make(chan error, 1)
 	cli.Serve.Listen = "127.0.0.1:0"
 	cli.Serve.FlushInterval = time.Second
+	cli.Serve.CacheMemory, cli.Serve.CacheDisk = 16<<20, 16<<20
 	cli.Serve.onListen = func(a net.Addr) { addr <- a }
 	go func() { done <- cli.serve(ctx, slog.New(slog.DiscardHandler)) }()
 	wait := func() error {

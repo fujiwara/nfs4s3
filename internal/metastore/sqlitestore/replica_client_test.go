@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/objstore"
@@ -64,9 +66,9 @@ func (f *failingStore) Put(ctx context.Context, key string, body io.Reader, opts
 	return f.Store.Put(ctx, key, body, opts)
 }
 
-// TestCommitAfterSyncFailure checks that a failed sync is reported as a plain
-// error, and that the store keeps working once the object store is back.
-func TestCommitAfterSyncFailure(t *testing.T) {
+// TestCommitRetriesSync checks that a commit outlasts a failure of the object
+// store: it returns once the batch has been persisted, not before.
+func TestCommitRetriesSync(t *testing.T) {
 	ctx := t.Context()
 	flaky := &failingStore{Store: objstore.NewMemory()}
 	open := func() *Store {
@@ -85,20 +87,95 @@ func TestCommitAfterSyncFailure(t *testing.T) {
 	}
 
 	s := open()
-	flaky.failures.Store(1)
-	if err := commit(s, "lost"); err == nil || errors.Is(err, metastore.ErrFenced) {
-		t.Fatalf("Commit during the failure: got %v, want a plain error", err)
+	flaky.failures.Store(2)
+	if err := commit(s, "retried"); err != nil {
+		t.Fatalf("Commit during the failure: %v", err)
+	}
+	if left := flaky.failures.Load(); left > 0 {
+		t.Errorf("Commit returned with %d failures still to come", left)
 	}
 	if err := commit(s, "ok"); err != nil {
 		t.Fatalf("Commit after the failure: %v", err)
 	}
 
-	// The next sync also carries the batch whose commit reported an error.
 	next := open()
-	for _, key := range []string{"lost", "ok"} {
+	for _, key := range []string{"retried", "ok"} {
 		v, err := next.Get(ctx, []byte(key))
 		if err != nil || v == nil {
 			t.Errorf("Get(%q) = %v, %v", key, v, err)
 		}
+	}
+}
+
+// TestCloseEndsRetries checks that closing the store ends a commit that
+// cannot reach the object store, with an error.
+func TestCloseEndsRetries(t *testing.T) {
+	ctx := t.Context()
+	inject := objstore.NewInject(objstore.NewMemory())
+	s, err := Open(ctx, Options{ObjectStore: inject, Prefix: "meta", Dir: t.TempDir(), FenceCheckInterval: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	failed := make(chan struct{}, 1)
+	inject.SetHook(func(op objstore.Op, key string) error {
+		if op != objstore.OpPut {
+			return nil
+		}
+		select {
+		case failed <- struct{}{}:
+		default:
+		}
+		return errors.New("injected failure")
+	})
+	result := make(chan error, 1)
+	go func() {
+		var b metastore.Batch
+		b.Put([]byte("k"), []byte("v"))
+		result <- s.Commit(ctx, &b)
+	}()
+	<-failed
+	select {
+	case err := <-result:
+		t.Fatalf("Commit returned %v while the object store was failing", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	// Close reports what it could not persist either.
+	_ = s.Close(ctx)
+	if err := <-result; !errors.Is(err, metastore.ErrClosed) {
+		t.Errorf("Commit = %v, want ErrClosed", err)
+	}
+}
+
+// TestGroupCommitWindow checks that the commits that arrive within the window
+// share one upload.
+func TestGroupCommitWindow(t *testing.T) {
+	ctx := t.Context()
+	inject := objstore.NewInject(objstore.NewMemory())
+	s, err := Open(ctx, Options{
+		ObjectStore: inject, Prefix: "meta", Dir: t.TempDir(), FenceCheckInterval: -1,
+		GroupCommitWindow: 200 * time.Millisecond,
+		Compaction:        Compaction{Intervals: []time.Duration{time.Hour}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+	before := inject.Count(objstore.OpPut)
+	const commits = 8
+	errs := make(chan error, commits)
+	for i := range commits {
+		go func() {
+			var b metastore.Batch
+			b.Put(fmt.Appendf(nil, "k/%d", i), []byte("v"))
+			errs <- s.Commit(ctx, &b)
+		}()
+	}
+	for range commits {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if puts := inject.Count(objstore.OpPut) - before; puts != 1 {
+		t.Errorf("%d commits took %d uploads, want 1", commits, puts)
 	}
 }

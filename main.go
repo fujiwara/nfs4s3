@@ -14,6 +14,7 @@ import (
 
 	"github.com/alecthomas/kong"
 
+	"github.com/fujiwara/nfs4s3/internal/blockcache"
 	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/metastore/sqlitestore"
 	"github.com/fujiwara/nfs4s3/internal/nfs4"
@@ -50,6 +51,12 @@ type ServeCmd struct {
 	NoRootSquash  bool          `help:"Do not map UID 0 and GID 0 to 65534." env:"NFS4S3_NO_ROOT_SQUASH"`
 	FlushInterval time.Duration `help:"How long written data may stay in memory before it is uploaded." default:"5s" env:"NFS4S3_FLUSH_INTERVAL"`
 	LeaseTime     time.Duration `help:"How long a client keeps its state without contact, and how long clients may reclaim state after a restart." default:"90s" env:"NFS4S3_LEASE_TIME"`
+
+	BufferLimit       Size          `help:"Memory for written data that is not uploaded yet. Above half of it uploads start early; above all of it clients are told to wait." default:"256MiB" env:"NFS4S3_BUFFER_LIMIT"`
+	GroupCommitWindow time.Duration `help:"How long to wait for more changes before uploading, so that they share requests to S3. Adds that much latency to every change." default:"0s" env:"NFS4S3_GROUP_COMMIT_WINDOW"`
+	CacheMemory       Size          `help:"Memory for the cache of data read from S3. 0 disables the cache." default:"256MiB" env:"NFS4S3_CACHE_MEMORY"`
+	CacheDisk         Size          `help:"Disk space, below --dir, for the cache of data read from S3. 0 keeps the cache in memory only." default:"1GiB" env:"NFS4S3_CACHE_DISK"`
+	ReadAhead         Size          `help:"How far ahead of a sequential read data is fetched from S3. 0 disables it." default:"8MiB" env:"NFS4S3_READ_AHEAD"`
 
 	// onListen, if set, is called with the address the server listens on.
 	onListen func(net.Addr)
@@ -111,6 +118,9 @@ func (cli *CLI) run(ctx context.Context, command string) error {
 // system. Opening the metadata store takes it over from any other process
 // that has it open.
 func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced func()) (objstore.Store, metastore.Store, error) {
+	if cli.Serve.GroupCommitWindow < 0 {
+		return nil, nil, errors.New("the group commit window must not be negative")
+	}
 	objs, err := objstore.NewS3(ctx, objstore.S3Config{
 		Bucket:       cli.Bucket,
 		Region:       cli.Region,
@@ -120,13 +130,9 @@ func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced fu
 	if err != nil {
 		return nil, nil, err
 	}
-	dir := cli.Dir
-	if dir == "" {
-		cache, err := os.UserCacheDir()
-		if err != nil {
-			return nil, nil, fmt.Errorf("no default for --dir: %w", err)
-		}
-		dir = filepath.Join(cache, "nfs4s3", cli.FSID)
+	dir, err := cli.localDir()
+	if err != nil {
+		return nil, nil, err
 	}
 	// The metadata store empties its directory, so give it one that
 	// nothing else uses.
@@ -140,11 +146,47 @@ func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced fu
 		Dir:         dir,
 		OnFenced:    onFenced,
 		Logger:      logger,
+
+		GroupCommitWindow: cli.Serve.GroupCommitWindow,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("open the metadata store: %w", err)
 	}
 	return objs, meta, nil
+}
+
+// localDir returns the directory for the local files of the file system,
+// all of which can be made again from the bucket.
+func (cli *CLI) localDir() (string, error) {
+	if cli.Dir != "" {
+		return cli.Dir, nil
+	}
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", fmt.Errorf("no default for --dir: %w", err)
+	}
+	return filepath.Join(cache, "nfs4s3", cli.FSID), nil
+}
+
+// openCache creates the cache of the data read from the object store, or
+// returns nil when it is turned off.
+func (cli *CLI) openCache(objs objstore.Store, logger *slog.Logger) (*blockcache.Cache, error) {
+	if cli.Serve.CacheMemory <= 0 {
+		return nil, nil
+	}
+	opts := blockcache.Options{
+		MemoryBytes: int64(cli.Serve.CacheMemory),
+		DiskBytes:   int64(cli.Serve.CacheDisk),
+		Logger:      logger,
+	}
+	if opts.DiskBytes > 0 {
+		dir, err := cli.localDir()
+		if err != nil {
+			return nil, err
+		}
+		opts.Dir = filepath.Join(dir, "cache")
+	}
+	return blockcache.New(objs, opts)
 }
 
 func (cli *CLI) init(ctx context.Context, logger *slog.Logger) (err error) {
@@ -190,10 +232,25 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 	if flush <= 0 {
 		flush = -1
 	}
+	cache, err := cli.openCache(objs, logger)
+	if err != nil {
+		return err
+	}
+	if cache != nil {
+		defer cache.Close()
+	}
+	readAhead := int64(cli.Serve.ReadAhead)
+	if readAhead <= 0 {
+		readAhead = -1
+	}
 	fs, err := vfs.Open(ctx, meta, objs, vfs.Options{
 		FSID:              cli.FSID,
 		DisableRootSquash: cli.Serve.NoRootSquash,
 		FlushInterval:     flush,
+		BufferLimit:       int64(cli.Serve.BufferLimit),
+		GroupCommitWindow: cli.Serve.GroupCommitWindow,
+		Cache:             cache,
+		ReadAhead:         readAhead,
 		Logger:            logger,
 	})
 	if errors.Is(err, vfs.ErrNotFormatted) {

@@ -2,11 +2,15 @@ package vfs
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/fujiwara/nfs4s3/internal/blockcache"
+	"github.com/fujiwara/nfs4s3/internal/objstore"
 )
 
 func TestWriteAndRead(t *testing.T) {
@@ -86,7 +90,7 @@ func TestInlineAndSegmentExtents(t *testing.T) {
 	env.write(alice, large.Ino, 0, pattern(4097, 2))
 	env.commit(large.Ino)
 
-	if puts := env.objs.puts.Load(); puts != 1 {
+	if puts := env.puts(); puts != 1 {
 		t.Errorf("%d segments uploaded, want 1: data up to the threshold is stored inline", puts)
 	}
 	for ino, wantInline := range map[uint64]bool{small.Ino: true, large.Ino: false} {
@@ -115,7 +119,7 @@ func TestSequentialWritesCoalesce(t *testing.T) {
 	if kvs := env.scanAll(extentPrefix(f.Ino)); len(kvs) != 1 {
 		t.Errorf("%d extents for sequential writes, want 1", len(kvs))
 	}
-	if puts := env.objs.puts.Load(); puts != 1 {
+	if puts := env.puts(); puts != 1 {
 		t.Errorf("%d segments uploaded, want 1", puts)
 	}
 	wantContent(t, env.readAll(alice, f.Ino), want)
@@ -130,7 +134,7 @@ func TestLargeWriteSpansExtentsAndSegments(t *testing.T) {
 	if kvs := env.scanAll(extentPrefix(f.Ino)); len(kvs) != 3 {
 		t.Errorf("%d extents, want 3 of at most %d bytes", len(kvs), MaxExtentSize)
 	}
-	if puts := env.objs.puts.Load(); puts != 2 {
+	if puts := env.puts(); puts != 2 {
 		t.Errorf("%d segments uploaded, want 2", puts)
 	}
 	wantContent(t, env.readAll(alice, f.Ino), want)
@@ -158,7 +162,7 @@ func TestHoles(t *testing.T) {
 	if a := env.attr(f.Ino); a.Size != uint64(len(want)) {
 		t.Errorf("size = %d, want %d", a.Size, len(want))
 	}
-	if puts := env.objs.puts.Load(); puts != 1 {
+	if puts := env.puts(); puts != 1 {
 		t.Errorf("%d segments uploaded, want 1: holes take no space", puts)
 	}
 	env.checkInvariants()
@@ -190,13 +194,13 @@ func TestOverwrite(t *testing.T) {
 		t.Errorf("%d extents after an overwrite in the middle, want 3", len(kvs))
 	}
 	// A slice of a record is read with a range request for just that slice.
-	gets := env.objs.gets.Load()
+	gets := env.gets()
 	data, _, err := env.fs.Read(ctx, alice, f.Ino, 200_000, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantContent(t, data, want[200_000:200_100])
-	if n := env.objs.gets.Load() - gets; n != 1 {
+	if n := env.gets() - gets; n != 1 {
 		t.Errorf("%d range requests for a read inside one extent, want 1", n)
 	}
 
@@ -312,7 +316,7 @@ func TestFlushFailure(t *testing.T) {
 	want := pattern(50_000, 1)
 	env.write(alice, f.Ino, 0, want)
 
-	env.objs.failPut.Store(true)
+	env.failPuts(true)
 	wantErr(t, env.fs.Commit(ctx, f.Ino), errInjected)
 	// The data stays buffered and visible, and newer writes stay on top.
 	wantContent(t, env.readAll(alice, f.Ino), want)
@@ -325,7 +329,7 @@ func TestFlushFailure(t *testing.T) {
 		t.Errorf("%d bytes buffered, want 50000", n)
 	}
 
-	env.objs.failPut.Store(false)
+	env.failPuts(false)
 	env.commit(f.Ino)
 	wantContent(t, env.readAll(alice, f.Ino), want)
 	if n := env.fs.buffered.Load(); n != 0 {
@@ -457,18 +461,339 @@ func TestBackgroundFlush(t *testing.T) {
 
 func TestBufferLimit(t *testing.T) {
 	env := newEnv(t, func(o *Options) { o.BufferLimit = 100_000 })
+	ctx := t.Context()
 	f := env.create(alice, RootIno, "f", 0o644)
-	env.write(alice, f.Ino, 0, pattern(60_000, 1))
-	if n := env.fs.buffered.Load(); n != 60_000 {
-		t.Errorf("%d bytes buffered, want 60000", n)
+	want := append(pattern(40_000, 1), pattern(70_000, 2)...)
+
+	// Uploads hang, so that nothing leaves the buffer for now.
+	release := make(chan struct{})
+	env.objs.SetHook(func(op objstore.Op, key string) error {
+		if op == objstore.OpPut {
+			<-release
+		}
+		return nil
+	})
+	env.write(alice, f.Ino, 0, want[:40_000])
+	// Above half of the limit the buffer is flushed in the background;
+	// above the limit, writes are turned away.
+	env.write(alice, f.Ino, 40_000, want[40_000:])
+	if n := env.fs.buffered.Load(); n != 110_000 {
+		t.Errorf("%d bytes buffered, want 110000", n)
 	}
-	// The write that exceeds the limit flushes before it returns.
-	env.write(alice, f.Ino, 60_000, pattern(60_000, 2))
-	if n := env.fs.buffered.Load(); n != 0 {
-		t.Errorf("%d bytes buffered above the limit", n)
-	}
-	want := append(pattern(60_000, 1), pattern(60_000, 2)...)
+	wantErr(t, env.fs.Write(ctx, alice, f.Ino, 110_000, pattern(10, 3), false), ErrBusy)
 	wantContent(t, env.readAll(alice, f.Ino), want)
+
+	close(release)
+	deadline := time.Now().Add(10 * time.Second)
+	for env.fs.buffered.Load() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the buffer was not flushed in the background")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	env.objs.SetHook(nil)
+	want = append(want, pattern(10, 3)...)
+	env.write(alice, f.Ino, 110_000, want[110_000:])
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	env.checkInvariants()
+
+	// A synchronous write does not stay in the buffer, so it is taken
+	// even when the buffer is full.
+	env.failPuts(true)
+	g := env.create(alice, RootIno, "g", 0o644)
+	env.write(alice, g.Ino, 0, pattern(100_000, 4))
+	wantErr(t, env.fs.Write(ctx, alice, g.Ino, 0, pattern(10, 5), false), ErrBusy)
+	wantErr(t, env.fs.Write(ctx, alice, g.Ino, 0, pattern(10, 5), true), ErrUnavailable)
+	env.failPuts(false)
+	if err := env.fs.Write(ctx, alice, g.Ino, 0, pattern(10, 5), true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestGroupCommit checks that the data of flushes that wait together goes
+// into one segment, and that each file still gets its own.
+func TestGroupCommit(t *testing.T) {
+	env := newEnv(t, func(o *Options) {
+		o.GroupCommitWindow = 200 * time.Millisecond
+		o.Uploaders = 2
+	})
+	ctx := t.Context()
+	const files = 16
+	inos := make([]uint64, files)
+	for i := range inos {
+		inos[i] = env.create(alice, RootIno, fmt.Sprint("f", i), 0o644).Ino
+		env.write(alice, inos[i], 0, pattern(10_000+i, byte(i)))
+	}
+	puts := env.puts()
+	var wg sync.WaitGroup
+	for _, ino := range inos {
+		wg.Go(func() {
+			if err := env.fs.Commit(ctx, ino); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	if n := env.puts() - puts; n > 2 {
+		t.Errorf("%d files took %d uploads, want at most one per uploader", files, n)
+	}
+	for i, ino := range inos {
+		wantContent(t, env.readAll(alice, ino), pattern(10_000+i, byte(i)))
+	}
+	env.checkInvariants()
+
+	// Overwriting and removing files that share a segment keeps the
+	// accounting of the segment right.
+	env.write(alice, inos[0], 0, pattern(20_000, 99))
+	env.commit(inos[0])
+	if err := tRemove(env.fs, ctx, alice, RootIno, "f1"); err != nil {
+		t.Fatal(err)
+	}
+	env.truncate(alice, inos[2], 5000)
+	env.checkInvariants()
+	env.reopen()
+	wantContent(t, env.readAll(alice, inos[0]), pattern(20_000, 99))
+	wantContent(t, env.readAll(alice, inos[2]), pattern(10_002, 2)[:5000])
+}
+
+// TestFlushOfRemovedFile checks that data uploaded for a file that is gone
+// by the time its metadata would be committed is accounted as unreferenced.
+func TestFlushOfRemovedFile(t *testing.T) {
+	env := newEnv(t, func(o *Options) { o.GroupCommitWindow = 100 * time.Millisecond })
+	ctx := t.Context()
+	kept := env.create(alice, RootIno, "kept", 0o644)
+	gone := env.create(alice, RootIno, "gone", 0o644)
+	env.write(alice, kept.Ino, 0, pattern(10_000, 1))
+	env.write(alice, gone.Ino, 0, pattern(10_000, 2))
+
+	// Remove the file while its data is being uploaded.
+	uploading := make(chan struct{})
+	release := make(chan struct{})
+	env.objs.SetHook(func(op objstore.Op, key string) error {
+		if op == objstore.OpPut {
+			close(uploading)
+			<-release
+		}
+		return nil
+	})
+	var wg sync.WaitGroup
+	for _, ino := range []uint64{kept.Ino, gone.Ino} {
+		wg.Go(func() {
+			if err := env.fs.Commit(ctx, ino); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	<-uploading
+	env.objs.SetHook(nil)
+	if err := tRemove(env.fs, ctx, alice, RootIno, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	wg.Wait()
+	wantContent(t, env.readAll(alice, kept.Ino), pattern(10_000, 1))
+	if n := env.fs.buffered.Load(); n != 0 {
+		t.Errorf("%d bytes still buffered", n)
+	}
+	env.checkInvariants()
+}
+
+// TestCachedReads checks that reads go through the cache, and that the
+// cache is filled ahead of a sequential read.
+func TestCachedReads(t *testing.T) {
+	const block = 64 << 10
+	env := newEnv(t, func(o *Options) { o.ReadAhead = 8 * block })
+	// The cache reads from the store of the environment, so it can only
+	// be made after that.
+	cache, err := blockcache.New(env.objs, blockcache.Options{BlockSize: block, MemoryBytes: 64 * block})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cache.Close)
+	env.opts.Cache = cache
+	env.reopen()
+
+	ctx := t.Context()
+	f := env.create(alice, RootIno, "f", 0o644)
+	want := pattern(40*block+777, 7)
+	env.write(alice, f.Ino, 0, want)
+	env.commit(f.Ino)
+
+	read := func(off, n int) {
+		t.Helper()
+		data, _, err := env.fs.Read(ctx, alice, f.Ino, uint64(off), n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantContent(t, data, want[off:min(off+n, len(want))])
+	}
+	// The same range twice costs one fetch.
+	read(30*block, block)
+	gets := env.gets()
+	read(30*block, block)
+	if n := env.gets() - gets; n != 0 {
+		t.Errorf("a cached read took %d requests", n)
+	}
+
+	// Read from the start, in order. Once the reads are seen to be
+	// sequential, the blocks are there before they are asked for.
+	for i := range 4 {
+		read(i*block, block)
+	}
+	waitAhead := func(what string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(10 * time.Second)
+		for !cond() {
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	waitAhead("the read-ahead", func() bool { return env.gets()-gets >= 4+8 })
+	time.Sleep(20 * time.Millisecond)
+	hits := cache.Stats().MemoryHits
+	for i := 4; i < 10; i++ {
+		read(i*block, block)
+	}
+	if got := cache.Stats().MemoryHits - hits; got < 6 {
+		t.Errorf("%d of 6 sequential reads were served from memory", got)
+	}
+	// Reading on to the end returns the right bytes whatever was loaded.
+	for off := 10 * block; off < len(want); off += block {
+		read(off, block)
+	}
+	env.checkInvariants()
+}
+
+// TestObjectStoreFailures runs writes, commits, truncations and reads on
+// several files while requests to the object store fail at random, for the
+// data and for the metadata. Nothing that was acknowledged may be lost, and
+// the metadata must stay consistent.
+func TestObjectStoreFailures(t *testing.T) {
+	env := newFaultyEnv(t, func(o *Options) {
+		o.InlineThreshold = 64
+		o.SegmentTargetSize = 6000
+	})
+	ctx := t.Context()
+	var (
+		hookMu sync.Mutex
+		rng    = rand.New(rand.NewPCG(7, 7))
+	)
+	env.objs.SetHook(func(op objstore.Op, key string) error {
+		hookMu.Lock()
+		n := rng.IntN(100)
+		hookMu.Unlock()
+		switch {
+		case n < 15:
+			return errInjected
+		case n < 20 && op == objstore.OpPut:
+			// The object is stored, but the writer is told otherwise.
+			return fmt.Errorf("%w: %w", errInjected, objstore.ErrLostReply)
+		}
+		return nil
+	})
+
+	const workers, maxSize = 4, 30_000
+	type file struct {
+		ino     uint64
+		visible []byte // what reads must return
+	}
+	files := make([]*file, workers)
+	for i := range files {
+		files[i] = &file{ino: env.create(alice, RootIno, fmt.Sprint("f", i), 0o644).Ino}
+	}
+	var wg sync.WaitGroup
+	for w, f := range files {
+		wg.Go(func() {
+			r := rand.New(rand.NewPCG(uint64(w), 1))
+			unavailable := func(what string, err error) bool {
+				if err == nil {
+					return false
+				}
+				if !errors.Is(err, ErrUnavailable) {
+					t.Errorf("%s: %v, want nil or ErrUnavailable", what, err)
+				}
+				return true
+			}
+			for range 150 {
+				switch op := r.IntN(100); {
+				case op < 50:
+					off := r.IntN(maxSize)
+					data := make([]byte, 1+r.IntN(3000))
+					for i := range data {
+						data[i] = byte(r.Uint32())
+					}
+					err := env.fs.Write(ctx, alice, f.ino, uint64(off), data, r.IntN(5) == 0)
+					// A failed synchronous write leaves its data
+					// in the buffer, like any write.
+					if err != nil && !errors.Is(err, ErrUnavailable) {
+						t.Errorf("write: %v", err)
+						return
+					}
+					if len(f.visible) < off+len(data) {
+						f.visible = append(f.visible, make([]byte, off+len(data)-len(f.visible))...)
+					}
+					copy(f.visible[off:], data)
+				case op < 65:
+					unavailable("commit", env.fs.Commit(ctx, f.ino))
+				case op < 75:
+					size := uint64(r.IntN(maxSize))
+					if _, err := env.fs.SetAttr(ctx, alice, f.ino, SetAttr{Size: &size}); err != nil {
+						t.Errorf("truncate: %v", err)
+						return
+					}
+					if int(size) <= len(f.visible) {
+						f.visible = f.visible[:size]
+					} else {
+						f.visible = append(f.visible, make([]byte, int(size)-len(f.visible))...)
+					}
+				default:
+					off := r.IntN(maxSize)
+					n := 1 + r.IntN(5000)
+					data, _, err := env.fs.Read(ctx, alice, f.ino, uint64(off), n)
+					if unavailable("read", err) {
+						continue
+					}
+					var want []byte
+					if off < len(f.visible) {
+						want = f.visible[off:min(off+n, len(f.visible))]
+					}
+					if !bytes.Equal(data, want) {
+						t.Errorf("read of %d bytes at %d of file %d returned other bytes than were written", n, off, w)
+						return
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if t.Failed() {
+		return
+	}
+	var err error
+
+	// Commit everything while the object store is still failing. What
+	// was committed is there after a crash.
+	for _, f := range files {
+		for range 1000 {
+			if err = env.fs.Commit(ctx, f.ino); err == nil {
+				break
+			}
+		}
+		if err != nil {
+			t.Fatalf("commit: %v", err)
+		}
+	}
+	env.objs.SetHook(nil)
+	env.checkInvariants()
+	env.crash()
+	for i, f := range files {
+		if got := env.readAll(alice, f.ino); !bytes.Equal(got, f.visible) {
+			t.Errorf("file %d differs from what was committed after the crash", i)
+		}
+	}
+	env.checkInvariants()
 }
 
 // TestRandomOperations runs random writes, truncations, commits and restarts

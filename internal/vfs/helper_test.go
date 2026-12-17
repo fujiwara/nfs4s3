@@ -5,9 +5,8 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"io"
-	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/metastore/sqlitestore"
@@ -15,28 +14,24 @@ import (
 	"github.com/fujiwara/nfs4s3/internal/segment"
 )
 
-// flakyStore is an object store whose writes can be made to fail.
-type flakyStore struct {
-	objstore.Store
-	failPut atomic.Bool
-	puts    atomic.Int64
-	gets    atomic.Int64
-}
-
 var errInjected = errors.New("injected failure")
 
-func (s *flakyStore) Put(ctx context.Context, key string, body io.Reader, opts objstore.PutOptions) (string, error) {
-	if s.failPut.Load() {
-		return "", errInjected
+// failPuts makes the uploads to the object store fail, or work again.
+func (e *testEnv) failPuts(fail bool) {
+	if !fail {
+		e.objs.SetHook(nil)
+		return
 	}
-	s.puts.Add(1)
-	return s.Store.Put(ctx, key, body, opts)
+	e.objs.SetHook(func(op objstore.Op, key string) error {
+		if op == objstore.OpPut {
+			return errInjected
+		}
+		return nil
+	})
 }
 
-func (s *flakyStore) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
-	s.gets.Add(1)
-	return s.Store.GetRange(ctx, key, offset, length)
-}
+func (e *testEnv) puts() int64 { return e.objs.Count(objstore.OpPut) }
+func (e *testEnv) gets() int64 { return e.objs.Count(objstore.OpGetRange) }
 
 var (
 	root  = Cred{UID: 0, GID: 0}
@@ -47,7 +42,7 @@ var (
 // testEnv is a file system on an in-memory object store.
 type testEnv struct {
 	t    *testing.T
-	objs *flakyStore
+	objs *objstore.Inject
 	meta metastore.Store
 	fs   *FS
 	opts Options
@@ -55,13 +50,27 @@ type testEnv struct {
 
 func newEnv(t *testing.T, modify ...func(*Options)) *testEnv {
 	t.Helper()
+	objs := objstore.NewInject(objstore.NewMemory())
+	return newEnvOn(t, objs, objs.Store, modify...)
+}
+
+// newFaultyEnv is like newEnv, except that the metadata store goes through
+// the same wrapper as the data, so that injected failures hit it too.
+func newFaultyEnv(t *testing.T, modify ...func(*Options)) *testEnv {
+	t.Helper()
+	objs := objstore.NewInject(objstore.NewMemory())
+	return newEnvOn(t, objs, objs, modify...)
+}
+
+func newEnvOn(t *testing.T, objs *objstore.Inject, metaObjs objstore.Store, modify ...func(*Options)) *testEnv {
+	t.Helper()
 	ctx := t.Context()
-	objs := &flakyStore{Store: objstore.NewMemory()}
 	meta, err := sqlitestore.Open(ctx, sqlitestore.Options{
-		ObjectStore:        objs.Store,
+		ObjectStore:        metaObjs,
 		Prefix:             "fs-test/meta",
 		Dir:                t.TempDir(),
 		FenceCheckInterval: -1,
+		RetryInterval:      time.Millisecond,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -105,6 +114,7 @@ func (e *testEnv) crash() {
 	e.t.Helper()
 	e.fs.stop()
 	e.fs.wg.Wait()
+	e.fs.packer.close()
 	e.open()
 }
 

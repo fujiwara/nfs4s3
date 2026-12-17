@@ -6,22 +6,23 @@ The design is described in [docs/design.md](docs/design.md) (in Japanese).
 
 ## Status
 
-Work in progress. Milestones M0 (storage foundation), M1 (VFS), M2 (minimal NFSv4.1), M3 (open state, share reservations and leases) and M4 (byte-range locks, grace period and reclaim) of the design are implemented: the server can be mounted, and clients keep their open files and locks across a restart of the server, but it is not tuned for a real S3 yet and has no garbage collection. Do not store data on it that you cannot lose.
+Work in progress. Milestones M0 (storage foundation), M1 (VFS), M2 (minimal NFSv4.1), M3 (open state, share reservations and leases), M4 (byte-range locks, grace period and reclaim) and M5 (durability, group commit, cache, read-ahead and backpressure) of the design are implemented: the server can be mounted, clients keep their open files and locks across a restart of the server, and it rides out failures of S3. It has no garbage collection yet, and its performance on a real S3 has not been measured. Do not store data on it that you cannot lose.
 
 | Package | Contents |
 | --- | --- |
-| `internal/objstore` | Object store abstraction with conditional writes (`If-None-Match`, `If-Match`), an S3 implementation and an in-memory implementation for tests |
+| `internal/objstore` | Object store abstraction with conditional writes (`If-None-Match`, `If-Match`), an S3 implementation, an in-memory implementation for tests, and a wrapper that counts requests and injects failures |
 | `internal/metastore` | Interface of the metadata store: `Get`, `MultiGet`, `Scan`, `Commit`, `Close`, and the `ErrFenced` error |
 | `internal/metastore/sqlitestore` | Metadata store on SQLite, replicated by [Litestream](https://litestream.io/) embedded as a library. Pure Go |
 | `internal/metastore/slatedbstore` | Metadata store on [SlateDB](https://slatedb.io/). Needs cgo and a shared library, so it is only built with the `slatedb` build tag |
 | `internal/metastore/metastoretest` | Conformance suite and benchmark that both metadata stores run |
 | `internal/segment` | Format of the data segments: writer, range reads, checksums |
-| `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads, permission checks, file handles |
+| `internal/blockcache` | Cache of segments in blocks, in memory and on local disk |
+| `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles |
 | `internal/xdr` | XDR encoder and decoder |
 | `internal/rpc` | ONC RPC server over TCP with AUTH_SYS |
 | `internal/nfs4` | NFSv4.1 server: COMPOUND, sessions with a reply cache, attributes, and the operations without locks |
 
-The server uses the SQLite metadata store. The SlateDB one is kept as an alternative and is not tested in CI; see [ADR 0001](docs/ADR/0001-m0-storage-foundation.md) and [ADR 0002](docs/ADR/0002-sqlite-fencing-and-compaction.md). The decisions of the VFS are in [ADR 0003](docs/ADR/0003-m1-vfs.md), those of the NFS server in [ADR 0004](docs/ADR/0004-m2-nfs41-protocol.md) , [ADR 0005](docs/ADR/0005-m3-open-state-and-leases.md) and [ADR 0006](docs/ADR/0006-m4-locks-grace-and-reclaim.md).
+The server uses the SQLite metadata store. The SlateDB one is kept as an alternative and is not tested in CI; see [ADR 0001](docs/ADR/0001-m0-storage-foundation.md) and [ADR 0002](docs/ADR/0002-sqlite-fencing-and-compaction.md). The decisions of the VFS are in [ADR 0003](docs/ADR/0003-m1-vfs.md), those of the NFS server in [ADR 0004](docs/ADR/0004-m2-nfs41-protocol.md), [ADR 0005](docs/ADR/0005-m3-open-state-and-leases.md) and [ADR 0006](docs/ADR/0006-m4-locks-grace-and-reclaim.md), and those of the data path in [ADR 0007](docs/ADR/0007-m5-data-path.md).
 
 ## Usage
 
@@ -46,7 +47,25 @@ Only one server may serve a file system. A second `serve` for the same bucket an
 
 Users are identified by the numeric UID and GID the client sends (AUTH_SYS), so restrict who can reach the port. UID 0 is mapped to 65534 unless `--no-root-squash` is given.
 
-`--dir` names a local directory for the working copy of the metadata (default: a directory in the user's cache directory). Its content is replaced from S3 at every start, so it needs no backup.
+`--dir` names a local directory for the working copy of the metadata and for the cache of file data (default: a directory in the user's cache directory). Its content is replaced at every start, so it needs no backup.
+
+### Durability
+
+- A change of metadata (create, remove, rename, chmod and so on), a write with `O_SYNC`, and `fsync` or `close` on the client are answered after S3 has the data. A server that is killed loses none of it.
+- Other writes are answered when they are in the memory of the server. They are uploaded within `--flush-interval` (default 5s), and a client that has not committed them sends them again after a restart of the server.
+- While S3 fails, the server answers reads and writes that need it with `NFS4ERR_DELAY`, so clients wait and try again, and changes of metadata wait until S3 has them. Applications see a slow file system, not I/O errors.
+
+### Tuning
+
+| Flag | Default | Meaning |
+| --- | --- | --- |
+| `--buffer-limit` | `256MiB` | Memory for written data that is not uploaded yet. Above half of it uploads start before the flush interval; above all of it clients are told to wait |
+| `--group-commit-window` | `0s` | How long to wait for more changes before uploading, so that they share one segment and one upload of metadata. It trades latency for requests to S3. Without it, only changes that arrive while an upload is running share the next one |
+| `--cache-memory` | `256MiB` | Memory for the cache of file data read from S3. `0` disables the cache |
+| `--cache-disk` | `1GiB` | Disk space below `--dir` for the data that falls out of the memory cache. `0` disables it |
+| `--read-ahead` | `8MiB` | How far ahead of a sequential read data is fetched from S3. `0` disables it |
+
+Sizes take the units `KiB`, `MiB`, `GiB` and `TiB`.
 
 ## Development
 
@@ -66,6 +85,8 @@ $ make test-pjdfstest     # run pjdfstest (POSIX semantics) on a mount in the Li
 `make test-linux-client` also kills and restarts the server while a process in the VM holds a file open and locked, and checks that the client reclaims both. `make test-pjdfstest` runs [pjdfstest](https://github.com/pjd/pjdfstest) in the same VM.
 
 `make test-pynfs` builds [pynfs](https://git.linux-nfs.org/?p=cdmackay/pynfs.git) in a container and runs its NFSv4.1 tests, including those that restart the server. The tests that are expected to fail, with the reasons, are in `scripts/pynfs/expected-failures.txt`; the run fails if any other test fails. Arguments for pynfs go in `PYNFS_ARGS`, for example `make test-pynfs PYNFS_ARGS="open sequence"`.
+
+`make test` includes a test that kills a server process while clients write to it and checks, after each restart, that everything the clients were promised is there; and tests that make requests to the object store fail at random.
 
 Tests that need S3 run against an S3 compatible server:
 

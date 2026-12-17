@@ -4,9 +4,13 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 
 ## VFS
 
-- **Changes to one directory are serialized on a durable commit.** Creating or removing entries in the same directory holds the directory lock until the commit is durable, about 15 ms each in local tests (a group commit does not help, because the next operation cannot start). Measure in M5; the design's fallback is to release the lock early and delay the reply by commit sequence number. See [ADR 0003](ADR/0003-m1-vfs.md).
-- **No cache of inodes and directory entries, no `MultiGet`.** Every operation reads with single `Get`s (M5).
+- **Changes to one directory are serialized on a durable commit.** Creating or removing entries in the same directory holds the directory lock until the commit is durable, about 15 ms each in local tests (a group commit does not help, because the next operation cannot start). Not measured on a real S3 yet; the design's fallback is to release the lock early and delay the reply by commit sequence number. See [ADR 0003](ADR/0003-m1-vfs.md).
+- **No cache of inodes and directory entries, no `MultiGet`.** Every operation reads with single `Get`s. With the SQLite store these are local reads; it matters for a store that reads from S3.
 - **Segments are never deleted**, including those a failed flush uploaded without referring to them (M6).
+- **Buffered writes do not spill to the local disk.** The design lets the write buffer overflow to disk; here it is bounded by `--buffer-limit` in memory, and clients are told to wait above it. See [ADR 0007](ADR/0007-m5-data-path.md).
+- **No baseline of performance and request counts.** M5 asks for one; it is to be measured on a real S3. The defaults of the segment size, the inline threshold, the group commit window and the cache sizes are guesses until then.
+- **Bytes of a segment can be unaccounted.** Flushes of several files share a segment, and each records the size of the whole segment. When the server stops between the upload and the commit of one of them, the bytes of that flush are neither referenced nor recorded as freed, so the segment never looks empty. The GC has to count the references itself (M6).
+- **A segment being uploaded exists twice in memory**, once in the write buffer and once as the body of the upload; a large flush is cut into segments of the target size, of which four upload at a time.
 
 ## NFS server
 
@@ -21,8 +25,9 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 
 ## Metadata store (SQLite + Litestream)
 
-- **Request volume of background compaction is not measured.** See [ADR 0002](ADR/0002-sqlite-fencing-and-compaction.md) (M5).
-- **Start-up cost grows with the database**: every start restores the whole database and uploads a new snapshot (M5).
+- **Request volume of background compaction is not measured.** See [ADR 0002](ADR/0002-sqlite-fencing-and-compaction.md).
+- **Start-up cost grows with the database**: every start restores the whole database and uploads a new snapshot. Not measured yet.
+- **A commit waits for S3 without limit.** While S3 cannot be reached, changes of metadata, and everything that needs the locks they hold, wait. That is intended (see [ADR 0007](ADR/0007-m5-data-path.md)), but nothing reports it except the log; a metric and a health check belong to M6.
 - **LTX files are buffered in memory** by the replica client before upload.
 - **The SlateDB store is not tested in CI** and may drift from the interface.
 

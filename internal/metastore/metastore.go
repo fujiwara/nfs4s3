@@ -46,8 +46,11 @@ type Store interface {
 	Scan(ctx context.Context, prefix, start []byte, limit int) ([]KV, error)
 
 	// Commit applies the batch atomically and returns after it has been
-	// persisted to S3. When it returns an error other than ErrFenced, the
-	// batch may or may not have been applied.
+	// persisted to S3. While S3 cannot be reached it keeps trying and does
+	// not return. When it returns an error other than ErrFenced, the
+	// batch may or may not have been applied, and the store cannot be
+	// relied on any more: that happens when the context ends, when the
+	// store is closed, or when the local database fails.
 	Commit(ctx context.Context, batch *Batch) error
 
 	// Close completes the commits in progress and closes the store.

@@ -24,16 +24,18 @@ type testServer struct {
 // testStores is the stores of a file system, which outlive the instances
 // of the file system and of the server that tests start on them.
 type testStores struct {
-	objs objstore.Store
+	// objs holds the data. The metadata store uses the store inside it,
+	// so that tests can fail the one without the other.
+	objs *objstore.Inject
 	meta metastore.Store
 }
 
 func newTestStores(t testing.TB) *testStores {
 	t.Helper()
 	ctx := context.Background()
-	objs := objstore.NewMemory()
+	objs := objstore.NewInject(objstore.NewMemory())
 	meta, err := sqlitestore.Open(ctx, sqlitestore.Options{
-		ObjectStore:        objs,
+		ObjectStore:        objs.Store,
 		Prefix:             "fs-test/meta",
 		Dir:                t.TempDir(),
 		FenceCheckInterval: -1,
@@ -49,9 +51,13 @@ func newTestStores(t testing.TB) *testStores {
 }
 
 // open opens the file system, as a start of the server does.
-func (s *testStores) open(t testing.TB) *vfs.FS {
+func (s *testStores) open(t testing.TB, modify ...func(*vfs.Options)) *vfs.FS {
 	t.Helper()
-	fs, err := vfs.Open(context.Background(), s.meta, s.objs, vfs.Options{FSID: "fs-test", FlushInterval: -1})
+	opts := vfs.Options{FSID: "fs-test", FlushInterval: -1}
+	for _, fn := range modify {
+		fn(&opts)
+	}
+	fs, err := vfs.Open(context.Background(), s.meta, s.objs, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +129,14 @@ type testClient struct {
 	cache bool
 	// lastRequest is the encoded arguments of the last COMPOUND.
 	lastRequest []byte
+	// tolerant makes a failure of the connection end up in broken, and
+	// in the status lostReply, instead of failing the test.
+	tolerant bool
+	broken   error
 }
+
+// lostReply is the status of a COMPOUND whose reply never came.
+const lostReply = ^uint32(0)
 
 var (
 	alice = rpc.Cred{Flavor: rpc.AuthSys, Machine: "test", UID: 1000, GID: 1000, GIDs: []uint32{1000, 50}}
@@ -186,6 +199,10 @@ func (c *testClient) raw(minor uint32, ops ...op) *result {
 func (c *testClient) send(request []byte, ops []op) *result {
 	c.t.Helper()
 	reply, err := c.rpc.Call(procCompound, request)
+	if err != nil && c.tolerant {
+		c.broken = err
+		return &result{status: lostReply}
+	}
 	if err != nil {
 		c.t.Fatalf("COMPOUND: %v", err)
 	}
@@ -260,6 +277,9 @@ func (c *testClient) run(ops ...op) *result {
 	c.t.Helper()
 	c.seq++
 	r := c.raw(1, append([]op{c.sequence(c.seq, 0)}, ops...)...)
+	if c.broken != nil {
+		return r
+	}
 	if len(r.statuses) == 0 || r.statuses[0] != OK {
 		c.t.Fatalf("SEQUENCE failed: %+v", r)
 	}

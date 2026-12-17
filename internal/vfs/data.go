@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/fujiwara/nfs4s3/internal/metastore"
+	"github.com/fujiwara/nfs4s3/internal/objstore"
 	"github.com/fujiwara/nfs4s3/internal/segment"
 )
 
@@ -217,6 +218,13 @@ func (fs *FS) Write(ctx context.Context, cred Cred, ino, offset uint64, data []b
 	if err := fs.checkFile(ctx, cred, ino, AccessWrite); err != nil {
 		return err
 	}
+	if !sync && fs.buffered.Load() >= fs.opts.BufferLimit {
+		// The object store takes the data more slowly than clients
+		// send it. Clients keep what they wrote until it is committed,
+		// so they can wait and send it again.
+		fs.wakeFlush()
+		return ErrBusy
+	}
 
 	fs.bufMu.Lock()
 	b := fs.bufs[ino]
@@ -237,10 +245,22 @@ func (fs *FS) Write(ctx context.Context, cred Cred, ino, offset uint64, data []b
 	b.killPriv = b.killPriv || !cred.isRoot()
 	b.mu.Unlock()
 
-	if sync || fs.buffered.Load() > fs.opts.BufferLimit {
+	if sync {
 		return fs.Commit(ctx, ino)
 	}
+	if fs.buffered.Load() > fs.opts.BufferLimit/2 {
+		fs.wakeFlush()
+	}
 	return nil
+}
+
+// wakeFlush starts a background flush of all buffers, unless one is due
+// already.
+func (fs *FS) wakeFlush() {
+	select {
+	case fs.flushNow <- struct{}{}:
+	default:
+	}
 }
 
 // checkFile checks that an inode is a regular file the credentials may read
@@ -359,6 +379,7 @@ func (fs *FS) Read(ctx context.Context, cred Cred, ino, offset uint64, size int)
 			}
 		}
 	}
+	fs.noteRead(ino, offset, end, n.Size)
 	return out, end >= fileSize, nil
 }
 
@@ -371,15 +392,36 @@ func (fs *FS) readExtent(ctx context.Context, e *extent, from, to uint64) ([]byt
 	key := segment.Key(fs.opts.FSID, e.Segment)
 	skip := uint64(e.Skip) + from - e.Offset
 	length := to - from
-	if skip == 0 && length == uint64(e.RecordLength) {
-		// The whole record: its checksum can be verified.
-		return segment.ReadRecord(ctx, fs.objs, key, segment.RecordRef{
-			SegmentOffset: e.RecordOffset,
-			Length:        e.RecordLength,
-			Checksum:      e.RecordChecksum,
-		})
+	data, err := fs.readSegment(ctx, key, e.RecordOffset+skip, length)
+	if err != nil {
+		return nil, err
 	}
-	return segment.ReadRange(ctx, fs.objs, key, e.RecordOffset+skip, length)
+	// Only the checksum of a whole record can be verified.
+	if skip == 0 && length == uint64(e.RecordLength) && segment.Checksum(data) != e.RecordChecksum {
+		return nil, fmt.Errorf("%w: %s: checksum mismatch of the record at %d", segment.ErrCorrupt, key, e.RecordOffset)
+	}
+	return data, nil
+}
+
+func (fs *FS) readSegment(ctx context.Context, key string, offset, length uint64) (data []byte, err error) {
+	if fs.opts.Cache != nil {
+		data, err = fs.opts.Cache.ReadAt(ctx, key, int64(offset), int64(length))
+	} else {
+		data, err = segment.ReadRange(ctx, fs.objs, key, offset, length)
+	}
+	if err != nil {
+		return nil, storeError(err)
+	}
+	return data, nil
+}
+
+// storeError marks a failure of the object store as one that may pass,
+// unless it says that data is missing.
+func storeError(err error) error {
+	if errors.Is(err, objstore.ErrNotFound) || errors.Is(err, segment.ErrCorrupt) || errors.Is(err, context.Canceled) || errors.Is(err, errPackerClosed) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", ErrUnavailable, err)
 }
 
 // Commit persists the buffered writes of a file.
@@ -424,16 +466,15 @@ func (fs *FS) Commit(ctx context.Context, ino uint64) error {
 	return err
 }
 
-// flush persists chunks of a file: it uploads the data as segments, then
+// flush persists chunks of a file: it uploads the data in segments, then
 // commits the extents that point to them together with the new size and
 // times of the inode. It reports whether the chunks are dealt with; if not,
 // they must stay buffered.
 func (fs *FS) flush(ctx context.Context, ino uint64, chunks []chunk, pending pendingAttr) (done bool, err error) {
 	var (
-		added    []*extent
-		cuts     []byteRange
-		writers  []*segment.Writer
-		segBytes = make(map[segment.ID]uint64)
+		inline  []*extent
+		cuts    []byteRange
+		records []record
 	)
 	for _, c := range chunks {
 		for pos := 0; pos < len(c.data); {
@@ -442,63 +483,64 @@ func (fs *FS) flush(ctx context.Context, ino uint64, chunks []chunk, pending pen
 			pos += len(data)
 			cuts = append(cuts, byteRange{off, off + uint64(len(data))})
 			if len(data) <= fs.opts.InlineThreshold {
-				added = append(added, &extent{Offset: off, Length: uint32(len(data)), Inline: data})
+				inline = append(inline, &extent{Offset: off, Length: uint32(len(data)), Inline: data})
 				continue
 			}
-			if len(writers) == 0 || writers[len(writers)-1].Size() >= fs.opts.SegmentTargetSize {
-				w, err := segment.NewWriter(fs.opts.FSID)
-				if err != nil {
-					return false, err
-				}
-				writers = append(writers, w)
-			}
-			w := writers[len(writers)-1]
-			ref, err := w.Append(ino, off, data)
-			if err != nil {
-				return false, err
-			}
-			segBytes[w.ID()] += uint64(ref.Length)
-			added = append(added, &extent{
-				Offset:         off,
-				Length:         ref.Length,
-				Segment:        w.ID(),
-				RecordOffset:   ref.SegmentOffset,
-				RecordLength:   ref.Length,
-				RecordChecksum: ref.Checksum,
-			})
+			records = append(records, record{ino, off, data})
 		}
 	}
 	// The data must be in the object store before any metadata refers to
 	// it. A segment that ends up unreferenced is left for the GC.
-	for _, w := range writers {
-		if _, err := w.Upload(ctx, fs.objs); err != nil {
-			return false, err
-		}
+	stored, err := fs.packer.pack(ctx, records)
+	if err != nil {
+		return false, storeError(err)
+	}
+	added := inline
+	segTotal := make(map[segment.ID]uint64)
+	for i, s := range stored {
+		segTotal[s.segment] = s.total
+		added = append(added, &extent{
+			Offset:         records[i].off,
+			Length:         s.ref.Length,
+			Segment:        s.segment,
+			RecordOffset:   s.ref.SegmentOffset,
+			RecordLength:   s.ref.Length,
+			RecordChecksum: s.ref.Checksum,
+		})
 	}
 
 	defer fs.lock(ino)()
+	var b metastore.Batch
+	now := fs.now()
+	// Every flush with data in a segment records the size of the whole
+	// segment; they all write the same.
+	for id, total := range segTotal {
+		b.Put(segmentKey(id), encodeSegmentInfo(total, now))
+	}
 	n, err := fs.getInode(ctx, ino)
-	if errors.Is(err, ErrStale) {
-		// The file was removed; its buffered writes go with it.
-		return true, nil
+	if errors.Is(err, ErrStale) || err == nil && n.Type != TypeRegular {
+		// The file was removed; its buffered writes go with it. What
+		// was uploaded for it is unreferenced from the start.
+		if err == nil {
+			err = fmt.Errorf("%w: buffered writes for inode %d, which is not a regular file", ErrCorrupt, ino)
+		} else {
+			err = nil
+		}
+		freeID := segment.NewID()
+		for id, bytes := range segmentBytes(added) {
+			b.Put(segmentFreeKey(id, freeID), encodeSegmentFree(bytes))
+		}
+		return true, errors.Join(err, fs.meta.Commit(ctx, &b))
 	}
 	if err != nil {
 		return false, err
-	}
-	if n.Type != TypeRegular {
-		return true, fmt.Errorf("%w: buffered writes for inode %d, which is not a regular file", ErrCorrupt, ino)
 	}
 	lo, hi := cuts[0].Start, cuts[len(cuts)-1].End
 	old, err := fs.extentsFrom(ctx, ino, lo, hi)
 	if err != nil {
 		return false, err
 	}
-	var b metastore.Batch
 	fs.replaceExtents(&b, ino, old, cutExtents(old, cuts), added...)
-	now := fs.now()
-	for id, total := range segBytes {
-		b.Put(segmentKey(id), encodeSegmentInfo(total, now))
-	}
 	n.Size = max(n.Size, hi)
 	// The times and the change attribute are those of the write, which
 	// clients have already been shown.
@@ -525,27 +567,59 @@ func (fs *FS) Sync(ctx context.Context) error {
 		inos = append(inos, ino)
 	}
 	fs.bufMu.Unlock()
-	var errs []error
+	// Flush the files together, so that their data shares segments and
+	// their metadata shares commits.
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		errs  []error
+		slots = make(chan struct{}, syncConcurrency)
+	)
 	for _, ino := range inos {
-		if err := fs.Commit(ctx, ino); err != nil {
-			errs = append(errs, fmt.Errorf("flush inode %d: %w", ino, err))
-		}
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			if err := fs.Commit(ctx, ino); err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("flush inode %d: %w", ino, err))
+				mu.Unlock()
+			}
+		})
 	}
+	wg.Wait()
 	return errors.Join(errs...)
 }
 
-// flushLoop bounds how long a write stays only in the buffer.
+// syncConcurrency is how many files Sync flushes at a time.
+const syncConcurrency = 64
+
+// flushLoop bounds how long a write stays only in the buffer, and how much
+// the buffers hold.
 func (fs *FS) flushLoop(ctx context.Context) {
-	ticker := time.NewTicker(fs.opts.FlushInterval)
-	defer ticker.Stop()
+	var tick <-chan time.Time
+	if fs.opts.FlushInterval > 0 {
+		ticker := time.NewTicker(fs.opts.FlushInterval)
+		defer ticker.Stop()
+		tick = ticker.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-tick:
+		case <-fs.flushNow:
 		}
 		if err := fs.Sync(ctx); err != nil && ctx.Err() == nil {
 			fs.opts.Logger.Error("background flush failed", "error", err)
+			// Do not spin while the object store is failing and
+			// writers keep asking for room.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(flushRetryDelay):
+			}
 		}
 	}
 }
+
+const flushRetryDelay = 200 * time.Millisecond
