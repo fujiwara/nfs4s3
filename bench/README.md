@@ -19,8 +19,8 @@ $ export AWS_PROFILE=...
 $ terraform -chdir=bench/terraform apply
 $ bench/run.sh smoke                # about half an hour: does every step work?
 $ bench/run.sh full                 # the run of the plan
-$ bench/run.sh sync                 # the targets that wait for S3, at the sizes of smoke
-$ bench/run.sh variations           # the settings of nfs4s3 that the plan varies
+$ bench/run.sh sync                 # what waits for S3: nfs4s3 by default, its write settings, ZeroFS with sync_writes
+$ bench/run.sh variations           # nconnect and --read-ahead, at the sizes of full
 $ terraform -chdir=bench/terraform destroy
 ```
 
@@ -62,7 +62,7 @@ The targets do not promise the same, and the summary starts with a table of what
 | on an EBS volume, in one zone | `gp3`, which is there as the upper bound |
 | in S3 once the file is closed | `mountpoint`, `mountpoint-cache` |
 
-Where every change waits for S3, the time is the round trips to S3, and a longer run says nothing new: in `smoke`, ZeroFS with `sync_writes` took 0.8 s per small file and wrote 8 MiB/s. So `nfs4s3` and `zerofs-nfs-sync` are not in `full` but in a profile of their own, `sync`, at the sizes of `smoke` and without the source tree. `full` has the targets that do not wait for S3, and its large tree is there to see that they get through it. The variations of `nfs4s3` wait too: they leave out the tree and create 1,000 small files.
+Where every change waits for S3, the time is the round trips to S3, and a longer run says nothing new: in `smoke`, ZeroFS with `sync_writes` took 0.8 s per small file and wrote 8 MiB/s. So `nfs4s3` and `zerofs-nfs-sync` are not in `full` but in a profile of their own, `sync`, at the sizes of `smoke` with jobs of 30 seconds, and without the source tree. The settings of `nfs4s3` that change how writes wait (`--flush-interval`, `--commit-pipeline`, `--async namespace`) are targets of `sync` too, each with one setting changed from the default. `full` has the targets that do not wait for S3, and its large tree is there to see that they get through it. `variations` has what is worth the sizes of `full`, `nconnect=4` and `--read-ahead 0`, beside `nfs4s3` by default; they wait for S3 too, so they leave out the tree and create 1,000 small files.
 
 ## Tried
 
