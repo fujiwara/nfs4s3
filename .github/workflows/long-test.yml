@@ -82,7 +82,8 @@ jobs:
           go-version-file: go.mod
 
       - name: Run the test
-        run: make test-pynfs
+        # Twice what the suite takes.
+        run: make test-pynfs PYNFS_TIMEOUT=1500
 
       - name: Keep the logs
         if: ${{ failure() || cancelled() }}
