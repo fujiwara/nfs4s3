@@ -29,6 +29,9 @@ const (
 	// maxGroupSize bounds the batches that share one sync.
 	maxGroupSize = 1024
 
+	// maxPipeline bounds Options.Pipeline.
+	maxPipeline = 64
+
 	// DefaultFenceCheckInterval is how often an idle store checks that it
 	// is still the writer.
 	DefaultFenceCheckInterval = 10 * time.Second
@@ -62,6 +65,13 @@ type Options struct {
 	// reach the object store. The wait doubles with every failure, up to
 	// five seconds. Default 100 ms.
 	RetryInterval time.Duration
+
+	// Pipeline is how many commits may be on their way to the object
+	// store at a time. With one, a commit is uploaded after the one
+	// before it has arrived; with more, their uploads overlap, and a
+	// commit is acknowledged when it and all before it have arrived.
+	// Default 1.
+	Pipeline int
 
 	// Compaction tunes how Litestream merges and expires the files of the
 	// replica. The zero value uses the defaults.
@@ -160,6 +170,9 @@ type Store struct {
 	onFenced func()
 
 	requests chan *commitRequest
+	// settling are the groups that are committed locally and wait for the
+	// object store, in the order of their commits.
+	settling chan *group
 	done     chan struct{}
 	window   time.Duration
 	retry    time.Duration
@@ -184,6 +197,13 @@ type Store struct {
 type commitRequest struct {
 	batch *metastore.Batch
 	err   chan error
+}
+
+// group is the requests that share one transaction and one sync.
+type group struct {
+	requests []*commitRequest
+	start    time.Time
+	uploads  uploads
 }
 
 var _ metastore.Store = (*Store)(nil)
@@ -221,6 +241,7 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 		onFenced:    opts.OnFenced,
 		headKey:     headKey(opts.Prefix),
 		requests:    make(chan *commitRequest, maxGroupSize),
+		settling:    make(chan *group, maxPipeline),
 		done:        make(chan struct{}),
 		closing:     make(chan struct{}),
 		window:      opts.GroupCommitWindow,
@@ -271,7 +292,8 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 	// Only the commit loop syncs, so that it knows when a commit has
 	// reached the object store.
 	s.lsdb.MonitorInterval = 0
-	replica := litestream.NewReplicaWithClient(s.lsdb, newReplicaClient(s.objectStore, s.root, opts.Logger))
+	client := newReplicaClient(s.objectStore, s.root, opts.Logger)
+	replica := litestream.NewReplicaWithClient(s.lsdb, client)
 	replica.MonitorEnabled = false
 	s.lsdb.Replica = replica
 
@@ -328,7 +350,11 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 	if opts.FenceCheckInterval > 0 {
 		s.wg.Go(func() { s.watchHead(bg, opts.FenceCheckInterval) })
 	}
+	if opts.Pipeline > 1 {
+		client.startPipeline(min(opts.Pipeline, maxPipeline), s.retry, s.closing)
+	}
 	go s.commitLoop()
+	go s.settleLoop()
 	return s, nil
 }
 
@@ -394,27 +420,55 @@ func (s *Store) replicate(ctx context.Context) error {
 	return nil
 }
 
-// sync replicates the local commits and returns after they have reached the
-// object store and are known to be seen by a writer that takes over.
+// sync replicates the local commits. It returns before the level 0 files
+// that it created are in the object store, when the store has a pipeline;
+// what it wrote, and what is still on its way, is in u.
+func (s *Store) sync(ctx context.Context, u *uploads) error {
+	return s.replicate(withUploads(ctx, u))
+}
+
+// settle waits until what a sync wrote is known to be seen by a writer that
+// takes over.
 //
 // A process that takes over seals the directory before it restores, so a
 // level 0 file that was created was created before that. If all that was
-// uploaded are such files, nothing more is needed.
+// uploaded are such files, they only have to arrive.
 //
 // Otherwise (a snapshot stood in for the files, or nothing was uploaded
 // because an earlier attempt had done it) the head tells: a writer that takes
 // over replaces the head before it restores, so if the head is still ours
 // after the upload, the upload was complete before the new writer started to
 // read the replica. The look has to come after the upload for that.
-func (s *Store) sync(ctx context.Context) error {
-	var u uploads
-	if err := s.replicate(withUploads(ctx, &u)); err != nil {
-		return err
+func (s *Store) settle(u *uploads) error {
+	for _, up := range u.pending {
+		<-up.done
+		if errors.Is(up.err, objstore.ErrPreconditionFailed) {
+			// Something else is in the place of the file: a seal.
+			s.markFenced()
+			return fmt.Errorf("%w: %w", metastore.ErrFenced, up.err)
+		}
+		if up.err != nil {
+			return up.err
+		}
 	}
-	if u.created.Load() > 0 && u.other.Load() == 0 {
+	if u.created > 0 && u.other == 0 {
 		return nil
 	}
-	return s.checkHead(ctx)
+	wait := s.retry
+	for {
+		err := s.checkHead(context.Background())
+		if err == nil || errors.Is(err, metastore.ErrFenced) {
+			return err
+		}
+		s.syncRetries.Add(1)
+		s.logger.Warn("failed to look at the head, retrying", "error", err, "wait", wait)
+		select {
+		case <-s.closing:
+			return fmt.Errorf("%w before the commit was persisted: %w", metastore.ErrClosed, err)
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, maxRetryInterval)
+	}
 }
 
 // markFenced records that another writer has taken over, and tells the
@@ -608,29 +662,69 @@ func (s *Store) Commit(ctx context.Context, batch *metastore.Batch) error {
 // commitLoop is the only goroutine that writes to SQLite and syncs. The
 // requests that arrive while one sync is running form the next group, and
 // Litestream ships each group as one LTX file.
+//
+// A group is not answered here: it goes to settleLoop, and the next group is
+// taken up meanwhile. With a pipeline its upload has only begun by then, so
+// the uploads of several groups overlap.
 func (s *Store) commitLoop() {
-	defer close(s.done)
+	defer close(s.settling)
 	for req := range s.requests {
-		group := []*commitRequest{req}
+		g := &group{requests: []*commitRequest{req}, start: time.Now()}
 		if s.window > 0 {
-			group = s.collect(group)
+			g.requests = s.collect(g.requests)
 		}
 	drain:
-		for len(group) < maxGroupSize {
+		for len(g.requests) < maxGroupSize {
 			select {
 			case next, ok := <-s.requests:
 				if !ok {
 					break drain
 				}
-				group = append(group, next)
+				g.requests = append(g.requests, next)
 			default:
 				break drain
 			}
 		}
-		err := s.commitGroup(group)
-		for _, r := range group {
-			r.err <- err
+		s.pendingSince.CompareAndSwap(0, g.start.UnixNano())
+		if err := s.commitGroup(g); err != nil {
+			s.answer(g, err)
+			continue
 		}
+		s.settling <- g
+	}
+}
+
+// settleLoop answers the groups in the order of their commits, each when it
+// and with it all before it have reached the object store.
+func (s *Store) settleLoop() {
+	defer close(s.done)
+	// A group that failed leaves a gap in the replica, behind which
+	// nothing can be read: no later group is acknowledged.
+	var failed error
+	for g := range s.settling {
+		s.pendingSince.Store(g.start.UnixNano())
+		err := failed
+		if err == nil {
+			err = s.settle(&g.uploads)
+			failed = err
+		}
+		if err == nil {
+			s.commits.Add(1)
+			s.batches.Add(uint64(len(g.requests)))
+			if s.onCommit != nil {
+				s.onCommit(len(g.requests), time.Since(g.start))
+			}
+		}
+		s.answer(g, err)
+	}
+}
+
+func (s *Store) answer(g *group, err error) {
+	for _, r := range g.requests {
+		r.err <- err
+	}
+	if len(s.settling) == 0 {
+		s.pendingSince.Store(0)
 	}
 }
 
@@ -681,19 +775,8 @@ func (s *Store) Stats() Stats {
 	return st
 }
 
-func (s *Store) commitGroup(group []*commitRequest) (err error) {
-	start := time.Now()
-	s.pendingSince.Store(start.UnixNano())
-	defer func() {
-		s.pendingSince.Store(0)
-		if err == nil {
-			s.commits.Add(1)
-			s.batches.Add(uint64(len(group)))
-			if s.onCommit != nil {
-				s.onCommit(len(group), time.Since(start))
-			}
-		}
-	}()
+// commitGroup commits a group locally and begins to replicate it.
+func (s *Store) commitGroup(g *group) error {
 	if s.fenced.Load() {
 		return metastore.ErrFenced
 	}
@@ -704,7 +787,7 @@ func (s *Store) commitGroup(group []*commitRequest) (err error) {
 		return fmt.Errorf("sqlitestore: begin: %w", err)
 	}
 	defer tx.Rollback()
-	for _, req := range group {
+	for _, req := range g.requests {
 		for _, op := range req.batch.Ops() {
 			if op.Delete {
 				_, err = tx.ExecContext(ctx, `DELETE FROM kv WHERE key = ?`, op.Key)
@@ -719,7 +802,7 @@ func (s *Store) commitGroup(group []*commitRequest) (err error) {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("sqlitestore: commit: %w", err)
 	}
-	return s.syncUntilDone(ctx)
+	return s.syncUntilDone(ctx, &g.uploads)
 }
 
 const (
@@ -732,10 +815,10 @@ const (
 // so reporting a failure would let callers go on with a state that a crash
 // can still take back. The callers wait instead, and with them whatever
 // they keep locked. Only being fenced or closed ends the wait.
-func (s *Store) syncUntilDone(ctx context.Context) error {
+func (s *Store) syncUntilDone(ctx context.Context, u *uploads) error {
 	wait := s.retry
 	for {
-		err := s.sync(ctx)
+		err := s.sync(ctx, u)
 		if err == nil || errors.Is(err, metastore.ErrFenced) {
 			return err
 		}

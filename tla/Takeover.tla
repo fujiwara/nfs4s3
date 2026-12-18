@@ -36,6 +36,13 @@
 (* the last it listed without asking whether that one was created          *)
 (* meanwhile.                                                              *)
 (*                                                                         *)
+(* With Depth above zero the writer does not wait for one commit before it *)
+(* starts the next: up to Depth files are on their way at a time, and they *)
+(* arrive in any order.  A commit is acknowledged when its file and all    *)
+(* files before it are there.  A process that takes over reads the files   *)
+(* up to the first that is missing, and seals that one.  AckEarly          *)
+(* acknowledges a commit as soon as its own file is there, which is wrong. *)
+(*                                                                         *)
 (* A writer removes the directories of earlier generations.  It leaves     *)
 (* their seals: a writer of long ago that wakes up would find its next     *)
 (* file free.  DropSeals removes them as well, which is wrong.             *)
@@ -50,6 +57,8 @@ CONSTANTS Writers,      \* the processes, each of which starts once at most
           NoSeal,       \* with Seal: the process that takes over does not seal
           SealBlind,    \* with Seal: it does not notice a file created meanwhile
           DropSeals,    \* with Seal: old directories are removed with their seals
+          Depth,        \* with Seal: files on their way at a time, or 0 for one commit after the other
+          AckEarly,     \* with Depth: a commit does not wait for the files before its own
           None
 
 VARIABLES head,      \* the head object: generation, writer and where the data is
@@ -58,6 +67,9 @@ VARIABLES head,      \* the head object: generation, writer and where the data i
                      \* and a commit, or 0 for a seal
           listed,    \* per process, the last file it found in the directory it restores
           wrote,     \* per process, how many files it has written into its own
+          flight,    \* per process, the files on their way: number and commit
+          made,      \* per process, the numbers of the files it created
+          waiting,   \* per process, the files that are there and not acknowledged
           pc,        \* per process, its step
           seen,      \* per process, the head it read and replaces
           mine,      \* per process, the head it wrote, or means to write
@@ -67,7 +79,7 @@ VARIABLES head,      \* the head object: generation, writer and where the data i
           commits,   \* the number of commits that were begun
           faults
 
-vars == <<head, dirs, files, listed, wrote, pc, seen, mine, db, pending, acked, commits, faults>>
+vars == <<head, dirs, files, listed, wrote, flight, made, waiting, flight, made, waiting, pc, seen, mine, db, pending, acked, commits, faults>>
 
 \* A process claims once, and once more for every claim that arrived without
 \* its knowing and was replaced by another before it looked.
@@ -81,6 +93,9 @@ Init ==
     /\ files = [g \in Gens |-> {}]
     /\ listed = [w \in Writers |-> 0]
     /\ wrote = [w \in Writers |-> 0]
+    /\ flight = [w \in Writers |-> {}]
+    /\ made = [w \in Writers |-> {}]
+    /\ waiting = [w \in Writers |-> {}]
     /\ pc = [w \in Writers |-> "new"]
     /\ seen = [w \in Writers |-> NoHead]
     /\ mine = [w \in Writers |-> NoHead]
@@ -127,23 +142,26 @@ ReadHead(w) ==
     /\ seen' = [seen EXCEPT ![w] = head]
     /\ mine' = [mine EXCEPT ![w] = [gen |-> head.gen + 1, writer |-> w, data |-> head.data]]
     /\ pc' = [pc EXCEPT ![w] = "claim"]
-    /\ UNCHANGED <<head, dirs, files, listed, wrote, db, pending, acked, commits, faults>>
+    /\ UNCHANGED <<head, dirs, files, listed, wrote, flight, made, waiting, db, pending, acked, commits, faults>>
 
 \* Refused, the claim starts over on top of the head that is there now.
 Claim(w) ==
     /\ pc[w] = "claim"
     /\ WriteHead(w, seen[w], mine[w], AfterClaim, "claim-read", "claim-resolve")
-    /\ UNCHANGED <<dirs, files, listed, wrote, seen, mine, db, pending, acked, commits>>
+    /\ UNCHANGED <<dirs, files, listed, wrote, flight, made, waiting, seen, mine, db, pending, acked, commits>>
 
 ClaimResolve(w) ==
     /\ pc[w] = "claim-resolve"
     /\ Resolve(w, seen[w], mine[w], AfterClaim, "claim", "claim-read")
-    /\ UNCHANGED <<dirs, files, listed, wrote, seen, mine, db, pending, acked, commits>>
+    /\ UNCHANGED <<dirs, files, listed, wrote, flight, made, waiting, seen, mine, db, pending, acked, commits>>
 
 \* The files of a directory hold what was committed into it one by one.
-Commits(g) == dirs[g] \cup ({f[2] : f \in files[g]} \ {0})
 Numbers(g) == {f[1] : f \in files[g]}
-Last(g) == IF files[g] = {} THEN 0 ELSE CHOOSE n \in Numbers(g) : \A m \in Numbers(g) : m <= n
+\* The files that hold a commit, and the last of them before one is missing:
+\* what comes after cannot be read, and may have been acknowledged by no one.
+Real(g) == {f[1] : f \in {x \in files[g] : x[2] # 0}}
+Last(g) == CHOOSE n \in 0..(MaxCommits + 1) : (1..n) \subseteq Real(g) /\ (n + 1) \notin Real(g)
+Commits(g) == dirs[g] \cup {f[2] : f \in {x \in files[g] : x[2] # 0 /\ x[1] <= Last(g)}}
 
 (***************************************************************************)
 (* Sealing the directory that is restored: list its files, then create     *)
@@ -155,8 +173,8 @@ List(w) ==
     /\ pc[w] = "list"
     /\ LET g == mine[w].data IN
        /\ listed' = [listed EXCEPT ![w] = Last(g)]
-       /\ pc' = [pc EXCEPT ![w] = IF <<Last(g), 0>> \in files[g] THEN "restore" ELSE "seal"]
-    /\ UNCHANGED <<head, dirs, files, wrote, seen, mine, db, pending, acked, commits, faults>>
+       /\ pc' = [pc EXCEPT ![w] = IF <<Last(g) + 1, 0>> \in files[g] THEN "restore" ELSE "seal"]
+    /\ UNCHANGED <<head, dirs, files, wrote, flight, made, waiting, seen, mine, db, pending, acked, commits, faults>>
 
 PutSeal(w) ==
     /\ pc[w] = "seal"
@@ -167,13 +185,13 @@ PutSeal(w) ==
             /\ pc' = [pc EXCEPT ![w] = "restore"]
        ELSE /\ pc' = [pc EXCEPT ![w] = IF SealBlind THEN "restore" ELSE "list"]
             /\ UNCHANGED files
-    /\ UNCHANGED <<head, dirs, listed, wrote, seen, mine, db, pending, acked, commits, faults>>
+    /\ UNCHANGED <<head, dirs, listed, wrote, flight, made, waiting, seen, mine, db, pending, acked, commits, faults>>
 
 Restore(w) ==
     /\ pc[w] = "restore"
     /\ db' = [db EXCEPT ![w] = Commits(mine[w].data)]
     /\ pc' = [pc EXCEPT ![w] = "replicate"]
-    /\ UNCHANGED <<head, dirs, files, listed, wrote, seen, mine, pending, acked, commits, faults>>
+    /\ UNCHANGED <<head, dirs, files, listed, wrote, flight, made, waiting, seen, mine, pending, acked, commits, faults>>
 
 \* The directory of a generation is written by the process that claimed it,
 \* and by no other.
@@ -183,28 +201,29 @@ Replicate(w) ==
     /\ seen' = [seen EXCEPT ![w] = mine[w]]
     /\ mine' = [mine EXCEPT ![w] = [mine[w] EXCEPT !.data = mine[w].gen]]
     /\ pc' = [pc EXCEPT ![w] = "publish"]
-    /\ UNCHANGED <<head, files, listed, wrote, db, pending, acked, commits, faults>>
+    /\ UNCHANGED <<head, files, listed, wrote, flight, made, waiting, db, pending, acked, commits, faults>>
 
 Publish(w) ==
     /\ pc[w] = "publish"
     /\ WriteHead(w, seen[w], mine[w], "serving", "fenced", "publish-resolve")
-    /\ UNCHANGED <<dirs, files, listed, wrote, seen, mine, db, pending, acked, commits>>
+    /\ UNCHANGED <<dirs, files, listed, wrote, flight, made, waiting, seen, mine, db, pending, acked, commits>>
 
 PublishResolve(w) ==
     /\ pc[w] = "publish-resolve"
     /\ Resolve(w, seen[w], mine[w], "serving", "publish", "fenced")
-    /\ UNCHANGED <<dirs, files, listed, wrote, seen, mine, db, pending, acked, commits>>
+    /\ UNCHANGED <<dirs, files, listed, wrote, flight, made, waiting, seen, mine, db, pending, acked, commits>>
 
 (***************************************************************************)
 (* Committing                                                              *)
 (***************************************************************************)
 Begin(w) ==
+    /\ Depth = 0
     /\ pc[w] = "serving"
     /\ commits < MaxCommits
     /\ commits' = commits + 1
     /\ pending' = [pending EXCEPT ![w] = commits + 1]
     /\ pc' = [pc EXCEPT ![w] = IF CheckFirst THEN "check" ELSE "upload"]
-    /\ UNCHANGED <<head, dirs, files, listed, wrote, seen, mine, db, acked, faults>>
+    /\ UNCHANGED <<head, dirs, files, listed, wrote, flight, made, waiting, seen, mine, db, acked, faults>>
 
 \* Not into a numbered file: nothing keeps a writer that was replaced from
 \* this, so it looks at the head afterwards.
@@ -213,7 +232,7 @@ Upload(w) ==
     /\ db' = [db EXCEPT ![w] = @ \cup {pending[w]}]
     /\ dirs' = [dirs EXCEPT ![mine[w].gen] = @ \cup {pending[w]}]
     /\ pc' = [pc EXCEPT ![w] = IF CheckFirst THEN "ack" ELSE "check"]
-    /\ UNCHANGED <<head, files, listed, wrote, seen, mine, pending, acked, commits, faults>>
+    /\ UNCHANGED <<head, files, listed, wrote, flight, made, waiting, seen, mine, pending, acked, commits, faults>>
 
 \* Into the next numbered file, which is created only if it does not exist.
 \* Only a seal can be in its place: no one else writes there.
@@ -228,20 +247,55 @@ UploadFile(w) ==
             /\ pc' = [pc EXCEPT ![w] = "ack"]
        ELSE /\ pc' = [pc EXCEPT ![w] = "fenced"]
             /\ UNCHANGED <<files, wrote, db>>
-    /\ UNCHANGED <<head, dirs, listed, seen, mine, pending, acked, commits, faults>>
+    /\ UNCHANGED <<head, dirs, listed, flight, made, waiting, seen, mine, pending, acked, commits, faults>>
 
 \* A writer that finds the head replaced stops for good.
 Check(w) ==
     /\ pc[w] = "check"
     /\ pc' = [pc EXCEPT ![w] = IF head # mine[w] THEN "fenced"
                                 ELSE IF CheckFirst THEN "upload" ELSE "ack"]
-    /\ UNCHANGED <<head, dirs, files, listed, wrote, seen, mine, db, pending, acked, commits, faults>>
+    /\ UNCHANGED <<head, dirs, files, listed, wrote, flight, made, waiting, seen, mine, db, pending, acked, commits, faults>>
 
 Ack(w) ==
     /\ pc[w] = "ack"
     /\ acked' = acked \cup {pending[w]}
     /\ pc' = [pc EXCEPT ![w] = "serving"]
-    /\ UNCHANGED <<head, dirs, files, listed, wrote, seen, mine, db, pending, commits, faults>>
+    /\ UNCHANGED <<head, dirs, files, listed, wrote, flight, made, waiting, seen, mine, db, pending, commits, faults>>
+
+(***************************************************************************)
+(* Committing without waiting for the commit before                        *)
+(***************************************************************************)
+Start(w) ==
+    /\ Depth > 0
+    /\ pc[w] = "serving"
+    /\ commits < MaxCommits
+    /\ Cardinality(flight[w]) < Depth
+    /\ commits' = commits + 1
+    /\ wrote' = [wrote EXCEPT ![w] = @ + 1]
+    /\ flight' = [flight EXCEPT ![w] = @ \cup {<<wrote[w] + 1, commits + 1>>}]
+    /\ db' = [db EXCEPT ![w] = @ \cup {commits + 1}]
+    /\ UNCHANGED <<head, dirs, files, listed, made, waiting, pc, seen, mine, pending, acked, faults>>
+
+Create(w) ==
+    /\ pc[w] = "serving"
+    /\ \E f \in flight[w] :
+        IF f[1] \notin Numbers(mine[w].gen)
+        THEN /\ files' = [files EXCEPT ![mine[w].gen] = @ \cup {f}]
+             /\ flight' = [flight EXCEPT ![w] = @ \ {f}]
+             /\ made' = [made EXCEPT ![w] = @ \cup {f[1]}]
+             /\ waiting' = [waiting EXCEPT ![w] = @ \cup {f}]
+             /\ UNCHANGED pc
+        ELSE /\ pc' = [pc EXCEPT ![w] = "fenced"]
+             /\ UNCHANGED <<files, flight, made, waiting>>
+    /\ UNCHANGED <<head, dirs, listed, wrote, seen, mine, db, pending, acked, commits, faults>>
+
+Acknowledge(w) ==
+    /\ pc[w] = "serving"
+    /\ \E f \in waiting[w] :
+        /\ AckEarly \/ (1..f[1]) \subseteq made[w]
+        /\ acked' = acked \cup {f[2]}
+        /\ waiting' = [waiting EXCEPT ![w] = @ \ {f}]
+    /\ UNCHANGED <<head, dirs, files, listed, wrote, flight, made, pc, seen, mine, db, pending, commits, faults>>
 
 \* The writer removes what earlier generations left, in the background.
 Remove(w) ==
@@ -250,12 +304,12 @@ Remove(w) ==
         /\ g < mine[w].gen
         /\ dirs' = [dirs EXCEPT ![g] = {}]
         /\ files' = [files EXCEPT ![g] = IF DropSeals THEN {} ELSE {f \in @ : f[2] = 0}]
-    /\ UNCHANGED <<head, listed, wrote, pc, seen, mine, db, pending, acked, commits, faults>>
+    /\ UNCHANGED <<head, listed, wrote, flight, made, waiting, pc, seen, mine, db, pending, acked, commits, faults>>
 
 Stop(w) ==
     /\ pc[w] \notin {"new", "fenced", "stopped"}
     /\ pc' = [pc EXCEPT ![w] = "stopped"]
-    /\ UNCHANGED <<head, dirs, files, listed, wrote, seen, mine, db, pending, acked, commits, faults>>
+    /\ UNCHANGED <<head, dirs, files, listed, wrote, flight, made, waiting, seen, mine, db, pending, acked, commits, faults>>
 
 Next ==
     \E w \in Writers :
@@ -264,6 +318,7 @@ Next ==
         \/ Restore(w) \/ Replicate(w)
         \/ Publish(w) \/ PublishResolve(w)
         \/ Begin(w) \/ Upload(w) \/ UploadFile(w) \/ Check(w) \/ Ack(w)
+        \/ Start(w) \/ Create(w) \/ Acknowledge(w)
         \/ Remove(w)
         \/ Stop(w)
 

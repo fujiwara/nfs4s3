@@ -18,6 +18,7 @@ import (
 type backend struct {
 	objectStore objstore.Store
 	prefix      string
+	pipeline    int
 }
 
 // Open gives every writer its own local directory, as a new machine would.
@@ -26,6 +27,7 @@ func (b *backend) Open(t testing.TB) (metastore.Store, error) {
 		ObjectStore: b.objectStore,
 		Prefix:      b.prefix,
 		Dir:         t.TempDir(),
+		Pipeline:    b.pipeline,
 	})
 	if err != nil {
 		return nil, err
@@ -37,6 +39,12 @@ func (b *backend) Open(t testing.TB) (metastore.Store, error) {
 func TestMemory(t *testing.T) {
 	metastoretest.Run(t, func(t *testing.T) metastoretest.Backend {
 		return &backend{objectStore: objstore.NewMemory(), prefix: "fs/meta"}
+	})
+}
+
+func TestMemoryPipeline(t *testing.T) {
+	metastoretest.Run(t, func(t *testing.T) metastoretest.Backend {
+		return &backend{objectStore: objstore.NewMemory(), prefix: "fs/meta", pipeline: 4}
 	})
 }
 

@@ -128,6 +128,7 @@ Logs are written to the standard error output, one JSON object a line (`log/slog
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--buffer-limit` | `256MiB` | Memory for written data that is not uploaded yet. Above half of it uploads start before the flush interval; above all of it clients are told to wait |
+| `--commit-pipeline` | `1` | How many uploads of metadata may be on their way to S3 at a time. With more than one, writers that sync every write no longer wait for the upload that is under way before their own begins; it costs more requests to S3, because fewer changes share an upload |
 | `--group-commit-window` | `0s` | How long to wait for more changes before uploading, so that they share one segment and one upload of metadata. It trades latency for requests to S3. Without it, only changes that arrive while an upload is running share the next one |
 | `--cache-memory` | `256MiB` | Memory for the cache of file data read from S3. `0` disables the cache |
 | `--cache-disk` | `1GiB` | Disk space below `--dir` for the data that falls out of the memory cache. `0` disables it |

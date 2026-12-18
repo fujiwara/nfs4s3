@@ -58,6 +58,7 @@ type ServeCmd struct {
 	LeaseTime     time.Duration `help:"How long a client keeps its state without contact, and how long clients may reclaim state after a restart." default:"90s" env:"NFS4S3_LEASE_TIME"`
 
 	BufferLimit       Size          `help:"Memory for written data that is not uploaded yet. Above half of it uploads start early; above all of it clients are told to wait." default:"256MiB" env:"NFS4S3_BUFFER_LIMIT"`
+	CommitPipeline    int           `help:"How many uploads of metadata may be on their way to S3 at a time. With 1, a change waits for the upload that is under way before its own begins." default:"1" env:"NFS4S3_COMMIT_PIPELINE"`
 	GroupCommitWindow time.Duration `help:"How long to wait for more changes before uploading, so that they share requests to S3. Adds that much latency to every change." default:"0s" env:"NFS4S3_GROUP_COMMIT_WINDOW"`
 	CacheMemory       Size          `help:"Memory for the cache of data read from S3. 0 disables the cache." default:"256MiB" env:"NFS4S3_CACHE_MEMORY"`
 	CacheDisk         Size          `help:"Disk space, below --dir, for the cache of data read from S3. 0 keeps the cache in memory only." default:"1GiB" env:"NFS4S3_CACHE_DISK"`
@@ -214,6 +215,7 @@ func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced fu
 		Logger:      logger,
 
 		GroupCommitWindow: cli.Serve.GroupCommitWindow,
+		Pipeline:          cli.Serve.CommitPipeline,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("open the metadata store: %w", err)
