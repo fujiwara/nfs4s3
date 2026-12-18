@@ -627,12 +627,15 @@ func TestCachedReads(t *testing.T) {
 		}
 		wantContent(t, data, want[off:min(off+n, len(want))])
 	}
-	// The same range twice costs one fetch.
+	// The same range twice is served from the cache the second time. The
+	// requests cannot tell: the second read looks like the next of a
+	// stream, and starts a read-ahead in the background.
 	read(30*block, block)
 	gets := env.gets()
+	before := cache.Stats()
 	read(30*block, block)
-	if n := env.gets() - gets; n != 0 {
-		t.Errorf("a cached read took %d requests", n)
+	if after := cache.Stats(); after.MemoryHits == before.MemoryHits {
+		t.Errorf("a read of what was just read was not served from memory: %+v, then %+v", before, after)
 	}
 
 	// Read from the start, in order. Once the reads are seen to be
