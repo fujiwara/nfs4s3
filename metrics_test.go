@@ -163,7 +163,7 @@ func TestAdmin(t *testing.T) {
 		`nfs4s3.cache.blocks{source="s3"} 0`+"\n",
 		`nfs4s3.s3.requests{op="put",result="ok"} `,
 		`nfs4s3.s3.attempts{operation="PutObject",retry="false",status="200"} `,
-		`nfs4s3.s3.request.duration_count{op="put"} `,
+		`nfs4s3.s3.request.duration_count{op="put",size="64KiB"} `,
 		"nfs4s3.meta.commit.pending{} 0\n",
 		"nfs4s3.gc.runs{} 1\n",
 		"nfs4s3.gc.deleted.segments{} 0\n",
@@ -209,11 +209,13 @@ func TestMetricsOfRequests(t *testing.T) {
 	m.observeNFS("WRITE", "unstable", 0, time.Millisecond)
 	m.observeNFS("WRITE", "unstable", 10008, time.Millisecond)
 	m.observeLockWait("inode_read", time.Millisecond)
-	m.observeS3(objstore.OpPut, time.Millisecond, nil)
-	m.observeS3(objstore.OpHead, time.Millisecond, fmt.Errorf("wrapped: %w", objstore.ErrNotFound))
-	m.observeS3(objstore.OpPut, time.Millisecond, objstore.ErrPreconditionFailed)
-	m.observeS3(objstore.OpGetRange, time.Millisecond, context.Canceled)
-	m.observeS3(objstore.OpDelete, time.Millisecond, errors.New("boom"))
+	m.observeS3(objstore.Request{Op: objstore.OpPut, Size: 4096, Duration: time.Millisecond})
+	m.observeS3(objstore.Request{Op: objstore.OpPut, Size: 4 << 20, Duration: time.Millisecond})
+	m.observeS3(objstore.Request{Op: objstore.OpPut, Size: 64 << 20, Duration: time.Millisecond})
+	m.observeS3(objstore.Request{Op: objstore.OpHead, Size: -1, Duration: time.Millisecond, Err: fmt.Errorf("wrapped: %w", objstore.ErrNotFound)})
+	m.observeS3(objstore.Request{Op: objstore.OpPut, Size: -1, Duration: time.Millisecond, Err: objstore.ErrPreconditionFailed})
+	m.observeS3(objstore.Request{Op: objstore.OpGetRange, Size: 1 << 20, Duration: time.Millisecond, Err: context.Canceled})
+	m.observeS3(objstore.Request{Op: objstore.OpDelete, Size: -1, Duration: time.Millisecond, Err: errors.New("boom")})
 	m.observeAttempt(objstore.Attempt{Operation: "PutObject", Number: 1, Status: 503, Duration: time.Millisecond})
 	m.observeAttempt(objstore.Attempt{Operation: "PutObject", Number: 2, Status: 200, Duration: time.Millisecond})
 	m.observeAttempt(objstore.Attempt{Operation: "UploadPart", Number: 1, Err: errors.New("reset"), Duration: time.Millisecond})
@@ -229,12 +231,18 @@ func TestMetricsOfRequests(t *testing.T) {
 		`nfs4s3.nfs.operations{op="WRITE",status="10008"} 1`+"\n",
 		`nfs4s3.nfs.operation.duration_count{op="WRITE",stable="unstable"} 2`+"\n",
 		`nfs4s3.lock.wait.duration_count{lock="inode_read"} 1`+"\n",
-		`nfs4s3.s3.requests{op="put",result="ok"} 1`+"\n",
+		`nfs4s3.s3.requests{op="put",result="ok"} 3`+"\n",
 		`nfs4s3.s3.requests{op="head",result="not_found"} 1`+"\n",
 		`nfs4s3.s3.requests{op="put",result="precondition_failed"} 1`+"\n",
 		`nfs4s3.s3.requests{op="get-range",result="canceled"} 1`+"\n",
 		`nfs4s3.s3.requests{op="delete",result="error"} 1`+"\n",
-		`nfs4s3.s3.request.duration_count{op="put"} 2`+"\n",
+		// By size where the request has one; a put whose size is not known has none.
+		`nfs4s3.s3.request.duration_count{op="put",size="64KiB"} 1`+"\n",
+		`nfs4s3.s3.request.duration_count{op="put",size="16MiB"} 1`+"\n",
+		`nfs4s3.s3.request.duration_count{op="put",size="more"} 1`+"\n",
+		`nfs4s3.s3.request.duration_count{op="put"} 1`+"\n",
+		`nfs4s3.s3.request.duration_count{op="get-range",size="1MiB"} 1`+"\n",
+		`nfs4s3.s3.request.duration_count{op="head"} 1`+"\n",
 		"nfs4s3.meta.commit.duration_count{} 1\n",
 	)
 }
