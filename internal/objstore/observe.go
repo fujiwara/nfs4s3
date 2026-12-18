@@ -7,10 +7,21 @@ import (
 	"time"
 )
 
-// Observer is told about every request to a store: which operation, how
-// long it took, and how it ended. For Get and GetRange the time is that
-// until the response began; the body is read by the caller.
-type Observer func(op Op, d time.Duration, err error)
+// Request is one request to a store, as an observer is told about it.
+type Request struct {
+	Op Op
+	// Size is the number of bytes of the object or of the range that was
+	// written or asked for, or -1 when the request has none or it is not
+	// known.
+	Size int64
+	// Duration is the time the request took. For Get and GetRange it is the
+	// time until the response began; the body is read by the caller.
+	Duration time.Duration
+	Err      error
+}
+
+// Observer is told about every request to a store.
+type Observer func(Request)
 
 // Observed wraps a Store and reports its requests to an observer.
 type Observed struct {
@@ -25,38 +36,66 @@ func NewObserved(store Store, observe Observer) *Observed {
 	return &Observed{store: store, observe: observe}
 }
 
+// bodySize is the number of bytes left in a body, or -1. The body is not
+// wrapped to count them: the uploader looks at what the body can do.
+func bodySize(body io.Reader) int64 {
+	switch b := body.(type) {
+	case interface{ Len() int }:
+		return int64(b.Len())
+	case io.Seeker:
+		at, err := b.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return -1
+		}
+		end, err := b.Seek(0, io.SeekEnd)
+		if err != nil {
+			return -1
+		}
+		if _, err := b.Seek(at, io.SeekStart); err != nil {
+			return -1
+		}
+		return end - at
+	}
+	return -1
+}
+
 func (o *Observed) Put(ctx context.Context, key string, body io.Reader, opts PutOptions) (string, error) {
+	size := bodySize(body)
 	start := time.Now()
 	etag, err := o.store.Put(ctx, key, body, opts)
-	o.observe(OpPut, time.Since(start), err)
+	o.observe(Request{OpPut, size, time.Since(start), err})
 	return etag, err
 }
 
 func (o *Observed) Get(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
 	start := time.Now()
 	rc, info, err := o.store.Get(ctx, key)
-	o.observe(OpGet, time.Since(start), err)
+	size := info.Size
+	if err != nil {
+		size = -1
+	}
+	o.observe(Request{OpGet, size, time.Since(start), err})
 	return rc, info, err
 }
 
 func (o *Observed) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
 	start := time.Now()
 	rc, err := o.store.GetRange(ctx, key, offset, length)
-	o.observe(OpGetRange, time.Since(start), err)
+	o.observe(Request{OpGetRange, length, time.Since(start), err})
 	return rc, err
 }
 
 func (o *Observed) Head(ctx context.Context, key string) (ObjectInfo, error) {
 	start := time.Now()
 	info, err := o.store.Head(ctx, key)
-	o.observe(OpHead, time.Since(start), err)
+	o.observe(Request{OpHead, -1, time.Since(start), err})
 	return info, err
 }
 
 func (o *Observed) Delete(ctx context.Context, key string) error {
 	start := time.Now()
 	err := o.store.Delete(ctx, key)
-	o.observe(OpDelete, time.Since(start), err)
+	o.observe(Request{OpDelete, -1, time.Since(start), err})
 	return err
 }
 
@@ -74,6 +113,6 @@ func (o *Observed) List(ctx context.Context, prefix string) iter.Seq2[ObjectInfo
 				break
 			}
 		}
-		o.observe(OpList, time.Since(start), failed)
+		o.observe(Request{OpList, -1, time.Since(start), failed})
 	}
 }
