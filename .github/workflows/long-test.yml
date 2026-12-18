@@ -63,7 +63,7 @@ jobs:
         run: make "$TARGET" SOAK_SECONDS="$SOAK_SECONDS"
 
       - name: Keep the logs
-        if: ${{ failure() }}
+        if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: logs-${{ matrix.target }}
@@ -85,7 +85,7 @@ jobs:
         run: make test-pynfs
 
       - name: Keep the logs
-        if: ${{ failure() }}
+        if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: logs-pynfs

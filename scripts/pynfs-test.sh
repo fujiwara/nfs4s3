@@ -6,6 +6,8 @@
 # The reboot tests kill the server and start it again. The lease time of the
 # server, which is how long many tests sleep, is LEASE_TIME (default 15s).
 #
+# PYNFS_TIMEOUT (default 2400) is how many seconds the suite may take.
+#
 # Needs docker, curl and python3. The results are written to
 # .cache/pynfs/results.json and summarized on standard output.
 set -euo pipefail
@@ -46,9 +48,20 @@ fi
 touch "$work/results.json"
 # The container shares the network of the host to reach the server on
 # 127.0.0.1.
-docker run --rm --network host --volume "$work:/out" nfs4s3-pynfs \
+pynfs_container=nfs4s3-pynfs-$$
+# A test that waits for ever must not take the logs with it: stop the suite
+# after PYNFS_TIMEOUT seconds, and show what it did until then.
+timeout "${PYNFS_TIMEOUT:-2400}" docker run --rm --name "$pynfs_container" --network host --volume "$work:/out" nfs4s3-pynfs \
     "127.0.0.1:$nfs_port/" --maketree --minorversion=1 --serverhelper=/serverhelper.sh --json=/out/results.json "$@" \
-    >"$work/pynfs.log" 2>&1 || true
+    >"$work/pynfs.log" 2>&1 || status=$?
 cp "$work/pynfs.log" "$cache/last.log"
+if [ "${status:-0}" = 124 ]; then
+    docker rm --force "$pynfs_container" >/dev/null 2>&1 || true
+    echo "pynfs did not finish within ${PYNFS_TIMEOUT:-2400} seconds; the end of its log:" >&2
+    tail -n 40 "$work/pynfs.log" >&2
+    echo "--- the end of the log of the server ---" >&2
+    tail -n 40 "$work/server.log" >&2
+    exit 1
+fi
 cp "$work/results.json" "$cache/results.json"
 python3 "$root/scripts/pynfs/summary.py" "$cache/results.json" "$root/scripts/pynfs/expected-failures.txt"
