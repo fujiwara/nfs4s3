@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/benbjohnson/litestream"
 	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/objstore"
 )
@@ -243,6 +245,15 @@ func TestRestoreAfterManyCommits(t *testing.T) {
 	for i := range commits {
 		mustCommit(t, s, fmt.Sprintf("k/%03d", i))
 	}
+	// And a commit that is too large to be read into memory.
+	var large metastore.Batch
+	large.Put([]byte("large"), bytes.Repeat([]byte("0123456789abcdef"), 3*maxBufferedLTX/16))
+	if err := s.Commit(t.Context(), &large); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		mustCommit(t, s, fmt.Sprintf("after/%d", i))
+	}
 	store.mu.Lock()
 	store.max = 0
 	store.mu.Unlock()
@@ -251,9 +262,47 @@ func TestRestoreAfterManyCommits(t *testing.T) {
 	if v, err := next.Get(t.Context(), fmt.Appendf(nil, "k/%03d", commits-1)); err != nil || v == nil {
 		t.Fatalf("the last commit after the restore: %q, %v", v, err)
 	}
+	if v, err := next.Get(t.Context(), []byte("large")); err != nil || len(v) != 3*maxBufferedLTX {
+		t.Fatalf("the large value after the restore: %d bytes, %v", len(v), err)
+	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
 	if store.max > 32 {
 		t.Errorf("the restore of %d commits held %d responses open at a time", commits, store.max)
+	}
+}
+
+// TestOpenLTXFileLetsTheRequestGo checks that a file that was opened holds
+// no response of the object store, small or large, and reads the same.
+func TestOpenLTXFileLetsTheRequestGo(t *testing.T) {
+	store := &openBodies{Store: objstore.NewMemory()}
+	client := newReplicaClient(store, "root", slog.New(slog.DiscardHandler))
+	client.spill = t.TempDir()
+	for _, size := range []int{100, maxBufferedLTX, maxBufferedLTX + 1, 3 * maxBufferedLTX} {
+		want := bytes.Repeat([]byte{byte(size)}, size)
+		key := litestream.LTXFilePath("root", 1, 2, 3)
+		if _, err := store.Put(t.Context(), key, bytes.NewReader(want), objstore.PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		rc, err := client.OpenLTXFile(t.Context(), 1, 2, 3, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.mu.Lock()
+		open := store.open
+		store.mu.Unlock()
+		if open != 0 {
+			t.Errorf("an open file of %d bytes holds %d responses", size, open)
+		}
+		got, err := io.ReadAll(rc)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Errorf("a file of %d bytes read back as %d bytes, %v", size, len(got), err)
+		}
+		if err := rc.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+	if left, err := os.ReadDir(client.spill); err != nil || len(left) != 0 {
+		t.Errorf("files left on the local disk: %v, %v", left, err)
 	}
 }

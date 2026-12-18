@@ -1,6 +1,7 @@
 package sqlitestore_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -72,6 +73,58 @@ func newS3(t testing.TB) objstore.Store {
 		t.Fatal(err)
 	}
 	return objectStore
+}
+
+// TestRestoreWithFewConnections restores a store with far more commits than
+// there are connections to S3. A restore that holds a request open for every
+// file never gets to the end of them.
+func TestRestoreWithFewConnections(t *testing.T) {
+	srv := s3test.Start(t)
+	objectStore, err := objstore.NewS3(t.Context(), objstore.S3Config{
+		Bucket: srv.Bucket, Region: srv.Region, Endpoint: srv.Endpoint, UsePathStyle: true,
+		MaxConnections: 4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func(ctx context.Context) *sqlitestore.Store {
+		t.Helper()
+		store, err := sqlitestore.Open(ctx, sqlitestore.Options{
+			ObjectStore: objectStore, Prefix: "few/meta", Dir: t.TempDir(),
+			// No compaction: every commit stays a file of its own.
+			Compaction: sqlitestore.Compaction{Intervals: []time.Duration{time.Hour}},
+		})
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		t.Cleanup(func() { _ = store.Close(context.Background()) })
+		return store
+	}
+	first := open(t.Context())
+	const commits = 100
+	for i := range commits {
+		var b metastore.Batch
+		b.Put(fmt.Appendf(nil, "k/%03d", i), []byte("v"))
+		if err := first.Commit(t.Context(), &b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A commit too large to be read into memory, which goes to the disk.
+	var large metastore.Batch
+	large.Put([]byte("large"), bytes.Repeat([]byte("0123456789abcdef"), 200_000))
+	if err := first.Commit(t.Context(), &large); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	next := open(ctx)
+	if v, err := next.Get(ctx, fmt.Appendf(nil, "k/%03d", commits-1)); err != nil || v == nil {
+		t.Errorf("the last small commit after the restore: %q, %v", v, err)
+	}
+	if v, err := next.Get(ctx, []byte("large")); err != nil || len(v) != 3_200_000 {
+		t.Errorf("the large value after the restore: %d bytes, %v", len(v), err)
+	}
 }
 
 func TestS3(t *testing.T) {

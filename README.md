@@ -130,6 +130,7 @@ Logs are written to the standard error output, one JSON object a line (`log/slog
 | --- | --- | --- |
 | `--async` | `none` | Which changes are acknowledged before they are in S3; see [Acknowledging before S3 has it](#acknowledging-before-s3-has-it) |
 | `--async-interval` | `1s` | With `--async`, how long a change of the namespace may wait for its upload |
+| `--s3-max-connections` | `2048` | How many connections to S3 there may be at a time. Requests that find them all in use wait. Lower it for a server that takes fewer |
 | `--buffer-limit` | `256MiB` | Memory for written data that is not uploaded yet. Above half of it uploads start before the flush interval; above all of it clients are told to wait |
 | `--commit-pipeline` | `1` | How many uploads of metadata may be on their way to S3 at a time. With more than one, writers that sync every write no longer wait for the upload that is under way before their own begins; it costs more requests to S3, because fewer changes share an upload |
 | `--group-commit-window` | `0s` | How long to wait for more changes before uploading, so that they share one segment and one upload of metadata. It trades latency for requests to S3. Without it, only changes that arrive while an upload is running share the next one |

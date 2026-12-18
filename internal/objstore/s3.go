@@ -39,6 +39,11 @@ type S3Config struct {
 	// Default 30 seconds.
 	ResponseTimeout time.Duration
 
+	// MaxConnections is how many connections to the server there may be
+	// at a time. A request that finds them all in use waits. Zero keeps
+	// the default of the SDK, 2048.
+	MaxConnections int
+
 	// WrapTransport, if set, is given the HTTP transport of the client
 	// and returns the one to use. Tests inject failures with it.
 	WrapTransport func(http.RoundTripper) http.RoundTripper
@@ -104,6 +109,10 @@ func NewS3(ctx context.Context, cfg S3Config) (*S3, error) {
 		tr.ResponseHeaderTimeout = cfg.ResponseTimeout
 		if tr.ResponseHeaderTimeout <= 0 {
 			tr.ResponseHeaderTimeout = DefaultResponseTimeout
+		}
+		if cfg.MaxConnections > 0 {
+			tr.MaxConnsPerHost = cfg.MaxConnections
+			tr.MaxIdleConnsPerHost = min(tr.MaxIdleConnsPerHost, cfg.MaxConnections)
 		}
 		var rt http.RoundTripper = tr
 		if cfg.WrapTransport != nil {

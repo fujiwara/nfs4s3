@@ -310,6 +310,7 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 	// reached the object store.
 	s.lsdb.MonitorInterval = 0
 	client := newReplicaClient(s.objectStore, s.root, opts.Logger)
+	client.spill = opts.Dir
 	replica := litestream.NewReplicaWithClient(s.lsdb, client)
 	replica.MonitorEnabled = false
 	s.lsdb.Replica = replica
@@ -380,7 +381,9 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 func restore(ctx context.Context, opts Options, root, dbPath string) error {
 	src := litestream.NewDB(dbPath)
 	src.Logger = opts.Logger
-	src.Replica = litestream.NewReplicaWithClient(src, newReplicaClient(opts.ObjectStore, root, opts.Logger))
+	client := newReplicaClient(opts.ObjectStore, root, opts.Logger)
+	client.spill = filepath.Dir(dbPath)
+	src.Replica = litestream.NewReplicaWithClient(src, client)
 	if err := src.EnsureExists(ctx); err != nil {
 		return fmt.Errorf("sqlitestore: restore from %s: %w", root, err)
 	}
