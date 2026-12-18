@@ -49,6 +49,9 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 
 - **A large conditional single-part PUT that fails early can break the connection** on some servers; see the comment on `S3.Put`.
 - **Only the start of a response has a timeout** (30 s). A server that stops in the middle of a response body holds a read until its caller gives up; the block cache does after a minute, other readers have no limit of their own.
+- **A start leaves an empty object behind** in the directory of the generation it restored: the seal that stops the writer it replaced (ADR 0022). Nothing removes them.
+- **A server older than ADR 0022 must not take over from a newer one** while that one may still run: it does not seal, and the newer one no longer looks at the head when it commits.
+- **The seal has not run against a real S3**, only versitygw.
 - **Little has run against a real S3**: the long-running test with the Linux client, for ten minutes (ADR 0015). No benchmark, no other test; a benchmark is planned in [bench-plan.md](bench-plan.md).
 - **Failures below the SDK are tested against versitygw only.** How a real S3 answers a repeated `CompleteMultipartUpload` or a throttled request may differ.
 

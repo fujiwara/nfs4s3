@@ -10,11 +10,13 @@ import (
 	"math"
 	"os"
 	"path"
+	"sync/atomic"
 	"time"
 
 	"github.com/benbjohnson/litestream"
 	"github.com/superfly/ltx"
 
+	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/objstore"
 )
 
@@ -23,13 +25,29 @@ const replicaClientType = "nfs4s3"
 // replicaClient stores the LTX files of Litestream in an objstore.Store.
 //
 // Only one writer ever writes below root, because each writer generation has
-// its own. Level 0 files are still written with If-None-Match as a second
-// line of defense: such a file holds one transaction and is never rewritten.
-// Higher levels and snapshots may be, when Litestream retries a compaction.
+// its own. A level 0 file holds one transaction, is named after it, and is
+// never rewritten, so it is created with If-None-Match. That is what stops a
+// writer that was replaced: the process that takes over creates the next
+// level 0 file itself, empty, before it restores (see seal).
+//
+// Higher levels and snapshots may be rewritten, when Litestream retries a
+// compaction, so nothing stops a replaced writer there.
 type replicaClient struct {
 	store  objstore.Store
 	root   string
 	logger *slog.Logger
+}
+
+// uploads counts what one sync wrote, see Store.sync.
+type uploads struct {
+	created atomic.Int64 // level 0 files, created only if they did not exist
+	other   atomic.Int64
+}
+
+type uploadsKey struct{}
+
+func withUploads(ctx context.Context, u *uploads) context.Context {
+	return context.WithValue(ctx, uploadsKey{}, u)
 }
 
 var _ litestream.ReplicaClient = (*replicaClient)(nil)
@@ -51,7 +69,8 @@ func (c *replicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, 
 			return nil, err
 		}
 		minTXID, maxTXID, err := ltx.ParseFilename(path.Base(obj.Key))
-		if err != nil || minTXID < seek {
+		if err != nil || minTXID < seek || obj.Size == 0 {
+			// An empty object is a seal.
 			continue
 		}
 		infos = append(infos, &ltx.FileInfo{
@@ -103,6 +122,13 @@ func (c *replicaClient) WriteLTXFile(ctx context.Context, level int, minTXID, ma
 	if err != nil {
 		return nil, err
 	}
+	if u, ok := ctx.Value(uploadsKey{}).(*uploads); ok {
+		if level == 0 {
+			u.created.Add(1)
+		} else {
+			u.other.Add(1)
+		}
+	}
 	c.logger.Debug("ltx file written", "key", key, "size", len(data))
 	return &ltx.FileInfo{
 		Level:     level,
@@ -124,6 +150,65 @@ func (c *replicaClient) sameContent(ctx context.Context, key string, data []byte
 	}
 	stored, err := io.ReadAll(rc)
 	return err == nil && bytes.Equal(stored, data)
+}
+
+// sealAttempts bounds how often seal lists the directory again.
+const sealAttempts = 10
+
+// seal keeps the writer of a replica directory from adding to it: it creates
+// the level 0 file that the writer would create next, empty. A commit of
+// that writer then fails at its upload, with no need to look at the head.
+//
+// The next file is the one after the last transaction in the directory, at
+// any level. If the writer creates it first, the seal fails and is tried
+// after that file. A seal that is there already, left by a process that
+// stopped before it became the writer, does as well.
+func seal(ctx context.Context, store objstore.Store, root string) error {
+	var last error
+	for range sealAttempts {
+		var maxTXID, sealed ltx.TXID
+		for obj, err := range store.List(ctx, litestream.LTXDir(root)+"/") {
+			if err != nil {
+				return fmt.Errorf("sqlitestore: list %s: %w", root, err)
+			}
+			minTXID, txID, err := ltx.ParseFilename(path.Base(obj.Key))
+			if err != nil {
+				continue
+			}
+			if obj.Size == 0 {
+				sealed = minTXID
+			} else {
+				maxTXID = max(maxTXID, txID)
+			}
+		}
+		switch {
+		case maxTXID == 0 && sealed != 0:
+			// Only the seal is left: a later writer has restored from
+			// here, published, and removed the directory.
+			return fmt.Errorf("%w: the replica %s was removed", metastore.ErrFenced, root)
+		case maxTXID == 0:
+			return fmt.Errorf("sqlitestore: seal %s: the replica holds no files", root)
+		case sealed > maxTXID:
+			return nil
+		case sealed != 0:
+			return fmt.Errorf("sqlitestore: seal %s: transaction %s is beyond the seal at %s", root, maxTXID, sealed)
+		}
+		key := litestream.LTXFilePath(root, 0, maxTXID+1, maxTXID+1)
+		_, err := store.Put(ctx, key, bytes.NewReader(nil), objstore.PutOptions{IfNoneMatch: true})
+		if err == nil {
+			return nil
+		}
+		// Either the writer created the file first, or what became of
+		// the request is unknown. The next listing tells.
+		last = err
+	}
+	return fmt.Errorf("sqlitestore: seal %s: %w", root, last)
+}
+
+// isSeal reports whether an object below the generations is a seal.
+func isSeal(obj objstore.ObjectInfo) bool {
+	_, _, err := ltx.ParseFilename(path.Base(obj.Key))
+	return err == nil && obj.Size == 0
 }
 
 func (c *replicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) error {

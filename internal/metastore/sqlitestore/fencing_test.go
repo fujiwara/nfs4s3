@@ -174,7 +174,7 @@ func TestIdleWriterNoticesFencing(t *testing.T) {
 }
 
 // TestOldGenerationsAreRemoved checks that a new writer removes the replica
-// of its predecessor once it has its own.
+// of its predecessor once it has its own, and leaves the seal.
 func TestOldGenerationsAreRemoved(t *testing.T) {
 	mem := objstore.NewMemory()
 	first := openStore(t, mem)
@@ -184,8 +184,18 @@ func TestOldGenerationsAreRemoved(t *testing.T) {
 	}
 	second := openStore(t, mem)
 	waitFor(t, "the old generation to be removed", func() bool {
-		return countObjects(t, mem, first.root+"/") == 0
+		return countObjects(t, mem, first.root+"/") == 1
 	})
+	for obj, err := range mem.List(t.Context(), first.root+"/") {
+		if err != nil || !isSeal(obj) {
+			t.Errorf("left of the old generation: %s (%d bytes), %v", obj.Key, obj.Size, err)
+		}
+	}
+	// The writer that was replaced fails at the seal also now that
+	// nothing else is left of its directory.
+	if err := commitKey(t, first, "late"); !errors.Is(err, metastore.ErrFenced) {
+		t.Errorf("Commit on the replaced writer: got %v, want ErrFenced", err)
+	}
 	if countObjects(t, mem, second.root+"/") == 0 {
 		t.Error("the replica of the current writer is gone")
 	}
@@ -219,7 +229,7 @@ func TestFencedWhileOpening(t *testing.T) {
 	mustCommit(t, openStore(t, mem), "k")
 
 	var winner *Store
-	hooked := &hookStore{Store: mem, match: "/ltx/"}
+	hooked := &hookStore{Store: mem, match: generationRoot(testPrefix, 2) + "/ltx/"}
 	hooked.hook = func() { winner = openStore(t, mem) }
 	_, err := Open(ctx, Options{ObjectStore: hooked, Prefix: testPrefix, Dir: t.TempDir()})
 	if !errors.Is(err, metastore.ErrFenced) {
@@ -232,6 +242,28 @@ func TestFencedWhileOpening(t *testing.T) {
 		if v, err := next.Get(ctx, []byte(key)); err != nil || v == nil {
 			t.Errorf("Get(%q) = %v, %v", key, v, err)
 		}
+	}
+}
+
+// TestFencedWhileSealing lets another writer claim the store, become the
+// writer and remove the old directory before the first has sealed it. The
+// first finds nothing to restore, and must say that it was replaced.
+func TestFencedWhileSealing(t *testing.T) {
+	ctx := t.Context()
+	mem := objstore.NewMemory()
+	first := openStore(t, mem)
+	mustCommit(t, first, "k")
+
+	hooked := &hookStore{Store: mem, match: first.root + "/ltx/0/"}
+	hooked.hook = func() {
+		openStore(t, mem)
+		waitFor(t, "the old generation to be removed", func() bool {
+			return countObjects(t, mem, first.root+"/") == 1
+		})
+	}
+	_, err := Open(ctx, Options{ObjectStore: hooked, Prefix: testPrefix, Dir: t.TempDir()})
+	if !errors.Is(err, metastore.ErrFenced) {
+		t.Fatalf("Open: got %v, want ErrFenced", err)
 	}
 }
 
@@ -281,8 +313,8 @@ func (c *countingStore) Head(ctx context.Context, key string) (objstore.ObjectIn
 	return c.Store.Head(ctx, key)
 }
 
-// TestRequestsPerCommit pins the cost of a commit: one upload and one check
-// of the head.
+// TestRequestsPerCommit pins the cost of a commit: one upload. The head is
+// not looked at.
 func TestRequestsPerCommit(t *testing.T) {
 	counting := &countingStore{Store: objstore.NewMemory(), counts: map[string]int{}}
 	s := openStore(t, counting, func(o *Options) {
@@ -299,7 +331,74 @@ func TestRequestsPerCommit(t *testing.T) {
 	}
 	counting.mu.Lock()
 	defer counting.mu.Unlock()
-	if counting.counts["PUT"] != commits || counting.counts["HEAD"] != commits {
-		t.Errorf("%d commits took %v, want %d PUT and %d HEAD", commits, counting.counts, commits, commits)
+	if counting.counts["PUT"] != commits || counting.counts["HEAD"] != 0 {
+		t.Errorf("%d commits took %v, want %d PUT and no HEAD", commits, counting.counts, commits)
+	}
+}
+
+// TestReplacedWriterFailsAtTheSeal checks that a writer that was replaced
+// cannot commit, although it does not look at the head: the upload fails.
+func TestReplacedWriterFailsAtTheSeal(t *testing.T) {
+	ctx := t.Context()
+	mem := objstore.NewMemory()
+	counting := &countingStore{Store: mem, counts: map[string]int{}}
+	stale := openStore(t, counting)
+	mustCommit(t, stale, "before")
+	counting.mu.Lock()
+	clear(counting.counts)
+	counting.mu.Unlock()
+
+	// Another process claims the store and seals the directory, and gets
+	// no further.
+	if _, _, err := claimHead(ctx, mem, headKey(testPrefix)); err != nil {
+		t.Fatal(err)
+	}
+	if err := seal(ctx, mem, stale.root); err != nil {
+		t.Fatal(err)
+	}
+	if err := commitKey(t, stale, "stale"); !errors.Is(err, metastore.ErrFenced) {
+		t.Fatalf("Commit on the replaced writer: got %v, want ErrFenced", err)
+	}
+	counting.mu.Lock()
+	heads := counting.counts["HEAD"]
+	counting.mu.Unlock()
+	if heads != 0 {
+		t.Errorf("the replaced writer looked at the head %d times", heads)
+	}
+
+	// The next process finds the seal in place and what was committed
+	// before it.
+	next := openStore(t, mem)
+	if v, err := next.Get(ctx, []byte("before")); err != nil || v == nil {
+		t.Errorf("Get(before) = %v, %v", v, err)
+	}
+	if v, err := next.Get(ctx, []byte("stale")); err != nil || v != nil {
+		t.Errorf("the commit of the replaced writer survived: %q, %v", v, err)
+	}
+}
+
+// TestSealAfterACommitInBetween lets the writer commit between the listing
+// of its directory and the seal. The seal must go after that commit, and the
+// process that takes over must have it.
+func TestSealAfterACommitInBetween(t *testing.T) {
+	ctx := t.Context()
+	mem := objstore.NewMemory()
+	first := openStore(t, mem)
+	mustCommit(t, first, "before")
+
+	hooked := &hookStore{Store: mem, match: first.root + "/ltx/0/"}
+	hooked.hook = func() { mustCommit(t, first, "between") }
+	second := openStore(t, hooked)
+	for _, key := range []string{"before", "between"} {
+		if v, err := second.Get(ctx, []byte(key)); err != nil || v == nil {
+			t.Errorf("Get(%q) = %v, %v", key, v, err)
+		}
+	}
+	if err := commitKey(t, first, "after"); !errors.Is(err, metastore.ErrFenced) {
+		t.Errorf("Commit on the replaced writer: got %v, want ErrFenced", err)
+	}
+	mustCommit(t, second, "second")
+	if v, err := openStore(t, mem).Get(ctx, []byte("after")); err != nil || v != nil {
+		t.Errorf("the commit of the replaced writer survived: %q, %v", v, err)
 	}
 }

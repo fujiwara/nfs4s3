@@ -24,7 +24,7 @@ The object `<prefix>/writer` is the head of a store. It holds the writer generat
 4. Point the head at the new directory with `If-Match` on the ETag from step 1. If this fails, another writer has claimed the store and `Open` returns `ErrFenced`.
 5. Delete the directories of all other generations in the background.
 
-After every sync, and before acknowledging the commits in it, the writer reads the head (one `HEAD` request) and compares the ETag with the one it wrote in step 4. If it differs, the writer reports `ErrFenced` and stays unusable. A background check does the same every 10 seconds, so that a fenced writer that commits nothing stops serving reads too.
+(Changed by [ADR 0022](0022-seal.md): a commit no longer reads the head.) After every sync, and before acknowledging the commits in it, the writer reads the head (one `HEAD` request) and compares the ETag with the one it wrote in step 4. If it differs, the writer reports `ErrFenced` and stays unusable. A background check does the same every 10 seconds, so that a fenced writer that commits nothing stops serving reads too.
 
 Level 0 files are still written with `If-None-Match`, as a second line of defense. Higher levels and snapshots are not, because Litestream may rewrite them when it retries a compaction.
 

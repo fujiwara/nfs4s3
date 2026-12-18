@@ -43,7 +43,7 @@ What it says:
 
 ## Not done
 
-- **Looking at the head while the changes upload, or less often.** It would halve the time of a commit. But the order is what makes an acknowledged change safe: the model of the takeover ([ADR 0020](0020-more-models.md)) loses a change when the head is looked at before the upload is complete. A variant would need its own model first.
+- **Looking at the head while the changes upload, or less often.** It would halve the time of a commit. But the order is what makes an acknowledged change safe: the model of the takeover ([ADR 0020](0020-more-models.md)) loses a change when the head is looked at before the upload is complete. A variant would need its own model first. (Done since, in another way: [ADR 0022](0022-seal.md).)
 - **Not holding the lock of the inode while a flush commits.** The gain is a few milliseconds on a few writes.
 - **Acknowledging a synchronous write before S3 has it.** That is what a local disk of the server would allow, and what the design rules out: S3 is the only durable store.
 

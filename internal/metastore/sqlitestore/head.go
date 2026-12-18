@@ -169,14 +169,16 @@ func publishHead(ctx context.Context, store objstore.Store, key string, h head, 
 }
 
 // removeOtherGenerations deletes the replica directories of every generation
-// but keep.
+// but keep, except for their seals: a writer of one of them that is still
+// running, however long ago it was replaced, must go on failing at its next
+// upload. A seal is an empty object, and there is one per start.
 func removeOtherGenerations(ctx context.Context, store objstore.Store, prefix string, keep uint64) error {
 	keepRoot := generationRoot(prefix, keep) + "/"
 	for obj, err := range store.List(ctx, generationsRoot(prefix)) {
 		if err != nil {
 			return err
 		}
-		if strings.HasPrefix(obj.Key, keepRoot) {
+		if strings.HasPrefix(obj.Key, keepRoot) || isSeal(obj) {
 			continue
 		}
 		if err := store.Delete(ctx, obj.Key); err != nil {

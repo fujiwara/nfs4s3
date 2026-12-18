@@ -247,7 +247,20 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 	}
 	dbPath := filepath.Join(opts.Dir, dbFileName)
 	if h.Data != 0 {
-		if err := restore(ctx, opts, generationRoot(opts.Prefix, h.Data), dbPath); err != nil {
+		// From here on the writer of that directory, if it still runs,
+		// adds nothing to it.
+		from := generationRoot(opts.Prefix, h.Data)
+		err := seal(ctx, s.objectStore, from)
+		if err == nil {
+			err = restore(ctx, opts, from, dbPath)
+		}
+		if err != nil {
+			// A process that claimed the store after this one removes
+			// that directory once it is the writer. Then the head is
+			// no longer ours, and that is what happened.
+			if info, herr := s.objectStore.Head(ctx, s.headKey); herr == nil && info.ETag != etag {
+				return nil, fmt.Errorf("%w: the head was replaced (%w)", metastore.ErrFenced, err)
+			}
 			return nil, err
 		}
 	}
@@ -382,14 +395,24 @@ func (s *Store) replicate(ctx context.Context) error {
 }
 
 // sync replicates the local commits and returns after they have reached the
-// object store and this process is known to have still been the writer then.
+// object store and are known to be seen by a writer that takes over.
 //
-// The check has to come after the upload: a writer that takes over replaces
-// the head before it restores, so if the head is still ours now, the upload
-// was complete before the new writer started to read the replica.
+// A process that takes over seals the directory before it restores, so a
+// level 0 file that was created was created before that. If all that was
+// uploaded are such files, nothing more is needed.
+//
+// Otherwise (a snapshot stood in for the files, or nothing was uploaded
+// because an earlier attempt had done it) the head tells: a writer that takes
+// over replaces the head before it restores, so if the head is still ours
+// after the upload, the upload was complete before the new writer started to
+// read the replica. The look has to come after the upload for that.
 func (s *Store) sync(ctx context.Context) error {
-	if err := s.replicate(ctx); err != nil {
+	var u uploads
+	if err := s.replicate(withUploads(ctx, &u)); err != nil {
 		return err
+	}
+	if u.created.Load() > 0 && u.other.Load() == 0 {
+		return nil
 	}
 	return s.checkHead(ctx)
 }

@@ -43,7 +43,7 @@ The violations that TLC finds for `Replay.fails.cfg`:
 
 ### Takeover
 
-Processes start one after another, or at the same time, and each becomes the writer of the metadata store: it claims the head with a conditional write, restores the database from the directory the head points to, replicates it into a directory of its own generation and points the head there. A writer commits by uploading into its directory and looking at the head then. A write of the head can fail without telling whether it was carried out; the process reads the head to find out. Processes stop at any step.
+Processes start one after another, or at the same time, and each becomes the writer of the metadata store: it claims the head with a conditional write, restores the database from the directory the head points to, replicates it into a directory of its own generation and points the head there. A writer commits by uploading into its directory. Either it looks at the head then, or the upload is a numbered file that is created only if it does not exist, and the process that takes over has created the next such file itself, empty, before it restored (the seal, [ADR 0022](../docs/ADR/0022-seal.md)). A writer removes the directories of earlier generations. A write of the head can fail without telling whether it was carried out; the process reads the head to find out. Processes stop at any step.
 
 The properties:
 
@@ -53,10 +53,18 @@ The properties:
 
 | Configuration | Writer | Result |
 |---|---|---|
-| `Takeover.cfg` | as it is ([ADR 0019](../docs/ADR/0019-head-writes.md)): three processes, two commits, two writes of the head with an unknown outcome | holds |
+| `Takeover.seal.cfg` | as it is: a seal, and a look at the head only for what is not a numbered file; three processes, two commits, one write of the head with an unknown outcome | holds |
+| `Takeover.cfg` | every commit looks at the head ([ADR 0019](../docs/ADR/0019-head-writes.md)): three processes, two commits, two writes of the head with an unknown outcome | holds |
 | `Takeover.fails.cfg` | looks at the head before the upload instead of after it | violated |
+| `Takeover.noseal.fails.cfg` | neither a seal nor a look at the head | violated |
+| `Takeover.blind.fails.cfg` | seals the file after the last one listed, without noticing that the writer created that file meanwhile | violated |
+| `Takeover.dropseal.fails.cfg` | removes the seal with the directory of an earlier generation | violated |
 
-The violation: the writer finds the head its own, another process claims and restores, the writer uploads and acknowledges. The next writer has not got the commit.
+The violations:
+
+- Head first: the writer finds the head its own, another process claims and restores, the writer uploads and acknowledges. The next writer has not got the commit.
+- No seal, or a blind one: the file the replaced writer creates next is free, and it acknowledges a commit that the process which took over has not restored.
+- Seal removed: the same, for a writer that was replaced generations ago and whose directory is gone. This one was found by the model before the code was written; the seals are kept.
 
 The model showed that a process can claim two generations: its claim arrives without its knowing, another process claims on top of it, and it claims again. The first is never used, and the properties hold.
 
