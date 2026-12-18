@@ -32,7 +32,7 @@ test-pjdfstest:
 
 # The long-running test. First without a client: random operations on the
 # VFS with failures of the object store, an eager garbage collection and
-# restarts. Then with a Linux client that works on a mount while the server
+# restarts, and crashes with --async. Then with a Linux client that works on a mount while the server
 # is killed and restarted and collects garbage eagerly; afterwards fsck must
 # find nothing. Each part runs for SOAK_SECONDS.
 #
@@ -41,7 +41,7 @@ test-pjdfstest:
 SOAK_SECONDS ?= 600
 SOAK_S3FAULT_ARGS ?= -delay-reply 50ms -fault SlowDown:0.5% -fault InternalError:0.3% -fault ConnError:0.2% -fault LostReply:0.3% -fault DelayReply=500ms:1%
 test-soak:
-	NFS4S3_SOAK=$(SOAK_SECONDS)s go test -count=1 -timeout 0 -run TestSoak -v ./internal/vfs/
+	NFS4S3_SOAK=$(SOAK_SECONDS)s go test -count=1 -timeout 0 -run 'TestSoak|TestAsyncCrashes' -v ./internal/vfs/
 	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-soak.sh GUEST_ENV="SOAK_SECONDS=$(SOAK_SECONDS)" \
 		TIMEOUT=$$(( $(SOAK_SECONDS) + 900 )) \
 		SERVE_ARGS="--lease-time 15s --flush-interval 2s --segment-size 4MiB --gc-interval 15s --gc-grace 20s --gc-stray-age 30s" \

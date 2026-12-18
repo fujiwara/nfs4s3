@@ -171,6 +171,8 @@ $ make test-soak          # the long-running test, SOAK_SECONDS (default 600) fo
 $ make test-tla           # model-check the TLA+ specifications in tla/ (needs Java)
 ```
 
+CI runs `make test` and `make test-tla` on every push. The tests with a client and the soak test run in the `long test` workflow: once a week on `main`, and when started by hand (`gh workflow run "long test"`, with `-f soak_seconds=N` for another duration).
+
 `make test-slatedb` and `make bench` first build the `slatedb_uniffi` shared library from the SlateDB sources into `lib/`, at the version `go.mod` requires. This needs `git` and `rustup`, and takes a few minutes the first time.
 
 `make test-linux-client` boots an Ubuntu cloud image in QEMU, which it downloads into `.cache/` the first time. It needs `docker`, `qemu-system-x86_64` with KVM, `curl` and `python3`, and no root.
@@ -179,7 +181,7 @@ $ make test-tla           # model-check the TLA+ specifications in tla/ (needs J
 
 Every test in the VM ends with `nfs4s3 fsck --verify-data`, a `nfs4s3 gc`, and the check again; a problem fails the test.
 
-`make test-soak` first runs `TestSoak`: random operations on the VFS, checked against a model, while requests to the object store fail, the garbage collection runs back to back and the file system restarts, with the consistency check after every round. Then it does the same kind of work from the Linux VM through a mount, while the server is killed and restarted every few minutes and collects garbage every 15 seconds. See [ADR 0013](docs/ADR/0013-long-running-test.md).
+`make test-soak` first runs `TestSoak`: random operations on the VFS, checked against a model, while requests to the object store fail, the garbage collection runs back to back and the file system restarts, with the consistency check after every round. `TestAsyncCrashes` follows: random operations with `--async` and a crash after every round, after which the file system must be consistent and hold what was committed. Then it does the same kind of work as `TestSoak` from the Linux VM through a mount, while the server is killed and restarted every few minutes and collects garbage every 15 seconds. See [ADR 0013](docs/ADR/0013-long-running-test.md).
 
 In the part with the Linux client the server reaches S3 through the [s3fault](https://github.com/fujiwara/s3fault) proxy, which holds every response back for 50 ms, as a distant S3 does, and fails or delays some requests (`SOAK_S3FAULT_ARGS`). Any test with a real client takes such a proxy with `S3FAULT_ARGS`, for example `S3FAULT_ARGS="-delay-reply 50ms" make test-linux-client`.
 

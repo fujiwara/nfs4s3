@@ -17,7 +17,7 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 
 ## NFS server
 
-- **The client tests are not automated.** `make test-linux-client`, `make test-pjdfstest` (both Ubuntu 24.04, kernel 6.8) and `make test-pynfs` pass when run by hand; they are not in CI, and no other kernel version has been tried.
+- **The client tests run once a week, not on every push.** `make test-linux-client`, `make test-pjdfstest` (both Ubuntu 24.04, kernel 6.8), `make test-pynfs` and `make test-soak` are in the `long test` workflow; no other kernel version has been tried.
 - **A reclaim is not checked against what the client held.** During the grace period a recorded client may reclaim any open or lock, whether it had it before the restart or not; only the client's name is stored. Of two clients that reclaim conflicting state, the first one gets it. Only well-behaved clients are expected; the design stores no more than the names.
 - **A client that connects for the first time during the grace period waits it out**, up to the lease time (twice that while others keep reclaiming).
 - **Blocking locks are polled.** `READW_LT` and `WRITEW_LT` are answered like the non-blocking kinds, so a waiting client retries on its own schedule and can be overtaken.
