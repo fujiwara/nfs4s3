@@ -8,7 +8,8 @@
 #   mount        how the client mounts it: nfs4, nfs3, 9p, efs, gp3, mountpoint
 #   mount_opts   options of that mount
 #   can          posix, or objects for what only creates and reads whole files
-#   waits        yes when every change waits for S3 before it is acknowledged
+#   waits        yes when every change, or every file that is closed, waits
+#                for S3
 target_config() {
     local nfs41=vers=4.1,hard,rsize=1048576,wsize=1048576
     kind=none server_args='' mount='' mount_opts='' can=posix waits=''
@@ -27,8 +28,8 @@ target_config() {
     zerofs-nfs-sync) kind=zerofs server_args=$'[lsm]\nsync_writes = true' mount=nfs3 mount_opts=async,nolock,rsize=1048576,wsize=1048576,tcp,port=2049,mountport=2049,hard waits=yes ;;
     zerofs-9p) kind=zerofs mount=9p mount_opts=trans=tcp,port=5564,version=9p2000.L,cache=mmap,access=user,msize=1048576 ;;
     efs) mount=efs mount_opts=$nfs41,noresvport ;;
-    mountpoint) mount=mountpoint can=objects ;;
-    mountpoint-cache) mount=mountpoint mount_opts=cache can=objects ;;
+    mountpoint) mount=mountpoint can=objects waits=yes ;;
+    mountpoint-cache) mount=mountpoint mount_opts=cache can=objects waits=yes ;;
     *)
         echo "unknown target $1" >&2
         return 1
