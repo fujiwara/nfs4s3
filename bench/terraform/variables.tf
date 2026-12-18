@@ -58,5 +58,5 @@ variable "enable_efs" {
 variable "prefixes" {
   description = "Prefixes in the bucket that get request metrics of their own, one per target that stores in S3."
   type        = list(string)
-  default     = ["nfs4s3", "zerofs"]
+  default     = ["nfs4s3", "zerofs", "mountpoint"]
 }

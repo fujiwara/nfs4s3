@@ -12,7 +12,7 @@ The run is to answer:
 2. How many metadata operations per second, and what does one cost in requests to S3?
 3. What does a synchronous write cost inside a region? (Why it took 121 ms from outside is known, see below.)
 4. How long does a start take as the metadata grows?
-5. Where does it stand next to what one would use instead: ZeroFS, which also keeps a file system in S3, and Amazon EFS, the managed NFS?
+5. Where does it stand next to what one would use instead: ZeroFS, which also keeps a file system in S3, Amazon EFS, the managed NFS, and Mountpoint for Amazon S3, which shows a bucket as files?
 
 There are no targets to meet. The result is a table of baselines and a list of what to change.
 
@@ -70,13 +70,14 @@ All with fio 3.36 on the mount, 60 seconds each after 10 seconds of ramp-up, thr
 
 ## Compared with
 
-The same client runs the workloads 1 to 7 against three other targets. Each runs alone; the client is restarted between targets.
+The same client runs the workloads 1 to 7 against four other targets (Mountpoint only those it can do, see below). Each runs alone; the client is restarted between targets.
 
 | Target | Set up as | Mounted with |
 |---|---|---|
 | gp3 volume of the client | ext4, 3,000 IOPS and 125 MiB/s as it comes | local; the upper bound of what the client can do |
 | [ZeroFS](https://github.com/Barre/ZeroFS) | the newest release, on the server machine in place of `nfs4s3`, the same bucket under its own prefix, its cache on the local NVMe | its NFS server (NFSv3) and its own 9P client (`zerofs mount`), which its documentation recommends |
 | Amazon EFS | Regional, General Purpose, Elastic throughput, a mount target in the client's subnet | `vers=4.1,hard,rsize=1048576,wsize=1048576,noresvport` |
+| [Mountpoint for Amazon S3](https://github.com/awslabs/mountpoint-s3) | the newest release, on the client itself (it is a FUSE file system, there is no server), the same bucket under its own prefix | `mount-s3 --prefix mountpoint/ --allow-delete`, once without a cache and once with `--cache` on the gp3 volume |
 
 So that the numbers can be compared:
 
@@ -87,6 +88,30 @@ So that the numbers can be compared:
 - EFS is Regional and not One Zone, because the bucket also keeps its data in several availability zones.
 - For workload 4, what each target promises when `fsync` returns is written down next to the number: where the data is by then (S3, a local disk, several zones). A fast `fsync` that has not reached S3 is a different thing from a slow one that has.
 - Workload 8 (start-up) runs for ZeroFS as well, and not for EFS.
+
+### Mountpoint
+
+Mountpoint is not a POSIX file system: a file is written once, from its start to its end, and becomes an object when it is closed. There is no write into the middle of a file, no append to an existing one, no rename, no symbolic link, and `fsync` does not make a file that is still open durable. So it runs what creates and reads, and nothing else:
+
+| Workload | On Mountpoint |
+|---|---|
+| 1 Sequential write | yes: new files, 1 MiB blocks, closed at the end. A new file name for every run, since an existing file is not written again |
+| 2 Sequential read | yes, cold and warm (warm only with `--cache`) |
+| 3 Random read | yes; it turns into ranged `GET` requests |
+| 4, 5 Random write | no |
+| 6 Small files | create, stat and delete, with `--allow-delete`; the files are written whole |
+| 7 A real tree | no: unpacking a source tree needs symbolic links and sets times and modes, and `git` renames |
+| 8 Start-up | no: there is nothing to restore |
+
+fio does this without tricks: the Mountpoint project measures itself with fio jobs for sequential writes, sequential reads and random reads. The jobs here must not lay a file out before they write it and must not open it for reading and writing at once; both are settings of fio (`create_on_open`, `rw=write` with one pass over a new file).
+
+What the comparison says is limited by this. Mountpoint has no metadata of its own to keep, no cache to keep consistent between writers, and promises nothing until a file is closed; where it is faster, that is part of why. It is the number for "the bucket, read and written as files", next to which the cost of a file system on top shows.
+
+The requests to S3 are counted the same way as for the others, by prefix.
+
+What is said here about Mountpoint is from memory of its documentation, and is to be checked against the release that is used, the flags above included.
+
+### EFS
 
 EFS with Elastic throughput charges for every GiB that is read or written, and counts a read or write of less than 32 KiB as 32 KiB, so 4 KiB blocks cost eight times their size. To keep that small, the jobs on EFS are bounded by size and not by time, and run once:
 
@@ -124,10 +149,10 @@ Answered without EC2, see [ADR 0021](ADR/0021-write-latency.md): they were synch
 2. Build `nfs4s3` for linux/arm64 locally, and copy it and the fio job files (to be written, under `bench/`) to the instances by way of the bucket. Install the release of ZeroFS for arm64 on the server and on the client.
 3. For each workload: `mkfs` with a new `--fs-id`, start the server, mount, run, collect the fio output and the metrics file, unmount, stop.
 4. `fsck --verify-data` after the workloads that write, as in the client tests.
-5. The same workloads on the gp3 volume, on ZeroFS (over NFS, then over 9P) and on EFS.
+5. The same workloads on the gp3 volume, on ZeroFS (over NFS, then over 9P), on EFS, and those that Mountpoint can do on Mountpoint.
 6. Copy the results back by way of the bucket, then `terraform destroy`.
 
-About six hours, most of it unattended: three for `nfs4s3` with its variations, two for ZeroFS, one for EFS and gp3.
+About six and a half hours, most of it unattended: three for `nfs4s3` with its variations, two for ZeroFS, one for EFS and gp3, half an hour for Mountpoint.
 
 ## Cost
 
@@ -142,14 +167,15 @@ On-demand prices for ap-northeast-1 from the AWS price lists (`pricing.us-east-1
 | S3, PUT and LIST requests by `nfs4s3` | $0.0047 per 1,000 | about 100,000 | $0.47 |
 | S3, GET and other requests by `nfs4s3` | $0.00037 per 1,000 | about 300,000 | $0.11 |
 | S3 requests by ZeroFS | as above | unknown; taken as the same | $0.58 |
+| S3 requests by Mountpoint | as above | fewer workloads; taken as a third | $0.19 |
 | S3 storage | $0.025 per GB-month | up to 20 GiB for a day | $0.02 |
 | EFS, Elastic throughput, writes | $0.07 per GB | about 12 GiB | $0.84 |
 | EFS, Elastic throughput, reads | $0.04 per GB | about 9 GiB | $0.36 |
 | EFS storage | $0.36 per GB-month | up to 5 GiB for a day | $0.06 |
-| Request metrics of S3 in CloudWatch | $0.30 per metric-month | about 32 metrics for 8 hours | $0.11 |
+| Request metrics of S3 in CloudWatch | $0.30 per metric-month | about 48 metrics for 8 hours | $0.16 |
 | Metrics sent to CloudWatch over OTLP | $0.50 per GB (the price for US East; that for Tokyo was not found) | about 0.1 GB | $0.05 |
 | Transfer | | none: same region, gateway endpoint | |
-| Total | | | about $6.4 |
+| Total | | | about $6.8 |
 
 The VPC, the internet gateway, the gateway endpoint, the IAM role and Systems Manager sessions are not charged.
 
@@ -162,7 +188,7 @@ The amounts are the estimates, not the prices: the requests of `nfs4s3` come fro
 
 ## Not in this plan
 
-- Other file systems on S3 (JuiceFS, Mountpoint for Amazon S3, s3fs). ZeroFS is the one with the same shape: one process, S3 as the only store, NFS to the client.
+- Other file systems on S3 (JuiceFS, s3fs). ZeroFS is the one with the same shape: one process, S3 as the only store, NFS to the client.
 - The NBD server of ZeroFS: a block device is a different thing to compare.
 - Several clients on several machines.
 - Other regions, or a client outside of AWS.
