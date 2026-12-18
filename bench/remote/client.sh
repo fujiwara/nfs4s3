@@ -60,10 +60,6 @@ if [ "${mounted-yes}" = yes ]; then
     grep " $mnt " /proc/mounts | tee "$out/mount-$phase.txt"
 fi
 
-# ZeroFS with sync_writes wrote 8 MiB/s in the smoke run: a smaller file.
-if [ "$target" = zerofs-nfs-sync ] && [ -n "${ZEROFS_SYNC_SEQ_MB:-}" ]; then
-    export SEQ_MB=$ZEROFS_SYNC_SEQ_MB
-fi
 # Where every change waits for S3 a file takes as long whatever their
 # number, so fewer are enough.
 if [ -n "$waits" ] && [ -n "${SMALL_FILES_WHERE_WAITS:-}" ]; then
