@@ -304,7 +304,15 @@ func (c *countingStore) count(op string) {
 }
 
 func (c *countingStore) Put(ctx context.Context, key string, body io.Reader, opts objstore.PutOptions) (string, error) {
-	c.count("PUT")
+	switch {
+	case strings.Contains(key, "/ltx/0/"):
+		c.count("PUT")
+	case strings.Contains(key, "/ltx/"):
+		// Snapshots and compactions go by the clock, not by the commit.
+		c.count("PUT of a higher level")
+	default:
+		c.count("PUT of something else")
+	}
 	return c.Store.Put(ctx, key, body, opts)
 }
 
@@ -331,7 +339,8 @@ func TestRequestsPerCommit(t *testing.T) {
 	}
 	counting.mu.Lock()
 	defer counting.mu.Unlock()
-	if counting.counts["PUT"] != commits || counting.counts["HEAD"] != 0 {
+	delete(counting.counts, "PUT of a higher level")
+	if counting.counts["PUT"] != commits || len(counting.counts) != 1 {
 		t.Errorf("%d commits took %v, want %d PUT and no HEAD", commits, counting.counts, commits)
 	}
 }
