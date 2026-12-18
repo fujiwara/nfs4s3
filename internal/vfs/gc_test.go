@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -175,8 +176,10 @@ func TestGCStrayObjects(t *testing.T) {
 	if s := env.gc(opts); s.WaitingStrays != 0 || s.DeletedStrays != 1 {
 		t.Errorf("an old stray object: %+v", s)
 	}
+	// The junk and the segment of the file, in whatever order their
+	// names put them.
 	keys := env.segmentObjects()
-	if len(keys) != 2 || keys[0] != junk {
+	if len(keys) != 2 || !slices.Contains(keys, junk) {
 		t.Errorf("objects left: %q", keys)
 	}
 	wantContent(t, env.readAll(alice, a.Ino), pattern(20_000, 1))
