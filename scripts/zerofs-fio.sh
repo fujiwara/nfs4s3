@@ -8,6 +8,7 @@
 #   scripts/zerofs-fio.sh 9p     over 9P, with the 9p client of the kernel
 #
 # ZeroFS runs in a container (ZEROFS_IMAGE) on the network of the host.
+# ZEROFS_CONFIG is added to its configuration.
 # Needs what linux-client-test.sh needs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -77,6 +78,8 @@ endpoint = "${s3_args[1]}"
 default_region = "$AWS_REGION"
 allow_http = "true"
 TOML
+# More configuration, such as ZEROFS_CONFIG=$'[lsm]\nsync_writes = true'.
+printf '%s\n' "${ZEROFS_CONFIG:-}" >>"$work/zerofs.toml"
 mkdir "$work/zerofs-cache"
 # As the user of the test, so that the cache can be removed afterwards.
 zerofs_container=$(docker run --detach --network host --user "$(id -u):$(id -g)" \
@@ -107,6 +110,9 @@ nfs)
     ;;
 esac
 
+# The guest writes to the console as it goes, so that a run that takes too
+# long still shows how far it got. It opens the console for each line: the
+# login prompt hangs up what was open before it.
 seed=$work/seed
 mkdir "$seed"
 http_port=$(free_port)
@@ -119,7 +125,7 @@ write_files:
     encoding: b64
     content: $(base64 --wrap=0 "$root/scripts/linux-client-fio.sh")
 runcmd:
-  - [bash, -c, "NFS_PORT=$nfs_port $guest_env ${GUEST_ENV:-} /root/guest.sh >/root/guest.log 2>&1; rc=\$?; (cat /root/guest.log; echo NFS4S3-TEST-EXIT=\$rc) >/dev/ttyS0; poweroff -f"]
+  - [bash, -c, "NFS_PORT=$nfs_port $guest_env ${GUEST_ENV:-} /root/guest.sh >/root/guest.log 2>&1 & pid=\$!; tail --pid=\$pid -n +1 -f /root/guest.log | while IFS= read -r line; do echo \"\$line\" >/dev/ttyS0; done; wait \$pid; echo NFS4S3-TEST-EXIT=\$? >/dev/ttyS0; poweroff -f"]
 YAML
 touch "$seed/vendor-data"
 python3 "$root/scripts/test-httpd.py" "$http_port" "$seed" "$work" >"$work/http.log" 2>&1 &
