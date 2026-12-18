@@ -23,3 +23,6 @@
 # SlateDB native library built by scripts/build-slatedb.sh
 /lib/
 /.cache/
+
+# Results of benchmark runs; add the ones worth keeping with -f
+/bench/results/

@@ -25,7 +25,7 @@ $ terraform -chdir=bench/terraform destroy
 
 The instances cost by the hour, so the first run is `smoke`: every target and every step of the full run, with files of 128 MiB, jobs of 5 seconds, 200 small files and one repetition. Its numbers mean little; it shows what fails before hours are paid for. A target that fails is reported at the end and the others still run.
 
-`run.sh` prints at its start how long the jobs with a fixed time take: 38 minutes per target in `full`, 4.5 hours for its seven targets. What is bounded by size comes on top and is not known before the first run; the source tree on `nfs4s3`, where every file is a commit or two, may well be the longest step. `smoke` says how long each target took, which is the base to estimate from.
+`run.sh` prints at its start how long the jobs with a fixed time take: 38 minutes per target in `full`, 5 hours for its eight targets. What is bounded by size comes on top and is not known before the first run; the source tree on `nfs4s3`, where every file is a commit or two, may well be the longest step. `smoke` says how long each target took, which is the base to estimate from.
 
 `TARGETS="nfs4s3 zerofs-nfs" bench/run.sh smoke` runs only those targets, for example the ones that failed. To make a run longer, copy a profile and change it: `RUNTIME`, `SEQ_MB`, `SMALL_FILES` and `REPEAT` are what the time depends on, and `TARGETS` is the list of targets. `DRY_RUN=1 bench/run.sh smoke` prints what would run where, without AWS.
 
@@ -45,6 +45,16 @@ For each target, one after the other:
 
 Mountpoint runs only what creates and reads whole files. On EFS the jobs are bounded by size and run once, because it charges by the byte.
 
-## Not tried yet
+## The dashboard
 
-The workloads and the summary were tried locally, in a container with Ubuntu 26.04 and its fio 3.41, on a local directory. Everything that needs the instances was not: the commands through Systems Manager, the start of the servers under systemd, the mounts, ZeroFS taking its credentials from the role of the instance, the 9p module of the AWS kernel, Mountpoint. That is what the `smoke` run is for.
+`terraform output dashboard_url` is a CloudWatch dashboard to watch a run on: the operations, the requests to S3 and the commits of `nfs4s3` and the CPU, network, disk and memory of the server, queried with PromQL from what the collector sends, and the requests that S3 counted per prefix, EFS and both instances from the metrics of AWS. The widgets with PromQL are a preview feature of CloudWatch.
+
+## Which targets to compare
+
+The targets do not promise the same. `nfs4s3` answers when a change is in S3; ZeroFS answers before, and so does `nfs4s3-async-all` (`--async all`), which is there to be compared with ZeroFS. The local volume and EFS are durable when `fsync` returns, which is what `nfs4s3` without `--async` is to be compared with. The summary starts with a table of this.
+
+## Tried
+
+Each of the eight targets has passed `smoke`, over three runs on the same instances on 2026-12-18 (Ubuntu 26.04.1, kernel 7.0.0-1021-aws, fio 3.41, ZeroFS 2.3.7, mount-s3 1.26.0). `full` and `variations` were not run yet.
+
+In `smoke`, the source tree (that of fio) took 155 s to unpack on `nfs4s3` and 2.6 s with `--async all`. The tree of `full` has some fifty times the files.

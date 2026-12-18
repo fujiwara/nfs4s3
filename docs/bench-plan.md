@@ -46,7 +46,7 @@ The state stays local and is not committed. The AMI is the current Ubuntu 26.04 
 An OpenTelemetry Collector (contrib, a pinned release) runs on the server as the relay. Its configuration is [`bench/terraform/otelcol.yaml`](../bench/terraform/otelcol.yaml):
 
 - It receives the metrics of `nfs4s3` over OTLP on `127.0.0.1:4318` (`OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_METRIC_EXPORT_INTERVAL=10000`, since a workload lasts a minute), and reads those of the machine itself (CPU, memory, disk, network), so that ZeroFS, which sends nothing, is at least seen from outside.
-- It sends them to the OTLP endpoint of CloudWatch (`https://monitoring.<region>.amazonaws.com/v1/metrics`, signed with SigV4 by the instance's role, which may `cloudwatch:PutMetricData`), where they are queried with PromQL while the run goes on.
+- It sends them to the OTLP endpoint of CloudWatch (`https://monitoring.<region>.amazonaws.com/v1/metrics`, signed with SigV4 by the instance's role, which may `cloudwatch:PutMetricData`), where they are queried with PromQL while the run goes on, on a dashboard that Terraform creates (`dashboard.tf`).
 - It also writes them to a file, which goes into the results: what is in CloudWatch is not something a reader of the repository can look at.
 
 That also covers a gap: the metrics have not been sent to a real collector yet.
@@ -154,7 +154,7 @@ Answered without EC2, see [ADR 0021](ADR/0021-write-latency.md): they were synch
 
 The variations that are settings of the server or of the mount (`--read-ahead`, `--flush-interval`, `--commit-pipeline`, `--async`, `nconnect`) are targets of their own, in a profile of their own (`bench/run.sh variations`), so each runs all workloads, not only the one it was meant for. That is simpler and costs time.
 
-The six and a half hours that this plan first named were too few. The jobs that run for a fixed time alone are 38 minutes per target: 33 jobs of 70 seconds, most of them the random reads, cold and warm, in four variations and three repetitions. That is four and a half hours for the seven targets of `full`, and as much again for the seven variations. What is bounded by size comes on top and is not known before a run: the sequential jobs, the small files, and the source tree, which on `nfs4s3` without `--async` is tens of thousands of commits. The `smoke` run gives the first numbers to estimate it from, and the cost below, which assumes 8 hours of instances, is to be read with that in mind: an hour of both instances is $0.46.
+The six and a half hours that this plan first named were too few. The jobs that run for a fixed time alone are 38 minutes per target: 33 jobs of 70 seconds, most of them the random reads, cold and warm, in four variations and three repetitions. That is five hours for the eight targets of `full` (`--async all` is one of them, since it promises what ZeroFS promises and is what to compare ZeroFS with), and under four for the six variations. What is bounded by size comes on top and is not known before a run: the sequential jobs, the small files, and the source tree, which on `nfs4s3` without `--async` is tens of thousands of commits. The `smoke` run gives the first numbers to estimate it from, and the cost below, which assumes 8 hours of instances, is to be read with that in mind: an hour of both instances is $0.46.
 
 ## Cost
 

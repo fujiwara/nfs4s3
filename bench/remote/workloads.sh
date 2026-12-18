@@ -94,7 +94,13 @@ small_files() {
     drop_caches
     timed "small-j$j-list" ls -lR "$base"
     remove() {
-        rm -r "$base" && { sync -f "$dir" || test "$can" = objects; }
+        # A directory of Mountpoint goes with its last file, and rmdir of
+        # one that is gone fails.
+        if test "$can" = objects; then
+            find "$base" -type f -delete
+        else
+            rm -r "$base" && sync -f "$dir"
+        fi
     }
     timed "small-j$j-remove" remove
 }
@@ -118,6 +124,8 @@ tree() {
     timed tree-git-status git -C "$dir/tree" status
     timed tree-remove rm -rf "$dir/tree"
 }
+
+failed_before=$(cat "$out/failed" 2>/dev/null | wc -l)
 
 case $phase in
 write)
@@ -172,4 +180,5 @@ read)
     exit 2
     ;;
 esac
-! test -e "$out/failed"
+# Only what failed in this phase: the other phase writes to the same file.
+test "$(cat "$out/failed" 2>/dev/null | wc -l)" = "$failed_before"

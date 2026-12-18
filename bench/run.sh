@@ -95,7 +95,9 @@ if [ -z "$dry" ]; then
     aws s3 sync --only-show-errors --region "$region" "$stage" "s3://$bucket/tools/$run_id/"
 fi
 
-fetch="mkdir -p /opt/bench && aws s3 sync --only-show-errors s3://$bucket/tools/$run_id/ /opt/bench/ && bash /opt/bench/remote/install.sh"
+# Copied and not synced: sync keeps a file of the same size, such as the env
+# of an earlier run, whose run id then stays.
+fetch="mkdir -p /opt/bench && aws s3 cp --recursive --only-show-errors s3://$bucket/tools/$run_id/ /opt/bench/ && bash /opt/bench/remote/install.sh"
 echo "preparing the server"
 remote "$server" 900 "$fetch server"
 echo "preparing the client"

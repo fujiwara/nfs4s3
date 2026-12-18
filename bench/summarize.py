@@ -12,6 +12,19 @@ import statistics
 import sys
 
 
+def promise(target):
+    """Where a change is when the target acknowledges it: fsync, namespace."""
+    if target in ("gp3", "efs"):
+        return "durable", "durable"
+    if target.startswith("mountpoint"):
+        return "in S3 when the file is closed", "in S3"
+    if target.startswith("zerofs") or target == "nfs4s3-async-all":
+        return "may not be in S3 yet", "may not be in S3 yet"
+    if target == "nfs4s3-async-namespace":
+        return "in S3", "may not be in S3 yet"
+    return "in S3", "in S3"
+
+
 def fio_result(path):
     """The numbers of one fio run, or None when it wrote none."""
     try:
@@ -24,8 +37,10 @@ def fio_result(path):
         return None
     # With an fsync after every write, the fsync is what one waits for.
     sync = job.get("sync", {})
-    lat = sync["lat_ns"] if sync.get("total_ios") else side["clat_ns"]
-    percentile = lat.get("percentile", {})
+    # Otherwise it is the whole wait of a request (lat), not only the part
+    # after the submission (clat): over FUSE and 9p the submission waits.
+    lat = sync["lat_ns"] if sync.get("total_ios") else side["lat_ns"]
+    percentile = lat.get("percentile") or {}
     return {
         "mib": side["bw_bytes"] / 2**20,
         "iops": side["iops"],
@@ -57,6 +72,14 @@ def main():
     for name in ("versions-server.txt", "versions-client.txt"):
         for line in tsv(os.path.join(root, name)):
             print(f"- {name[9:-4]} {line[0]}")
+    print()
+
+    print("## What an acknowledged change means\n")
+    print("Targets are comparable only where this is the same.\n")
+    print("| Target | When fsync returns | When a create, remove or rename returns |")
+    print("|---|---|---|")
+    for target in targets:
+        print(f"| {target} | " + " | ".join(promise(target)) + " |")
     print()
 
     jobs = {}

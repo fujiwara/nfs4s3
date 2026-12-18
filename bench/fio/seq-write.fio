@@ -4,6 +4,8 @@
 directory=${BENCH_DIR}
 refill_buffers
 group_reporting
+# The whole wait of a request: over FUSE and 9p it is in the submission.
+lat_percentiles=1
 create_on_open=1
 
 [seq-write]
