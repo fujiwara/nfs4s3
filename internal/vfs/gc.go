@@ -451,6 +451,11 @@ func (fs *FS) deleteSegments(ctx context.Context, dead []*gcSegment, stats *GCSt
 // then its records. A stop in between leaves records of a segment without
 // references, which the next run deletes again.
 func (fs *FS) deleteSegment(ctx context.Context, id segment.ID) error {
+	// What makes the segment garbage must be in S3 before the segment
+	// goes: a crash would bring back the files that point into it.
+	if err := fs.persisted(ctx); err != nil {
+		return err
+	}
 	if err := fs.objs.Delete(ctx, segment.Key(fs.opts.FSID, id)); err != nil {
 		return err
 	}

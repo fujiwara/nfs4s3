@@ -121,12 +121,15 @@ Logs are written to the standard error output, one JSON object a line (`log/slog
 
 - A change of metadata (create, remove, rename, chmod and so on), a write with `O_SYNC`, and `fsync` or `close` on the client are answered after S3 has the data. A server that is killed loses none of it.
 - Other writes are answered when they are in the memory of the server. They are uploaded within `--flush-interval` (default 5s), and a client that has not committed them sends them again after a restart of the server.
+- `--async` trades the first of these for speed; see [Acknowledging before S3 has it](#acknowledging-before-s3-has-it).
 - While S3 fails, the server answers reads and writes that need it with `NFS4ERR_DELAY`, so clients wait and try again, and changes of metadata wait until S3 has them. Applications see a slow file system, not I/O errors.
 
 ### Tuning
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
+| `--async` | `none` | Which changes are acknowledged before they are in S3; see [Acknowledging before S3 has it](#acknowledging-before-s3-has-it) |
+| `--async-interval` | `1s` | With `--async`, how long a change of the namespace may wait for its upload |
 | `--buffer-limit` | `256MiB` | Memory for written data that is not uploaded yet. Above half of it uploads start before the flush interval; above all of it clients are told to wait |
 | `--commit-pipeline` | `1` | How many uploads of metadata may be on their way to S3 at a time. With more than one, writers that sync every write no longer wait for the upload that is under way before their own begins; it costs more requests to S3, because fewer changes share an upload |
 | `--group-commit-window` | `0s` | How long to wait for more changes before uploading, so that they share one segment and one upload of metadata. It trades latency for requests to S3. Without it, only changes that arrive while an upload is running share the next one |
@@ -137,6 +140,23 @@ Logs are written to the standard error output, one JSON object a line (`log/slog
 | `--read-ahead` | `8MiB` | How far ahead of a sequential read data is fetched from S3. `0` disables it |
 
 Sizes take the units `KiB`, `MiB`, `GiB` and `TiB`.
+
+### Acknowledging before S3 has it
+
+By default a change is in S3 when the client gets its answer: creating, removing and renaming included, without `fsync`. Each such change waits for one upload, so a program that creates or removes files one after the other gets through one file per round trip to S3, or two when it also writes it.
+
+`--async` gives that up for speed. What it acknowledges early, a crash of the server can take back; a server that is stopped uploads everything first.
+
+| | `none` | `namespace` | `all` |
+| --- | --- | --- | --- |
+| Create, remove, rename, link, set attributes | in S3 when answered | in S3 within `--async-interval` | in S3 within `--async-interval` |
+| `fsync`, `O_SYNC`, and the data a client sends when it closes a file | in S3 when answered | in S3 when answered, with every change made before | in S3 within `--flush-interval` |
+| Other written data | in S3 within `--flush-interval` | in S3 within `--flush-interval` | in S3 within `--flush-interval` |
+
+- After a crash the file system is as it was at some moment before: the changes are lost from one of them on, never one in the middle. Its consistency does not depend on the mode.
+- With `namespace`, the Linux client still waits for S3 once per file that it writes and closes, because it sends the data of a small file as a synchronous write. Removing, renaming and creating empty files no longer wait.
+- With `all` the server answers synchronous writes and `COMMIT` before the data is in S3, as the `async` export option of the Linux NFS server does. A program that relies on `fsync` can lose what it was told is safe.
+- A client that holds a file open across a crash that took the file back gets `ESTALE`.
 
 ## Development
 

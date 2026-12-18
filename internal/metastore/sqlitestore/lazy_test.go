@@ -1,0 +1,187 @@
+package sqlitestore
+
+import (
+	"errors"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/fujiwara/nfs4s3/internal/metastore"
+	"github.com/fujiwara/nfs4s3/internal/objstore"
+)
+
+func withLazy(d time.Duration) func(*Options) {
+	return func(o *Options) {
+		o.LazyInterval = d
+		// Keep compaction out of the counts.
+		o.Compaction.Intervals = []time.Duration{time.Hour}
+	}
+}
+
+func commitLazy(t *testing.T, s *Store, key string) {
+	t.Helper()
+	var b metastore.Batch
+	b.Put([]byte(key), []byte("v"))
+	if err := s.CommitLazy(t.Context(), &b); err != nil {
+		t.Fatalf("CommitLazy(%q): %v", key, err)
+	}
+}
+
+func has(t *testing.T, s *Store, key string) bool {
+	t.Helper()
+	v, err := s.Get(t.Context(), []byte(key))
+	if err != nil {
+		t.Fatalf("Get(%q): %v", key, err)
+	}
+	return v != nil
+}
+
+func newCounting() *countingStore {
+	return &countingStore{Store: objstore.NewMemory(), counts: map[string]int{}}
+}
+
+func (c *countingStore) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.counts)
+}
+
+func (c *countingStore) puts() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.counts["PUT"]
+}
+
+// TestLazyCommitsShareAnUpload checks that lazy commits are readable at once
+// and uploaded by the next commit that waits, all in one file.
+func TestLazyCommitsShareAnUpload(t *testing.T) {
+	counting := newCounting()
+	s := openStore(t, counting, withLazy(time.Hour))
+	counting.reset()
+
+	const lazy = 20
+	for i := range lazy {
+		commitLazy(t, s, fmt.Sprintf("lazy/%02d", i))
+	}
+	if !has(t, s, "lazy/00") || !has(t, s, fmt.Sprintf("lazy/%02d", lazy-1)) {
+		t.Fatal("a lazy commit cannot be read")
+	}
+	if n := counting.puts(); n != 0 {
+		t.Fatalf("%d lazy commits took %d uploads, want none", lazy, n)
+	}
+	mustCommit(t, s, "sync")
+	if n := counting.puts(); n != 1 {
+		t.Errorf("the commit after %d lazy ones took %d uploads, want 1", lazy, n)
+	}
+	if st := s.Stats(); st.Commits != 1 || st.Batches != lazy+1 {
+		t.Errorf("stats say %d commits of %d batches, want 1 of %d", st.Commits, st.Batches, lazy+1)
+	}
+
+	// What a new writer finds is what was uploaded.
+	next := openStore(t, counting)
+	if !has(t, next, "lazy/00") || !has(t, next, "sync") {
+		t.Error("the next writer does not see commits that were uploaded")
+	}
+}
+
+// TestLazyCommitIsLostWithoutSync pins what lazy means: a writer that is
+// replaced before the upload loses the commit, and Sync prevents that.
+func TestLazyCommitIsLostWithoutSync(t *testing.T) {
+	store := objstore.NewMemory()
+	s := openStore(t, store, withLazy(time.Hour))
+	commitLazy(t, s, "synced")
+	if err := s.Sync(t.Context()); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	commitLazy(t, s, "lost")
+
+	next := openStore(t, store)
+	if !has(t, next, "synced") {
+		t.Error("a lazy commit is missing after Sync")
+	}
+	if has(t, next, "lost") {
+		t.Error("a lazy commit that was never uploaded is there")
+	}
+}
+
+// TestSyncWithNothingToDo checks that Sync costs nothing when every commit is
+// uploaded already.
+func TestSyncWithNothingToDo(t *testing.T) {
+	counting := newCounting()
+	s := openStore(t, counting, withLazy(time.Hour))
+	mustCommit(t, s, "k")
+	counting.reset()
+	for range 3 {
+		if err := s.Sync(t.Context()); err != nil {
+			t.Fatalf("Sync: %v", err)
+		}
+	}
+	counting.mu.Lock()
+	defer counting.mu.Unlock()
+	if len(counting.counts) != 0 {
+		t.Errorf("Sync with nothing to do took %v", counting.counts)
+	}
+}
+
+// TestLazyInterval checks that lazy commits are uploaded on their own after
+// the interval.
+func TestLazyInterval(t *testing.T) {
+	counting := newCounting()
+	s := openStore(t, counting, withLazy(50*time.Millisecond))
+	counting.reset()
+	commitLazy(t, s, "a")
+	commitLazy(t, s, "b")
+	waitFor(t, "the upload of the lazy commits", func() bool { return counting.puts() == 1 })
+
+	// The interval starts again with the next lazy commit.
+	commitLazy(t, s, "c")
+	waitFor(t, "the second upload", func() bool { return counting.puts() == 2 })
+	next := openStore(t, counting)
+	if !has(t, next, "a") || !has(t, next, "c") {
+		t.Error("the next writer does not see commits that were uploaded")
+	}
+}
+
+// TestCloseUploadsLazyCommits checks that a store that is closed leaves
+// nothing behind.
+func TestCloseUploadsLazyCommits(t *testing.T) {
+	store := objstore.NewMemory()
+	s := openStore(t, store, withLazy(time.Hour))
+	commitLazy(t, s, "k")
+	if err := s.Close(t.Context()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if next := openStore(t, store); !has(t, next, "k") {
+		t.Error("a lazy commit is missing after Close")
+	}
+}
+
+// TestLazyWithoutInterval checks that CommitLazy waits for the upload when
+// the store has no interval.
+func TestLazyWithoutInterval(t *testing.T) {
+	counting := newCounting()
+	s := openStore(t, counting, withLazy(0))
+	counting.reset()
+	commitLazy(t, s, "k")
+	if n := counting.puts(); n != 1 {
+		t.Errorf("the commit took %d uploads before it returned, want 1", n)
+	}
+}
+
+// TestFencedLazyWriter checks that a writer that was replaced finds out when
+// its lazy commits are uploaded, and fails from then on.
+func TestFencedLazyWriter(t *testing.T) {
+	store := objstore.NewMemory()
+	old := openStore(t, store, withLazy(time.Hour))
+	mustCommit(t, old, "before")
+	openStore(t, store)
+	commitLazy(t, old, "lost")
+	if err := old.Sync(t.Context()); !errors.Is(err, metastore.ErrFenced) {
+		t.Fatalf("Sync of a replaced writer: %v, want ErrFenced", err)
+	}
+	var b metastore.Batch
+	b.Put([]byte("after"), []byte("v"))
+	if err := old.CommitLazy(t.Context(), &b); !errors.Is(err, metastore.ErrFenced) {
+		t.Errorf("CommitLazy of a fenced writer: %v, want ErrFenced", err)
+	}
+}

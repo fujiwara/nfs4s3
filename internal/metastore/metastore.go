@@ -61,6 +61,22 @@ type Store interface {
 	Close(ctx context.Context) error
 }
 
+// Lazy is a Store that can acknowledge a batch before it is in S3.
+type Lazy interface {
+	Store
+
+	// CommitLazy applies the batch atomically and returns before it has
+	// been persisted to S3. A crash can take the batch back. The store
+	// persists it on its own after a time that it was configured with,
+	// and no later than the next batch given to Commit: batches are
+	// persisted in the order in which they were applied.
+	CommitLazy(ctx context.Context, batch *Batch) error
+
+	// Sync returns after every batch that was applied before the call
+	// has been persisted to S3. It fails as Commit does.
+	Sync(ctx context.Context) error
+}
+
 // Op is a single mutation in a Batch.
 type Op struct {
 	Key    []byte

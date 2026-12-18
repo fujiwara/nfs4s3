@@ -41,8 +41,31 @@ const (
 	scanPageSize = 1024
 )
 
+// Async says which changes are acknowledged before they are in S3.
+type Async int
+
+const (
+	// AsyncNone acknowledges a change when it is in S3.
+	AsyncNone Async = iota
+	// AsyncNamespace acknowledges the changes of names and attributes
+	// (create, remove, rename, link, set attributes) before they are in
+	// S3. A crash takes back the latest of them. Data that was written
+	// synchronously or committed is in S3 when that returns, and with it
+	// every change made before.
+	AsyncNamespace
+	// AsyncAll acknowledges synchronous writes and commits of data early
+	// too: a crash loses the data that the background flush has not
+	// reached, whatever the client asked for.
+	AsyncAll
+)
+
 // Options configure Open. Zero fields take the defaults.
 type Options struct {
+	// Async says which changes are acknowledged before they are in S3.
+	// Anything but AsyncNone needs a metadata store that is a
+	// metastore.Lazy.
+	Async Async
+
 	// FSID is the file system ID, which is the key prefix of the file
 	// system in the bucket and is recorded in every segment.
 	FSID string
@@ -220,8 +243,14 @@ func newGeneration() uint32 {
 // A change to an inode is made under the lock of that inode, and the lock is
 // held until the change has been persisted. Readers take the same lock, so
 // they never see a state that could still be lost.
+//
+// With Options.Async the changes of names and attributes are not persisted
+// when the lock is let go: what a reader sees may then be lost in a crash,
+// all of it from some change on.
 type FS struct {
 	meta metastore.Store
+	// lazy is meta when changes are acknowledged early, or nil.
+	lazy metastore.Lazy
 	objs objstore.Store
 	opts Options
 
@@ -289,6 +318,13 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 	if err := opts.setDefaults(); err != nil {
 		return nil, err
 	}
+	var lazy metastore.Lazy
+	if opts.Async != AsyncNone {
+		var ok bool
+		if lazy, ok = meta.(metastore.Lazy); !ok {
+			return nil, errors.New("vfs: the metadata store cannot acknowledge changes before they are persisted")
+		}
+	}
 	v, err := meta.Get(ctx, keyFormat)
 	if err != nil {
 		return nil, err
@@ -320,6 +356,7 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 		flushNow: make(chan struct{}, 1),
 		ra:       make(map[uint64]*readState),
 		raSlots:  make(chan struct{}, readAheadSlots),
+		lazy:     lazy,
 		flights:  newFlights(),
 	}
 	fs.packer = newPacker(fs, opts.Uploaders, opts.GroupCommitWindow)
@@ -477,6 +514,23 @@ func (fs *FS) getDirent(ctx context.Context, dir uint64, name string) (dirent, b
 
 func putInode(b *metastore.Batch, n *inode) {
 	b.Put(inodeKey(n.Ino), n.encode())
+}
+
+// commitLazy commits a change of names or attributes: one that Options.Async
+// lets be acknowledged before it is in S3.
+func (fs *FS) commitLazy(ctx context.Context, b *metastore.Batch) error {
+	if fs.lazy != nil {
+		return fs.lazy.CommitLazy(ctx, b)
+	}
+	return fs.meta.Commit(ctx, b)
+}
+
+// persisted waits until every change that was acknowledged early is in S3.
+func (fs *FS) persisted(ctx context.Context) error {
+	if fs.lazy != nil {
+		return fs.lazy.Sync(ctx)
+	}
+	return nil
 }
 
 // allocIno returns an unused inode number. Numbers are reserved in batches,

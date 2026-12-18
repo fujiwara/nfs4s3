@@ -221,6 +221,9 @@ func (fs *FS) Write(ctx context.Context, cred Cred, ino, offset uint64, data []b
 	if err := fs.checkFile(ctx, cred, ino, AccessWrite); err != nil {
 		return err
 	}
+	if fs.opts.Async == AsyncAll {
+		sync = false
+	}
 	if !sync && fs.buffered.Load() >= fs.opts.BufferLimit {
 		// The object store takes the data more slowly than clients
 		// send it. Clients keep what they wrote until it is committed,
@@ -250,7 +253,7 @@ func (fs *FS) Write(ctx context.Context, cred Cred, ino, offset uint64, data []b
 	b.mu.Unlock()
 
 	if sync {
-		return fs.Commit(ctx, ino)
+		return fs.commit(ctx, ino)
 	}
 	if fs.buffered.Load() > fs.opts.BufferLimit/2 {
 		fs.wakeFlush()
@@ -443,18 +446,30 @@ func storeError(err error) error {
 	return fmt.Errorf("%w: %w", ErrUnavailable, err)
 }
 
-// Commit persists the buffered writes of a file.
+// Commit persists the buffered writes of a file, and what was changed before
+// it was called. With AsyncAll it does nothing: the background flush persists
+// them.
 func (fs *FS) Commit(ctx context.Context, ino uint64) error {
+	if fs.opts.Async == AsyncAll {
+		return nil
+	}
+	return fs.commit(ctx, ino)
+}
+
+// commit persists the buffered writes of a file, and with them every change
+// that was acknowledged early.
+func (fs *FS) commit(ctx context.Context, ino uint64) error {
 	b := fs.lockBuffer(ino, false)
 	if b == nil {
-		return nil
+		return fs.persisted(ctx)
 	}
 	defer fs.unlockBuffer(ino, b)
 
 	b.mu.Lock()
 	if len(b.dirty) == 0 {
 		b.mu.Unlock()
-		return nil
+		// The creation of the file may still be on its way.
+		return fs.persisted(ctx)
 	}
 	b.flushing, b.dirty = b.dirty, nil
 	chunks := b.flushing
@@ -603,7 +618,7 @@ func (fs *FS) Sync(ctx context.Context) error {
 		slots <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			if err := fs.Commit(ctx, ino); err != nil {
+			if err := fs.commit(ctx, ino); err != nil {
 				mu.Lock()
 				errs = append(errs, fmt.Errorf("flush inode %d: %w", ino, err))
 				mu.Unlock()

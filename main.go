@@ -57,6 +57,9 @@ type ServeCmd struct {
 	FlushInterval time.Duration `help:"How long written data may stay in memory before it is uploaded." default:"5s" env:"NFS4S3_FLUSH_INTERVAL"`
 	LeaseTime     time.Duration `help:"How long a client keeps its state without contact, and how long clients may reclaim state after a restart." default:"90s" env:"NFS4S3_LEASE_TIME"`
 
+	Async         string        `help:"Which changes are acknowledged before they are in S3, where a crash loses the latest of them. namespace: creating, removing, renaming and changing attributes, which reach S3 within --async-interval; fsync still waits for S3. all: also writes and fsync, which reach S3 within --flush-interval." enum:"none,namespace,all" default:"none" env:"NFS4S3_ASYNC"`
+	AsyncInterval time.Duration `help:"With --async, how long a change of the namespace may wait for its upload." default:"1s" env:"NFS4S3_ASYNC_INTERVAL"`
+
 	BufferLimit       Size          `help:"Memory for written data that is not uploaded yet. Above half of it uploads start early; above all of it clients are told to wait." default:"256MiB" env:"NFS4S3_BUFFER_LIMIT"`
 	CommitPipeline    int           `help:"How many uploads of metadata may be on their way to S3 at a time. With 1, a change waits for the upload that is under way before its own begins." default:"1" env:"NFS4S3_COMMIT_PIPELINE"`
 	GroupCommitWindow time.Duration `help:"How long to wait for more changes before uploading, so that they share requests to S3. Adds that much latency to every change." default:"0s" env:"NFS4S3_GROUP_COMMIT_WINDOW"`
@@ -206,6 +209,10 @@ func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced fu
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, nil, err
 	}
+	var lazy time.Duration
+	if cli.Serve.Async != "" && cli.Serve.Async != "none" {
+		lazy = cli.Serve.AsyncInterval
+	}
 	meta, err := sqlitestore.Open(ctx, sqlitestore.Options{
 		ObjectStore: objs,
 		Prefix:      cli.FSID + "/meta",
@@ -216,6 +223,7 @@ func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced fu
 
 		GroupCommitWindow: cli.Serve.GroupCommitWindow,
 		Pipeline:          cli.Serve.CommitPipeline,
+		LazyInterval:      lazy,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("open the metadata store: %w", err)
@@ -461,7 +469,19 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 	if m != nil {
 		observeWait = m.observeLockWait
 	}
+	async := map[string]vfs.Async{"namespace": vfs.AsyncNamespace, "all": vfs.AsyncAll}[cli.Serve.Async]
+	if async != vfs.AsyncNone {
+		if cli.Serve.AsyncInterval <= 0 {
+			return errors.New("--async-interval must be positive")
+		}
+		if async == vfs.AsyncAll && cli.Serve.FlushInterval <= 0 {
+			return errors.New("--async=all needs a positive --flush-interval: nothing else uploads the writes")
+		}
+		logger.Warn("changes are acknowledged before they are in S3: a crash loses the latest of them",
+			"async", cli.Serve.Async, "async_interval", cli.Serve.AsyncInterval.String(), "flush_interval", cli.Serve.FlushInterval.String())
+	}
 	fs, err := vfs.Open(ctx, meta, objs, vfs.Options{
+		Async:             async,
 		FSID:              cli.FSID,
 		ObserveWait:       observeWait,
 		DisableRootSquash: cli.Serve.NoRootSquash,

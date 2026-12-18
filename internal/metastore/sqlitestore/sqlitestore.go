@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -72,6 +73,10 @@ type Options struct {
 	// commit is acknowledged when it and all before it have arrived.
 	// Default 1.
 	Pipeline int
+
+	// LazyInterval is how long a batch given to CommitLazy may wait for
+	// its upload. Zero makes CommitLazy the same as Commit.
+	LazyInterval time.Duration
 
 	// Compaction tunes how Litestream merges and expires the files of the
 	// replica. The zero value uses the defaults.
@@ -176,6 +181,7 @@ type Store struct {
 	done     chan struct{}
 	window   time.Duration
 	retry    time.Duration
+	lazy     time.Duration
 
 	onCommit func(batches int, d time.Duration)
 	// What Stats reports.
@@ -194,19 +200,29 @@ type Store struct {
 	wg         sync.WaitGroup
 }
 
+// commitRequest is a batch to commit. One without a batch only waits for
+// what was committed before it.
 type commitRequest struct {
 	batch *metastore.Batch
-	err   chan error
+	// lazy requests are answered when the batch is committed locally.
+	lazy bool
+	err  chan error
 }
 
 // group is the requests that share one transaction and one sync.
 type group struct {
+	// requests are the ones that wait for the object store.
 	requests []*commitRequest
-	start    time.Time
-	uploads  uploads
+	// batches counts the batches that the sync of the group persists.
+	batches int
+	start   time.Time
+	uploads uploads
+	// idle groups found nothing to sync: they wait for the groups
+	// before them only.
+	idle bool
 }
 
-var _ metastore.Store = (*Store)(nil)
+var _ metastore.Lazy = (*Store)(nil)
 
 // Open becomes the only writer of the store and restores the database from
 // the object store.
@@ -246,6 +262,7 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 		closing:     make(chan struct{}),
 		window:      opts.GroupCommitWindow,
 		retry:       opts.RetryInterval,
+		lazy:        opts.LazyInterval,
 		onCommit:    opts.OnCommit,
 	}
 	if s.retry <= 0 {
@@ -637,14 +654,41 @@ func scan(ctx context.Context, db *sql.DB, prefix, start []byte, limit int) ([]m
 
 // Commit hands the batch to the commit loop and waits for its sync.
 func (s *Store) Commit(ctx context.Context, batch *metastore.Batch) error {
+	if batch.Len() == 0 {
+		return s.request(ctx, nil)
+	}
+	return s.request(ctx, &commitRequest{batch: batch})
+}
+
+// CommitLazy hands the batch to the commit loop and waits until it is
+// committed locally.
+func (s *Store) CommitLazy(ctx context.Context, batch *metastore.Batch) error {
+	if batch.Len() == 0 {
+		return s.request(ctx, nil)
+	}
+	return s.request(ctx, &commitRequest{batch: batch, lazy: s.lazy > 0})
+}
+
+// Sync waits until what is committed locally is in the object store.
+func (s *Store) Sync(ctx context.Context) error {
+	if s.lazy <= 0 {
+		// Every batch was persisted before its commit returned.
+		return s.request(ctx, nil)
+	}
+	return s.request(ctx, &commitRequest{})
+}
+
+// request hands a request to the commit loop and waits for its answer. A nil
+// request only checks that the store can be used.
+func (s *Store) request(ctx context.Context, req *commitRequest) error {
 	if err := s.begin(ctx); err != nil {
 		return err
 	}
 	defer s.mu.RUnlock()
-	if batch.Len() == 0 {
+	if req == nil {
 		return nil
 	}
-	req := &commitRequest{batch: batch, err: make(chan error, 1)}
+	req.err = make(chan error, 1)
 	select {
 	case s.requests <- req:
 	case <-ctx.Done():
@@ -666,18 +710,42 @@ func (s *Store) Commit(ctx context.Context, batch *metastore.Batch) error {
 // A group is not answered here: it goes to settleLoop, and the next group is
 // taken up meanwhile. With a pipeline its upload has only begun by then, so
 // the uploads of several groups overlap.
+//
+// Lazy requests are answered here, when their batches are committed locally.
+// A group of nothing else is not synced: its batches go with the next sync,
+// which a request that waits for the object store brings, or the time that
+// lazy batches may wait.
 func (s *Store) commitLoop() {
 	defer close(s.settling)
-	for req := range s.requests {
-		g := &group{requests: []*commitRequest{req}, start: time.Now()}
-		if s.window > 0 {
+	var (
+		// unsynced counts the batches that are committed locally only,
+		// and due is when they are synced at the latest.
+		unsynced int
+		timer    *time.Timer
+		due      <-chan time.Time
+	)
+	for {
+		g := &group{}
+		open, expired := true, false
+		select {
+		case req, ok := <-s.requests:
+			if open = ok; ok {
+				g.requests = append(g.requests, req)
+			}
+		case <-due:
+			expired = true
+		}
+		g.start = time.Now()
+		if s.window > 0 && len(g.requests) > 0 && !g.requests[0].lazy {
 			g.requests = s.collect(g.requests)
 		}
 	drain:
-		for len(g.requests) < maxGroupSize {
+		for open && len(g.requests) < maxGroupSize {
 			select {
 			case next, ok := <-s.requests:
 				if !ok {
+					// Sync what is left, then end.
+					open = false
 					break drain
 				}
 				g.requests = append(g.requests, next)
@@ -685,12 +753,54 @@ func (s *Store) commitLoop() {
 				break drain
 			}
 		}
-		s.pendingSince.CompareAndSwap(0, g.start.UnixNano())
-		if err := s.commitGroup(g); err != nil {
-			s.answer(g, err)
-			continue
+		// The requests that wait for the object store stay in the group.
+		var waiting, lazy []*commitRequest
+		for _, r := range g.requests {
+			if r.batch != nil {
+				g.batches++
+			}
+			if r.lazy {
+				lazy = append(lazy, r)
+			} else {
+				waiting = append(waiting, r)
+			}
 		}
-		s.settling <- g
+		sync := len(waiting) > 0 || expired || !open
+		if sync {
+			s.pendingSince.CompareAndSwap(0, g.start.UnixNano())
+		}
+		err := s.apply(g.requests)
+		for _, r := range lazy {
+			r.err <- err
+		}
+		g.requests = waiting
+		switch {
+		case err != nil:
+			s.answer(g, err)
+		case !sync:
+			unsynced += g.batches
+			if due == nil {
+				timer = time.NewTimer(s.lazy)
+				due = timer.C
+			}
+		default:
+			g.batches += unsynced
+			if g.batches == 0 {
+				g.idle = true
+			} else if err := s.syncUntilDone(context.Background(), &g.uploads); err != nil {
+				s.answer(g, err)
+				break
+			}
+			unsynced = 0
+			if due != nil {
+				timer.Stop()
+				due = nil
+			}
+			s.settling <- g
+		}
+		if !open {
+			return
+		}
 	}
 }
 
@@ -704,15 +814,15 @@ func (s *Store) settleLoop() {
 	for g := range s.settling {
 		s.pendingSince.Store(g.start.UnixNano())
 		err := failed
-		if err == nil {
+		if err == nil && !g.idle {
 			err = s.settle(&g.uploads)
 			failed = err
 		}
-		if err == nil {
+		if err == nil && !g.idle {
 			s.commits.Add(1)
-			s.batches.Add(uint64(len(g.requests)))
+			s.batches.Add(uint64(g.batches))
 			if s.onCommit != nil {
-				s.onCommit(len(g.requests), time.Since(g.start))
+				s.onCommit(g.batches, time.Since(g.start))
 			}
 		}
 		s.answer(g, err)
@@ -775,10 +885,13 @@ func (s *Store) Stats() Stats {
 	return st
 }
 
-// commitGroup commits a group locally and begins to replicate it.
-func (s *Store) commitGroup(g *group) error {
+// apply commits the batches of the requests locally, in one transaction.
+func (s *Store) apply(requests []*commitRequest) error {
 	if s.fenced.Load() {
 		return metastore.ErrFenced
+	}
+	if !slices.ContainsFunc(requests, func(r *commitRequest) bool { return r.batch != nil }) {
+		return nil
 	}
 	// The group outlives the context of any single request.
 	ctx := context.Background()
@@ -787,7 +900,10 @@ func (s *Store) commitGroup(g *group) error {
 		return fmt.Errorf("sqlitestore: begin: %w", err)
 	}
 	defer tx.Rollback()
-	for _, req := range g.requests {
+	for _, req := range requests {
+		if req.batch == nil {
+			continue
+		}
 		for _, op := range req.batch.Ops() {
 			if op.Delete {
 				_, err = tx.ExecContext(ctx, `DELETE FROM kv WHERE key = ?`, op.Key)
@@ -802,7 +918,7 @@ func (s *Store) commitGroup(g *group) error {
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("sqlitestore: commit: %w", err)
 	}
-	return s.syncUntilDone(ctx, &g.uploads)
+	return nil
 }
 
 const (

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/metastore/metastoretest"
@@ -19,15 +20,17 @@ type backend struct {
 	objectStore objstore.Store
 	prefix      string
 	pipeline    int
+	lazy        time.Duration
 }
 
 // Open gives every writer its own local directory, as a new machine would.
 func (b *backend) Open(t testing.TB) (metastore.Store, error) {
 	store, err := sqlitestore.Open(t.Context(), sqlitestore.Options{
-		ObjectStore: b.objectStore,
-		Prefix:      b.prefix,
-		Dir:         t.TempDir(),
-		Pipeline:    b.pipeline,
+		ObjectStore:  b.objectStore,
+		Prefix:       b.prefix,
+		Dir:          t.TempDir(),
+		Pipeline:     b.pipeline,
+		LazyInterval: b.lazy,
 	})
 	if err != nil {
 		return nil, err
@@ -45,6 +48,14 @@ func TestMemory(t *testing.T) {
 func TestMemoryPipeline(t *testing.T) {
 	metastoretest.Run(t, func(t *testing.T) metastoretest.Backend {
 		return &backend{objectStore: objstore.NewMemory(), prefix: "fs/meta", pipeline: 4}
+	})
+}
+
+// TestMemoryLazy runs the store with an interval for lazy commits, which the
+// commits of the tests do not use: they must behave as without.
+func TestMemoryLazy(t *testing.T) {
+	metastoretest.Run(t, func(t *testing.T) metastoretest.Backend {
+		return &backend{objectStore: objstore.NewMemory(), prefix: "fs/meta", lazy: time.Hour}
 	})
 }
 
