@@ -143,7 +143,11 @@ run_nfs() {
         sleep 0.1
     done
     echo "the server did not start" >&2
-    cat "$work/server.log" >&2
+    # Have it say where it is: a Go program prints the stacks of its
+    # goroutines when it is asked to quit.
+    kill -QUIT "$nfs_pid" 2>/dev/null || true
+    sleep 2
+    tail -n 300 "$work/server.log" >&2
     return 1
 }
 
@@ -157,7 +161,7 @@ stop_nfs() {
 # restart_nfs kills the server, as a crash would, and starts it again. With
 # RESTART_SIGNAL=TERM it stops the server as an operator would instead.
 restart_nfs() {
-    kill "-${RESTART_SIGNAL:-KILL}" "$nfs_pid"
+    kill "-${RESTART_SIGNAL:-KILL}" "$nfs_pid" 2>/dev/null || true
     while kill -0 "$nfs_pid" 2>/dev/null; do
         sleep 0.05
     done
@@ -174,7 +178,9 @@ serve_restarts() {
     while true; do
         if [ -e "$work/restart-request" ]; then
             rm -f "$work/restart-request"
-            restart_nfs
+            # Answer also when the server did not come back: whoever
+            # asked would wait for ever, and finds out soon enough.
+            restart_nfs || echo "--- the server did not start again ---" >>"$work/server.log"
             touch "$work/restart-done"
         fi
         sleep 0.2
