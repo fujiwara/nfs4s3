@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/benbjohnson/litestream"
 	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/objstore"
 )
@@ -191,5 +194,115 @@ func TestGroupCommitWindow(t *testing.T) {
 	}
 	if puts := inject.Count(objstore.OpPut) - before; puts != 1 {
 		t.Errorf("%d commits took %d uploads, want 1", commits, puts)
+	}
+}
+
+// openBodies counts the responses of Get that have not been closed.
+type openBodies struct {
+	objstore.Store
+	mu        sync.Mutex
+	open, max int
+}
+
+type countedBody struct {
+	io.ReadCloser
+	once  sync.Once
+	count *openBodies
+}
+
+func (b *countedBody) Close() error {
+	b.once.Do(func() {
+		b.count.mu.Lock()
+		b.count.open--
+		b.count.mu.Unlock()
+	})
+	return b.ReadCloser.Close()
+}
+
+func (o *openBodies) Get(ctx context.Context, key string) (io.ReadCloser, objstore.ObjectInfo, error) {
+	rc, info, err := o.Store.Get(ctx, key)
+	if err != nil {
+		return nil, info, err
+	}
+	o.mu.Lock()
+	o.open++
+	o.max = max(o.max, o.open)
+	o.mu.Unlock()
+	return &countedBody{ReadCloser: rc, count: o}, info, nil
+}
+
+// TestRestoreAfterManyCommits checks that a restore does not hold a request
+// open for every commit since the last compaction. Litestream opens all files
+// of the plan before it reads any; with a thousand of them a server did not
+// come back.
+func TestRestoreAfterManyCommits(t *testing.T) {
+	store := &openBodies{Store: objstore.NewMemory()}
+	s := openStore(t, store, func(o *Options) {
+		// No compaction: every commit stays a file of its own.
+		o.Compaction.Intervals = []time.Duration{time.Hour}
+	})
+	const commits = 300
+	for i := range commits {
+		mustCommit(t, s, fmt.Sprintf("k/%03d", i))
+	}
+	// And a commit that is too large to be read into memory.
+	var large metastore.Batch
+	large.Put([]byte("large"), bytes.Repeat([]byte("0123456789abcdef"), 3*maxBufferedLTX/16))
+	if err := s.Commit(t.Context(), &large); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		mustCommit(t, s, fmt.Sprintf("after/%d", i))
+	}
+	store.mu.Lock()
+	store.max = 0
+	store.mu.Unlock()
+
+	next := openStore(t, store)
+	if v, err := next.Get(t.Context(), fmt.Appendf(nil, "k/%03d", commits-1)); err != nil || v == nil {
+		t.Fatalf("the last commit after the restore: %q, %v", v, err)
+	}
+	if v, err := next.Get(t.Context(), []byte("large")); err != nil || len(v) != 3*maxBufferedLTX {
+		t.Fatalf("the large value after the restore: %d bytes, %v", len(v), err)
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if store.max > 32 {
+		t.Errorf("the restore of %d commits held %d responses open at a time", commits, store.max)
+	}
+}
+
+// TestOpenLTXFileLetsTheRequestGo checks that a file that was opened holds
+// no response of the object store, small or large, and reads the same.
+func TestOpenLTXFileLetsTheRequestGo(t *testing.T) {
+	store := &openBodies{Store: objstore.NewMemory()}
+	client := newReplicaClient(store, "root", slog.New(slog.DiscardHandler))
+	client.spill = t.TempDir()
+	for _, size := range []int{100, maxBufferedLTX, maxBufferedLTX + 1, 3 * maxBufferedLTX} {
+		want := bytes.Repeat([]byte{byte(size)}, size)
+		key := litestream.LTXFilePath("root", 1, 2, 3)
+		if _, err := store.Put(t.Context(), key, bytes.NewReader(want), objstore.PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		rc, err := client.OpenLTXFile(t.Context(), 1, 2, 3, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store.mu.Lock()
+		open := store.open
+		store.mu.Unlock()
+		if open != 0 {
+			t.Errorf("an open file of %d bytes holds %d responses", size, open)
+		}
+		got, err := io.ReadAll(rc)
+		if err != nil || !bytes.Equal(got, want) {
+			t.Errorf("a file of %d bytes read back as %d bytes, %v", size, len(got), err)
+		}
+		if err := rc.Close(); err != nil {
+			t.Error(err)
+		}
+	}
+	if left, err := os.ReadDir(client.spill); err != nil || len(left) != 0 {
+		t.Errorf("files left on the local disk: %v, %v", left, err)
 	}
 }

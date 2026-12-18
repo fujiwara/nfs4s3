@@ -47,6 +47,9 @@ type replicaClient struct {
 	store  objstore.Store
 	root   string
 	logger *slog.Logger
+	// spill is a local directory for the files that are too large to be
+	// read into memory, or empty.
+	spill string
 
 	// What a pipeline needs, set by startPipeline.
 	pipeline atomic.Bool
@@ -222,6 +225,33 @@ func (c *replicaClient) waiting(key string) *upload {
 	return c.pending[key]
 }
 
+// maxBufferedLTX is the size up to which OpenLTXFile reads a file into
+// memory. A larger one goes to the local disk.
+const maxBufferedLTX = 1 << 20
+
+// spillToDisk copies a file to the local disk and returns it from there. The
+// local file has no name any more, so it goes when it is closed.
+func spillToDisk(dir, key string, rc io.ReadCloser) (io.ReadCloser, error) {
+	defer rc.Close()
+	f, err := os.CreateTemp(dir, "ltx-*")
+	if err != nil {
+		return nil, fmt.Errorf("sqlitestore: keep ltx file %s: %w", key, err)
+	}
+	if err := os.Remove(f.Name()); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("sqlitestore: keep ltx file %s: %w", key, err)
+	}
+	if _, err := io.Copy(f, rc); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("read ltx file %s: %w", key, err)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("sqlitestore: keep ltx file %s: %w", key, err)
+	}
+	return f, nil
+}
+
 func (c *replicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
 	key := litestream.LTXFilePath(c.root, level, minTXID, maxTXID)
 	if up := c.waiting(key); up != nil {
@@ -234,7 +264,24 @@ func (c *replicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, max
 	var rc io.ReadCloser
 	var err error
 	if offset == 0 && size <= 0 {
-		rc, _, err = c.store.Get(ctx, key)
+		var info objstore.ObjectInfo
+		rc, info, err = c.store.Get(ctx, key)
+		// A restore opens every file of its plan before it reads the
+		// first, and a commit is a file: after many commits that is a
+		// request held open for each of them, more than there are
+		// connections. So take the file in and let the request go.
+		switch {
+		case err != nil:
+		case info.Size <= maxBufferedLTX:
+			data, err := io.ReadAll(rc)
+			rc.Close()
+			if err != nil {
+				return nil, fmt.Errorf("read ltx file %s: %w", key, err)
+			}
+			return io.NopCloser(bytes.NewReader(data)), nil
+		case c.spill != "":
+			return spillToDisk(c.spill, key, rc)
+		}
 	} else {
 		if size <= 0 {
 			size = math.MaxInt64 - offset

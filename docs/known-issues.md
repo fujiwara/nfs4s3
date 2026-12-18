@@ -33,7 +33,7 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 - **A commit waits for S3 without limit.** While S3 cannot be reached, changes of metadata, and everything that needs the locks they hold, wait. That is intended (see [ADR 0007](ADR/0007-m5-data-path.md)). The metric `nfs4s3.meta.commit.pending` and `/healthz` report it; nothing else is done about it.
 - **With `--async`, an upload under way holds up the changes that arrive.** They are acknowledged before S3 has them, but they are applied by the loop that also starts the uploads, so with `--commit-pipeline 1` a change that arrives during an upload waits for it. See [ADR 0024](ADR/0024-async.md).
 - **`--async` has not run on a real S3.** The soak test with a real client has no check that fits it when the server is killed: it expects every acknowledged change to be there afterwards. `TestAsyncCrashes` checks what `--async` does promise, without a client.
-- **LTX files are buffered in memory** by the replica client before upload.
+- **LTX files are buffered in memory** by the replica client before upload, and when they are read: up to 1 MiB each in memory, larger ones in a file below `--dir`. A restore opens every file of its plan at once, so it needs room for all of them: a few times the size of the database on the disk at worst. See [ADR 0025](ADR/0025-restore-requests.md).
 - **The SlateDB store is not tested in CI** and may drift from the interface.
 
 ## Monitoring
