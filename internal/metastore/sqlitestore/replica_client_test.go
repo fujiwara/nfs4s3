@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -191,5 +192,68 @@ func TestGroupCommitWindow(t *testing.T) {
 	}
 	if puts := inject.Count(objstore.OpPut) - before; puts != 1 {
 		t.Errorf("%d commits took %d uploads, want 1", commits, puts)
+	}
+}
+
+// openBodies counts the responses of Get that have not been closed.
+type openBodies struct {
+	objstore.Store
+	mu        sync.Mutex
+	open, max int
+}
+
+type countedBody struct {
+	io.ReadCloser
+	once  sync.Once
+	count *openBodies
+}
+
+func (b *countedBody) Close() error {
+	b.once.Do(func() {
+		b.count.mu.Lock()
+		b.count.open--
+		b.count.mu.Unlock()
+	})
+	return b.ReadCloser.Close()
+}
+
+func (o *openBodies) Get(ctx context.Context, key string) (io.ReadCloser, objstore.ObjectInfo, error) {
+	rc, info, err := o.Store.Get(ctx, key)
+	if err != nil {
+		return nil, info, err
+	}
+	o.mu.Lock()
+	o.open++
+	o.max = max(o.max, o.open)
+	o.mu.Unlock()
+	return &countedBody{ReadCloser: rc, count: o}, info, nil
+}
+
+// TestRestoreAfterManyCommits checks that a restore does not hold a request
+// open for every commit since the last compaction. Litestream opens all files
+// of the plan before it reads any; with a thousand of them a server did not
+// come back.
+func TestRestoreAfterManyCommits(t *testing.T) {
+	store := &openBodies{Store: objstore.NewMemory()}
+	s := openStore(t, store, func(o *Options) {
+		// No compaction: every commit stays a file of its own.
+		o.Compaction.Intervals = []time.Duration{time.Hour}
+	})
+	const commits = 300
+	for i := range commits {
+		mustCommit(t, s, fmt.Sprintf("k/%03d", i))
+	}
+	store.mu.Lock()
+	store.max = 0
+	store.mu.Unlock()
+
+	next := openStore(t, store)
+	if v, err := next.Get(t.Context(), fmt.Appendf(nil, "k/%03d", commits-1)); err != nil || v == nil {
+		t.Fatalf("the last commit after the restore: %q, %v", v, err)
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if store.max > 32 {
+		t.Errorf("the restore of %d commits held %d responses open at a time", commits, store.max)
 	}
 }

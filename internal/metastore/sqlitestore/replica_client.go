@@ -222,6 +222,10 @@ func (c *replicaClient) waiting(key string) *upload {
 	return c.pending[key]
 }
 
+// maxBufferedLTX is the size up to which OpenLTXFile reads a file into memory
+// instead of handing out the response of the object store.
+const maxBufferedLTX = 1 << 20
+
 func (c *replicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
 	key := litestream.LTXFilePath(c.root, level, minTXID, maxTXID)
 	if up := c.waiting(key); up != nil {
@@ -234,7 +238,20 @@ func (c *replicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, max
 	var rc io.ReadCloser
 	var err error
 	if offset == 0 && size <= 0 {
-		rc, _, err = c.store.Get(ctx, key)
+		var info objstore.ObjectInfo
+		rc, info, err = c.store.Get(ctx, key)
+		if err == nil && info.Size <= maxBufferedLTX {
+			// A restore opens every file of its plan before it reads
+			// the first, and a commit is a small file: after many
+			// commits that is a request held open for each of them.
+			// Take such a file in and let the request go.
+			data, err := io.ReadAll(rc)
+			rc.Close()
+			if err != nil {
+				return nil, fmt.Errorf("read ltx file %s: %w", key, err)
+			}
+			return io.NopCloser(bytes.NewReader(data)), nil
+		}
 	} else {
 		if size <= 0 {
 			size = math.MaxInt64 - offset
