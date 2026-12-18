@@ -26,6 +26,9 @@ locals {
       ["p50", "histogram_quantile(0.5, sum by (op) (rate({\"nfs4s3.s3.request.duration\"}[1m])))"],
       ["p99", "histogram_quantile(0.99, sum by (op) (rate({\"nfs4s3.s3.request.duration\"}[1m])))"],
     ]],
+    ["S3 uploads and downloads by size, median", "s", [
+      ["", "histogram_quantile(0.5, sum by (op, size) (rate({\"nfs4s3.s3.request.duration\", size!=\"\"}[1m])))"],
+    ]],
     ["Metadata commits", "s", [
       ["p50", "histogram_quantile(0.5, sum(rate({\"nfs4s3.meta.commit.duration\"}[1m])))"],
       ["p99", "histogram_quantile(0.99, sum(rate({\"nfs4s3.meta.commit.duration\"}[1m])))"],
