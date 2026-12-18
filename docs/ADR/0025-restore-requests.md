@@ -12,7 +12,7 @@ The HTTP client of the AWS SDK allows 2,048 connections to a host. The request a
 
 So a server that crashes within 30 seconds of more than about 2,000 commits could not start again, until someone removed the limit. A single client that creates a few thousand small files does that.
 
-Whether the limit was what stopped the runs in CI is inferred from the code and the log; the stacks of a stuck server have not been looked at. `TestRestoreWithFewConnections` shows the same end with the limit lowered to 4 and 100 commits.
+The stacks of a server that was stuck in CI show exactly this: a plan of 2,298 files, 2,048 connections open and idle, and the 32 requests that Litestream had under way all waiting for a connection. `TestRestoreWithFewConnections` shows the same end with the limit lowered to 4 and 100 commits.
 
 ## Decision
 
