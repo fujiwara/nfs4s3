@@ -142,11 +142,18 @@ write)
             fio_job "rand-write-buffered.$r" rand-write-buffered.fio SIZE="${RAND_MB}M"
         done
     fi
+    echo "$SMALL_FILES" >"$out/small-files-count"
     for j in $SMALL_JOBS; do
         small_files "$j"
     done
+    # Where every file waits for S3 a large tree takes hours and says nothing
+    # that the small files did not say; TREE_WHERE_WAITS=no leaves it out.
     if [ "$can" = posix ] && [ -n "${TREE_URL:-}" ]; then
-        tree
+        if [ -n "${BENCH_WAITS:-}" ] && [ "${TREE_WHERE_WAITS:-yes}" = no ]; then
+            echo "--- tree skipped"
+        else
+            tree
+        fi
     fi
     ;;
 read)

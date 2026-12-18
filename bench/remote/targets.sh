@@ -8,20 +8,23 @@
 #   mount        how the client mounts it: nfs4, nfs3, 9p, efs, gp3, mountpoint
 #   mount_opts   options of that mount
 #   can          posix, or objects for what only creates and reads whole files
+#   waits        yes when every change waits for S3 before it is acknowledged
 target_config() {
     local nfs41=vers=4.1,hard,rsize=1048576,wsize=1048576
-    kind=none server_args='' mount='' mount_opts='' can=posix
+    kind=none server_args='' mount='' mount_opts='' can=posix waits=''
     case $1 in
     gp3) mount=gp3 ;;
-    nfs4s3) kind=nfs4s3 mount=nfs4 mount_opts=$nfs41 ;;
-    nfs4s3-nconnect4) kind=nfs4s3 mount=nfs4 mount_opts=$nfs41,nconnect=4 ;;
-    nfs4s3-readahead0) kind=nfs4s3 server_args='--read-ahead 0' mount=nfs4 mount_opts=$nfs41 ;;
-    nfs4s3-flush2) kind=nfs4s3 server_args='--flush-interval 2s' mount=nfs4 mount_opts=$nfs41 ;;
-    nfs4s3-flush10) kind=nfs4s3 server_args='--flush-interval 10s' mount=nfs4 mount_opts=$nfs41 ;;
-    nfs4s3-pipeline8) kind=nfs4s3 server_args='--commit-pipeline 8' mount=nfs4 mount_opts=$nfs41 ;;
-    nfs4s3-async-namespace) kind=nfs4s3 server_args='--async namespace' mount=nfs4 mount_opts=$nfs41 ;;
+    nfs4s3) kind=nfs4s3 mount=nfs4 mount_opts=$nfs41 waits=yes ;;
+    nfs4s3-nconnect4) kind=nfs4s3 mount=nfs4 mount_opts=$nfs41,nconnect=4 waits=yes ;;
+    nfs4s3-readahead0) kind=nfs4s3 server_args='--read-ahead 0' mount=nfs4 mount_opts=$nfs41 waits=yes ;;
+    nfs4s3-flush2) kind=nfs4s3 server_args='--flush-interval 2s' mount=nfs4 mount_opts=$nfs41 waits=yes ;;
+    nfs4s3-flush10) kind=nfs4s3 server_args='--flush-interval 10s' mount=nfs4 mount_opts=$nfs41 waits=yes ;;
+    nfs4s3-pipeline8) kind=nfs4s3 server_args='--commit-pipeline 8' mount=nfs4 mount_opts=$nfs41 waits=yes ;;
+    nfs4s3-async-namespace) kind=nfs4s3 server_args='--async namespace' mount=nfs4 mount_opts=$nfs41 waits=yes ;;
     nfs4s3-async-all) kind=nfs4s3 server_args='--async all' mount=nfs4 mount_opts=$nfs41 ;;
     zerofs-nfs) kind=zerofs mount=nfs3 mount_opts=async,nolock,rsize=1048576,wsize=1048576,tcp,port=2049,mountport=2049,hard ;;
+    # Every write waits for S3, which is what nfs4s3 promises by default.
+    zerofs-nfs-sync) kind=zerofs server_args=$'[lsm]\nsync_writes = true' mount=nfs3 mount_opts=async,nolock,rsize=1048576,wsize=1048576,tcp,port=2049,mountport=2049,hard waits=yes ;;
     zerofs-9p) kind=zerofs mount=9p mount_opts=trans=tcp,port=5564,version=9p2000.L,cache=mmap,access=user,msize=1048576 ;;
     efs) mount=efs mount_opts=$nfs41,noresvport ;;
     mountpoint) mount=mountpoint can=objects ;;

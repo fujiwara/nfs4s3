@@ -25,7 +25,7 @@ $ terraform -chdir=bench/terraform destroy
 
 The instances cost by the hour, so the first run is `smoke`: every target and every step of the full run, with files of 128 MiB, jobs of 5 seconds, 200 small files and one repetition. Its numbers mean little; it shows what fails before hours are paid for. A target that fails is reported at the end and the others still run.
 
-`run.sh` prints at its start how long the jobs with a fixed time take: 38 minutes per target in `full`, 5 hours for its eight targets. What is bounded by size comes on top and is not known before the first run; the source tree on `nfs4s3`, where every file is a commit or two, may well be the longest step. `smoke` says how long each target took, which is the base to estimate from.
+`run.sh` prints at its start how long the jobs with a fixed time take: 38 minutes per target in `full`, under 6 hours for its nine targets. What is bounded by size comes on top and is not known before the first run; the source tree on `nfs4s3`, where every file is a commit or two, may well be the longest step. `smoke` says how long each target took, which is the base to estimate from.
 
 `TARGETS="nfs4s3 zerofs-nfs" bench/run.sh smoke` runs only those targets, for example the ones that failed. To make a run longer, copy a profile and change it: `RUNTIME`, `SEQ_MB`, `SMALL_FILES` and `REPEAT` are what the time depends on, and `TARGETS` is the list of targets. `DRY_RUN=1 bench/run.sh smoke` prints what would run where, without AWS.
 
@@ -51,10 +51,20 @@ Mountpoint runs only what creates and reads whole files. On EFS the jobs are bou
 
 ## Which targets to compare
 
-The targets do not promise the same. `nfs4s3` answers when a change is in S3; ZeroFS answers before, and so does `nfs4s3-async-all` (`--async all`), which is there to be compared with ZeroFS. The local volume and EFS are durable when `fsync` returns, which is what `nfs4s3` without `--async` is to be compared with. The summary starts with a table of this.
+The targets do not promise the same, and the summary starts with a table of what each promises.
+
+| When a change is acknowledged it is | Targets |
+|---|---|
+| in S3, which keeps it in several zones | `nfs4s3`, `zerofs-nfs-sync` (ZeroFS with `sync_writes`) |
+| in EFS, in several zones | `efs` |
+| not yet in S3 | `nfs4s3-async-all`, `zerofs-nfs`, `zerofs-9p` |
+| on an EBS volume, in one zone | `gp3`, which is there as the upper bound |
+| in S3 once the file is closed | `mountpoint`, `mountpoint-cache` |
+
+Where every change waits for S3, the time is the round trips to S3 and more files say nothing new. Those targets leave out the source tree (`TREE_WHERE_WAITS=no`) and in `full` create 1,000 small files in place of 10,000 (`SMALL_FILES_WHERE_WAITS`); `zerofs-nfs-sync`, which wrote 8 MiB/s in `smoke`, also writes a smaller sequential file (`ZEROFS_SYNC_SEQ_MB`). The large tree runs where nothing waits, to see that it gets through.
 
 ## Tried
 
-Each of the eight targets has passed `smoke`, over three runs on the same instances on 2026-12-18 (Ubuntu 26.04.1, kernel 7.0.0-1021-aws, fio 3.41, ZeroFS 2.3.7, mount-s3 1.26.0). `full` and `variations` were not run yet.
+Each of the nine targets has passed `smoke`, over several runs on the same instances on 2026-12-18 (Ubuntu 26.04.1, kernel 7.0.0-1021-aws, fio 3.41, ZeroFS 2.3.7, mount-s3 1.26.0). `full` and `variations` were not run yet.
 
-In `smoke`, the source tree (that of fio) took 155 s to unpack on `nfs4s3` and 2.6 s with `--async all`. The tree of `full` has some fifty times the files.
+In `smoke`, the source tree (that of fio) took 155 s to unpack on `nfs4s3` and 2.6 s with `--async all`; 200 small files took 16 s to create on `nfs4s3` and 165 s on `zerofs-nfs-sync`.

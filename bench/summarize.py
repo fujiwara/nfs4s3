@@ -14,10 +14,16 @@ import sys
 
 def promise(target):
     """Where a change is when the target acknowledges it: fsync, namespace."""
-    if target in ("gp3", "efs"):
-        return "durable", "durable"
+    # S3 and a Regional EFS keep what they acknowledged in several zones, an
+    # EBS volume in one.
+    if target == "gp3":
+        return "on the volume, in one zone", "on the volume, in one zone"
+    if target == "efs":
+        return "in EFS, in several zones", "in EFS, in several zones"
     if target.startswith("mountpoint"):
         return "in S3 when the file is closed", "in S3"
+    if target == "zerofs-nfs-sync":
+        return "in S3", "in S3"
     if target.startswith("zerofs") or target == "nfs4s3-async-all":
         return "may not be in S3 yet", "may not be in S3 yet"
     if target == "nfs4s3-async-namespace":
@@ -75,7 +81,7 @@ def main():
     print()
 
     print("## What an acknowledged change means\n")
-    print("Targets are comparable only where this is the same.\n")
+    print("Targets are comparable only where this is the same. S3 keeps an object in several zones.\n")
     print("| Target | When fsync returns | When a create, remove or rename returns |")
     print("|---|---|---|")
     for target in targets:
@@ -115,6 +121,11 @@ def main():
         print("|---|" + "---:|" * len(targets))
         for step in timed:
             print(f"| {step} | " + " | ".join(timed[step].get(t, "") for t in targets) + " |")
+        counts = [(tsv(os.path.join(root, t, "client", "small-files-count")) or [[""]])[0][0] for t in targets]
+        if any(counts):
+            print("| number of small files | " + " | ".join(counts) + " |")
+            if len({c for c in counts if c}) > 1:
+                print("\nThe numbers of small files differ, so compare the time per file.")
 
     starts = [(t, row) for t in targets for row in tsv(os.path.join(root, t, "server", "startup.tsv"))]
     if starts:

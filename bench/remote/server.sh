@@ -81,6 +81,8 @@ addresses = ["0.0.0.0:5564"]
 
 [aws]
 default_region = "$REGION"
+
+$server_args
 TOML
         start=$(date +%s.%N)
         systemd-run --quiet --unit=$unit --collect -p TimeoutStopSec=600 -p LimitNOFILE=65536 \
