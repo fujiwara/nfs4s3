@@ -32,7 +32,7 @@ type CLI struct {
 	Region           string `help:"AWS region of the bucket. Default: from the AWS configuration." env:"NFS4S3_REGION"`
 	Endpoint         string `help:"Endpoint URL of an S3 compatible server." env:"NFS4S3_ENDPOINT"`
 	PathStyle        bool   `help:"Use path-style addressing, which most S3 compatible servers need." env:"NFS4S3_PATH_STYLE"`
-	S3MaxConnections int    `name:"s3-max-connections" help:"How many connections to S3 there may be at a time. Requests that find them all in use wait. 0 is the default of the AWS SDK, which is 2048." default:"2048" env:"NFS4S3_S3_MAX_CONNECTIONS"`
+	S3MaxConnections int    `name:"s3-max-connections" help:"How many connections to S3 there may be at a time. Requests that find them all in use wait. 0 is the default of the AWS SDK, which is 2048." default:"128" env:"NFS4S3_S3_MAX_CONNECTIONS"`
 	Dir              string `help:"Local directory for the working copy of the metadata. Its content is replaced at every start. Default: a directory per file system in the user's cache directory." env:"NFS4S3_DIR" type:"path"`
 	LogLevel         string `help:"Log level." default:"info" enum:"debug,info,warn,error" env:"NFS4S3_LOG_LEVEL"`
 	LogFormat        string `help:"Log format. Logs go to the standard error output." default:"json" enum:"json,text" env:"NFS4S3_LOG_FORMAT"`
