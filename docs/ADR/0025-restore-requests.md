@@ -20,10 +20,13 @@ The stacks of a server that was stuck in CI show exactly this: a plan of 2,298 f
 
 Reads of a part of a file, which Litestream does to resume a broken read, still hand out the response.
 
-**`--s3-max-connections` sets the limit**, 2,048 by default as before. It is safe to lower now, for a server that takes fewer connections: requests wait for their turn, and none holds a connection while it waits for another.
+**`--s3-max-connections` sets the limit, 128 by default.** The 2,048 of the SDK is more than many S3-compatible servers accept from one client, and a connection that is refused costs a retry where a request that waits for its turn costs nothing. It is safe to lower now: none holds a connection while it waits for another.
+
+128 leaves room for what runs at once by default and at its limits: the uploads of metadata (`--commit-pipeline`, 64 at most), the 32 requests of a restore, the uploads of file data, and the reads of clients. Reads beyond that wait.
 
 ## Consequences
 
 - A restore needs memory for the small files of its plan and disk for the large ones, where it needed connections. The large ones are the snapshot and what the compactions made of the changes since, so a few times the size of the database at worst.
 - The compaction of level 0 reads up to 128 files at a time through the same call, and now holds them in memory instead of connections.
+- Not measured: whether 128 holds back the reads of many clients at once. Nothing in the tests comes near it.
 - Not verified: the start of a server with a large database, where the large files matter, has not been timed.
