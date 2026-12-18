@@ -1,6 +1,7 @@
 """Summarizes the results of a pynfs run and compares them with the failures
 that are expected. Exits with 1 if a test fails that is not expected to, or
-if an expected failure passes."""
+if an expected failure passes. A test listed with a leading "?" may do
+either."""
 
 import json
 import sys
@@ -10,11 +11,13 @@ def main():
     results_path, expected_path = sys.argv[1], sys.argv[2]
     with open(results_path) as f:
         results = json.load(f)
-    expected = {}
+    expected, either = {}, set()
     with open(expected_path) as f:
         for line in f:
             line = line.split("#")[0].strip()
-            if line:
+            if line.startswith("?"):
+                either.add(line[1:].strip())
+            elif line:
                 expected[line] = True
 
     counts = {}
@@ -29,7 +32,11 @@ def main():
         else:
             status = "pass"
         counts[status] = counts.get(status, 0) + 1
-        if status == "fail" and code in expected:
+        if status == "fail" and code in either:
+            status = "fail, as they may"
+            counts["fail"] -= 1
+            counts[status] = counts.get(status, 0) + 1
+        elif status == "fail" and code in expected:
             status = "expected to fail"
             counts["fail"] -= 1
             counts[status] = counts.get(status, 0) + 1
