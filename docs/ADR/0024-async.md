@@ -54,4 +54,15 @@ Same set-up as above, one run each, the two async modes side by side on one mach
 - The comment on `vfs.FS` said that readers never see a state that could be lost. With `--async` they do.
 - Lazy commits are applied by the loop that also syncs, so with `--commit-pipeline 1` one that arrives during an upload waits for it: about one upload per interval.
 - Not done: a write delegation would let the Linux client close a file without waiting, which would give `namespace` most of the speed of `all` for creations without breaking `fsync`. It needs callbacks and recalls.
-- Not verified: neither mode has run on a real S3 or under the soak test with kills.
+- Not verified: neither mode has run on a real S3.
+
+## Soak
+
+Ten minutes each, with the faults of `make test-soak`:
+
+| Run | Result |
+| --- | --- |
+| `TestAsyncCrashes`: random changes and a crash after every 60, more than 300 crashes with `namespace` and 600 with `all` | consistent after every crash; with `namespace`, every file held what was committed |
+| Linux client, `all`, the server stopped with `SIGTERM` three times | all that the client wrote was there; no problems in the check |
+| Linux client, `namespace`, the server killed three times | passed, which says little: the test expects every acknowledged change to survive, and three kills did not happen to hit one that was waiting. No problems in the check |
+| Linux client, `none`, the server killed three times | passed, as before the change of the commit loop |
