@@ -23,8 +23,10 @@ jobs:
         id: go
 
       - name: Build & Test
+        # Tests talk to an S3 server in a container, which the cache of
+        # test results knows nothing about: always run them.
         run: |
-          go test -race ./...
+          go test -count=1 -race ./...
 
   tla:
     name: TLA+
