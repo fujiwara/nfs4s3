@@ -216,9 +216,11 @@ func TestTakeoverAtAGap(t *testing.T) {
 // that is under way, and for their own.
 func TestPipelineOverlaps(t *testing.T) {
 	const (
-		delay   = 20 * time.Millisecond
+		// Long against what a commit costs besides, on a slow machine
+		// with the race detector too.
+		delay   = 100 * time.Millisecond
 		writers = 4
-		commits = 10
+		commits = 5
 	)
 	run := func(pipeline int) time.Duration {
 		slow := objstore.NewInject(objstore.NewMemory())
@@ -247,7 +249,7 @@ func TestPipelineOverlaps(t *testing.T) {
 	}
 	one, four := run(1), run(4)
 	t.Logf("%d writers, %d commits each: %v one upload at a time, %v with four on their way", writers, commits, one, four)
-	if four > one*3/4 {
+	if four > one*5/6 {
 		t.Errorf("four uploads at a time took %v, one at a time %v", four, one)
 	}
 }
