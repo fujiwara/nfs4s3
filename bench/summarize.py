@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Turns the results of a run of bench/run.sh into tables.
+
+    summarize.py bench/results/<run>
+
+Of the repetitions of a job the median is shown, by throughput.
+"""
+import glob
+import json
+import os
+import statistics
+import sys
+
+
+def fio_result(path):
+    """The numbers of one fio run, or None when it wrote none."""
+    try:
+        with open(path) as f:
+            job = json.load(f)["jobs"][0]
+    except (OSError, ValueError, KeyError, IndexError):
+        return None
+    side = job["read"] if job["read"]["total_ios"] else job["write"]
+    if not side["total_ios"]:
+        return None
+    # With an fsync after every write, the fsync is what one waits for.
+    sync = job.get("sync", {})
+    lat = sync["lat_ns"] if sync.get("total_ios") else side["clat_ns"]
+    percentile = lat.get("percentile", {})
+    return {
+        "mib": side["bw_bytes"] / 2**20,
+        "iops": side["iops"],
+        "mean": lat["mean"] / 1e6,
+        "p50": percentile.get("50.000000", 0) / 1e6,
+        "p99": percentile.get("99.000000", 0) / 1e6,
+    }
+
+
+def median_run(runs):
+    runs = sorted(runs, key=lambda r: r["mib"])
+    return runs[(len(runs) - 1) // 2]
+
+
+def tsv(path):
+    try:
+        with open(path) as f:
+            return [line.rstrip("\n").split("\t") for line in f if line.strip()]
+    except OSError:
+        return []
+
+
+def main():
+    root = sys.argv[1]
+    targets = sorted(
+        d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d, "client")) or os.path.isdir(os.path.join(root, d, "server"))
+    )
+    print(f"# {os.path.basename(os.path.normpath(root))}\n")
+    for name in ("versions-server.txt", "versions-client.txt"):
+        for line in tsv(os.path.join(root, name)):
+            print(f"- {name[9:-4]} {line[0]}")
+    print()
+
+    jobs = {}
+    for target in targets:
+        for path in glob.glob(os.path.join(root, target, "client", "*.json")):
+            name = os.path.basename(path)[: -len(".json")]
+            if name.startswith("small-"):
+                continue
+            job = name.rsplit(".", 1)[0]
+            result = fio_result(path)
+            if result:
+                jobs.setdefault(job, {}).setdefault(target, []).append(result)
+    print("## fio\n")
+    print("| Job | Target | MiB/s | IOPS | mean ms | p50 ms | p99 ms | runs |")
+    print("|---|---|---:|---:|---:|---:|---:|---:|")
+    for job in sorted(jobs):
+        for target in targets:
+            runs = jobs[job].get(target)
+            if not runs:
+                continue
+            r = median_run(runs)
+            print(
+                f"| {job} | {target} | {r['mib']:.1f} | {r['iops']:.0f} | {r['mean']:.2f} | {r['p50']:.2f} | {r['p99']:.2f} | {len(runs)} |"
+            )
+
+    timed = {}
+    for target in targets:
+        for row in tsv(os.path.join(root, target, "client", "timed.tsv")):
+            timed.setdefault(row[0], {})[target] = row[1] if row[2] == "ok" else "failed"
+    if timed:
+        print("\n## Timed, in seconds\n")
+        print("| Step | " + " | ".join(targets) + " |")
+        print("|---|" + "---:|" * len(targets))
+        for step in timed:
+            print(f"| {step} | " + " | ".join(timed[step].get(t, "") for t in targets) + " |")
+
+    starts = [(t, row) for t in targets for row in tsv(os.path.join(root, t, "server", "startup.tsv"))]
+    if starts:
+        print("\n## Start of the server, in seconds\n")
+        print("| Target | When | Seconds |")
+        print("|---|---|---:|")
+        for target, row in starts:
+            print(f"| {target} | {row[0]} | {row[1]} |")
+
+    failures = [(t, row[0]) for t in targets for row in tsv(os.path.join(root, t, "client", "failed"))]
+    fsck = [(t, tsv(os.path.join(root, t, "server", "fsck.log"))) for t in targets]
+    print("\n## Checks\n")
+    for target, lines in fsck:
+        if lines:
+            print(f"- fsck of {target}: {lines[-1][0]}")
+    for target, what in failures:
+        print(f"- FAILED on {target}: {what}")
+    if not failures:
+        print("- no job failed")
+    spread = [
+        statistics.pstdev(r["mib"] for r in runs) / statistics.mean(r["mib"] for r in runs)
+        for by_target in jobs.values()
+        for runs in by_target.values()
+        if len(runs) > 1 and statistics.mean(r["mib"] for r in runs) > 0
+    ]
+    if spread:
+        print(f"- spread of the repetitions (standard deviation over mean of the throughput): median {statistics.median(spread):.1%}, largest {max(spread):.1%}")
+
+
+if __name__ == "__main__":
+    main()

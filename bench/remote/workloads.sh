@@ -1,0 +1,175 @@
+#!/bin/bash
+# Runs the workloads of one phase in a directory, as root.
+#
+#   workloads.sh write|read DIR OUT posix|objects
+#
+# "write" is everything that writes. "read" reads what "write" left, after
+# the server was started again with nothing kept: first cold, then warm.
+# "objects" leaves out what a target cannot do that only creates and reads
+# whole files (Mountpoint).
+#
+# The sizes come from the profile, in the environment. The output of fio goes
+# to OUT as JSON, one file per job and repetition; what is timed by hand goes
+# to OUT/timed.tsv. A job that fails is noted in OUT/failed and the rest runs.
+set -uo pipefail
+phase=$1 dir=$2 out=$3 can=$4
+jobs=$(dirname "$0")/../fio
+mkdir -p "$dir" "$out"
+# MAX_IOS bounds the jobs that otherwise run for RUNTIME by their number of
+# reads or writes, for a target that charges for each.
+: "${MAX_IOS:=0}"
+time_based=1
+if [ "$MAX_IOS" != 0 ]; then
+    # Nothing is measured during the ramp, and such a job may end in it.
+    time_based=0
+    RAMP=0
+fi
+
+drop_caches() {
+    sync
+    # BENCH_NO_DROP is for trying the script out where that is not allowed.
+    test -n "${BENCH_NO_DROP:-}" || echo 3 >/proc/sys/vm/drop_caches
+}
+
+failed() {
+    echo "$*" >>"$out/failed"
+    echo "FAILED: $*" >&2
+}
+
+# fio_job NAME JOBFILE [VAR=VALUE...] runs a job file once and keeps its
+# output as OUT/NAME.json.
+fio_job() {
+    local name=$1 file=$2
+    shift 2
+    echo "--- $name"
+    local start
+    start=$(date +%s)
+    if ! env BENCH_DIR="$dir" RUNTIME="$RUNTIME" RAMP="$RAMP" MAX_IOS="$MAX_IOS" TIME_BASED="$time_based" "$@" \
+        fio --output-format=json --output="$out/$name.json" "$jobs/$file" 2>"$out/$name.err"; then
+        failed "$name: $(tail -n 3 "$out/$name.err" | tr '\n' ' ')"
+    fi
+    test -s "$out/$name.err" || rm -f "$out/$name.err"
+    printf '%s\t%s\t%s\n' "$name" "$start" "$(date +%s)" >>"$out/timeline.tsv"
+}
+
+# timed NAME COMMAND... notes how long a command took.
+timed() {
+    local name=$1
+    shift
+    echo "--- $name"
+    local start end status=ok
+    start=$(date +%s.%N)
+    "$@" >"$out/$name.log" 2>&1 || status=failed
+    end=$(date +%s.%N)
+    test $status = ok || failed "$name: $(tail -n 3 "$out/$name.log" | tr '\n' ' ')"
+    test -s "$out/$name.log" || rm -f "$out/$name.log"
+    printf '%s\t%s\t%s\n' "$name" "$(echo "$end $start" | awk '{ printf "%.3f", $1 - $2 }')" "$status" >>"$out/timed.tsv"
+}
+
+# The files of the sequential write with J jobs are seq-jJ.0, seq-jJ.1, ...
+# A file of Mountpoint is not written twice, so there every repetition has
+# files of its own, and the first are the ones that are read.
+seq_tag() {
+    local j=$1 r=$2
+    if [ "$can" = objects ] && [ "$r" != 1 ]; then
+        echo "seq-j$j-r$r"
+    else
+        echo "seq-j$j"
+    fi
+}
+
+# small_files JOBS creates SMALL_FILES files in one directory per job, lists
+# them with their attributes for a client that knows none, and removes them.
+small_files() {
+    local j=$1 base=$dir/small-j$1 dirs=''
+    for n in $(seq 0 $((j - 1))); do
+        mkdir -p "$base/d$n"
+        dirs=${dirs:+$dirs:}$base/d$n
+    done
+    create() {
+        env BENCH_DIR="$dirs" NRFILES=$((SMALL_FILES / j)) JOBS="$j" fio --output-format=json --output="$out/small-j$j-create.json" "$jobs/small-files.fio" &&
+            { sync -f "$base" || test "$can" = objects; }
+    }
+    timed "small-j$j-create" create
+    drop_caches
+    timed "small-j$j-list" ls -lR "$base"
+    remove() {
+        rm -r "$base" && { sync -f "$dir" || test "$can" = objects; }
+    }
+    timed "small-j$j-remove" remove
+}
+
+# tree unpacks a source tree, has git look at all of it, and removes it.
+tree() {
+    local tarball=/var/tmp/bench-tree.tar
+    if [ ! -s "$tarball" ]; then
+        curl --fail --silent --show-error --location --output "$tarball" "$TREE_URL" || {
+            failed "tree: download of $TREE_URL"
+            return
+        }
+    fi
+    mkdir -p "$dir/tree"
+    timed tree-unpack tar -xf "$tarball" -C "$dir/tree"
+    add() {
+        git -C "$dir/tree" init -q && git -C "$dir/tree" add -A
+    }
+    timed tree-git-add add
+    drop_caches
+    timed tree-git-status git -C "$dir/tree" status
+    timed tree-remove rm -rf "$dir/tree"
+}
+
+case $phase in
+write)
+    for r in $(seq "$REPEAT"); do
+        for j in $SEQ_JOBS; do
+            fio_job "seq-write-j$j.$r" seq-write.fio SIZE=$((SEQ_MB / j))M JOBS="$j" TAG="$(seq_tag "$j" "$r")"
+        done
+    done
+    if [ "$can" = posix ]; then
+        for r in $(seq "$REPEAT"); do
+            for j in $FSYNC_JOBS; do
+                fio_job "rand-write-fsync-j$j.$r" rand-write-fsync.fio SIZE="${RAND_MB}M" JOBS="$j"
+            done
+            fio_job "rand-write-buffered.$r" rand-write-buffered.fio SIZE="${RAND_MB}M"
+        done
+    fi
+    for j in $SMALL_JOBS; do
+        small_files "$j"
+    done
+    if [ "$can" = posix ] && [ -n "${TREE_URL:-}" ]; then
+        tree
+    fi
+    ;;
+read)
+    # Random reads first: the sequential read leaves the whole file in the
+    # caches of the server.
+    for state in cold warm; do
+        for r in $(seq "$REPEAT"); do
+            for bs in $RAND_BS; do
+                for depth in $RAND_DEPTHS; do
+                    drop_caches
+                    fio_job "rand-read-$bs-qd$depth-$state.$r" rand-read.fio BS="$bs" DEPTH="$depth" FILE=seq-j1.0 SIZE="${SEQ_MB}M"
+                done
+            done
+        done
+        if [ "$state" = cold ]; then
+            # The first pass is the cold one; those after it are warm on
+            # the server, and the client has dropped what it kept.
+            for r in $(seq $((REPEAT + 1))); do
+                for j in $SEQ_JOBS; do
+                    drop_caches
+                    name=seq-read-j$j-warm.$((r - 1))
+                    test "$r" != 1 || name=seq-read-j$j-cold.1
+                    fio_job "$name" seq-read.fio SIZE=$((SEQ_MB / j))M JOBS="$j" TAG="seq-j$j"
+                done
+            done
+        fi
+    done
+    ;;
+*)
+    echo "usage: $0 write|read DIR OUT posix|objects" >&2
+    exit 2
+    ;;
+esac
+! test -e "$out/failed"

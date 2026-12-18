@@ -1,0 +1,11 @@
+# Sequential read of the files of seq-write.fio.
+[global]
+directory=${BENCH_DIR}
+group_reporting
+
+[seq-read]
+rw=read
+bs=1M
+size=${SIZE}
+numjobs=${JOBS}
+filename_format=${TAG}.$jobnum

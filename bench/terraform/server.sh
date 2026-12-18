@@ -3,6 +3,9 @@
 # a collector takes the metrics. Terraform fills in the values in braces.
 set -euo pipefail
 
+# A run that was forgotten does not cost for ever.
+shutdown -h +${max_minutes}
+
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y curl sysstat unzip

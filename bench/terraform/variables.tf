@@ -32,7 +32,7 @@ variable "client_instance_type" {
 }
 
 variable "ami_id" {
-  description = "AMI of both instances (arm64). Empty takes the current Ubuntu 24.04; the one that was used is an output, to pin a repetition to it."
+  description = "AMI of both instances (arm64). Empty takes the current Ubuntu 26.04; the one that was used is an output, to pin a repetition to it."
   type        = string
   default     = ""
 }
@@ -59,4 +59,10 @@ variable "prefixes" {
   description = "Prefixes in the bucket that get request metrics of their own, one per target that stores in S3."
   type        = list(string)
   default     = ["nfs4s3", "zerofs", "mountpoint"]
+}
+
+variable "max_hours" {
+  description = "Hours after their first boot at which the instances shut themselves down, so that a run that was forgotten stops costing. The volumes, the bucket and EFS stay until terraform destroy."
+  type        = number
+  default     = 12
 }

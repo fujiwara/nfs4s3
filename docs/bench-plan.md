@@ -21,8 +21,8 @@ There are no targets to meet. The result is a table of baselines and a list of w
 | | |
 |---|---|
 | Region | ap-northeast-1, one availability zone |
-| Server | `m7gd.xlarge` (4 vCPU, 16 GiB, local NVMe for `--dir`), Ubuntu 24.04 |
-| Client | `c7g.xlarge` (4 vCPU, 8 GiB), Ubuntu 24.04, kernel 6.8 as in the client tests |
+| Server | `m7gd.xlarge` (4 vCPU, 16 GiB, local NVMe for `--dir`), Ubuntu 26.04 |
+| Client | `c7g.xlarge` (4 vCPU, 8 GiB), Ubuntu 26.04 with the kernel it comes with, which is newer than the 6.8 of the client tests; the release is recorded with the results |
 | Network | a VPC of its own with one public subnet; a gateway endpoint for S3; no NAT gateway, no inbound rule from outside |
 | Bucket | a bucket of its own (objects expire after a day), a new `--fs-id` per configuration |
 | Access | Systems Manager sessions, no inbound SSH; an instance profile that can reach the one bucket |
@@ -39,7 +39,7 @@ $ terraform apply     # outputs the bucket, the instance ids, the addresses to m
 $ terraform destroy   # the bucket is emptied and removed with the rest
 ```
 
-The state stays local and is not committed. The AMI is the current Ubuntu 24.04 unless `ami_id` is set; the one that was used is an output and is recorded with the results. `enable_efs=false` leaves EFS out.
+The state stays local and is not committed. The AMI is the current Ubuntu 26.04 unless `ami_id` is set; the one that was used is an output and is recorded with the results. `enable_efs=false` leaves EFS out. The instances shut themselves down after `max_hours` (12), so that a run that was forgotten stops costing.
 
 ### Metrics
 
@@ -55,7 +55,7 @@ To be found out in the run, because the documentation does not say: whether the 
 
 ## Workloads
 
-All with fio 3.36 on the mount, 60 seconds each after 10 seconds of ramp-up, three runs, the median reported. "Cold" means a server that was started with an empty `--dir` and a client whose caches were dropped.
+All with the fio of the release (3.41 in Ubuntu 26.04) on the mount, 60 seconds each after 10 seconds of ramp-up, three runs, the median reported. "Cold" means a server that was started with an empty `--dir` and a client whose caches were dropped.
 
 | # | Workload | fio | Varied |
 |---|---|---|---|
@@ -64,13 +64,13 @@ All with fio 3.36 on the mount, 60 seconds each after 10 seconds of ramp-up, thr
 | 3 | Random read, cold and warm | 4 KiB and 64 KiB, `direct=1`, `libaio` | queue depth 1 and 16 |
 | 4 | Random write, synchronous | 4 KiB, `fsync=1` | 1 and 16 jobs (group commit) |
 | 5 | Random write, buffered | 4 KiB, `fsync` at the end | `--flush-interval` 2 s and 10 s |
-| 6 | Small files | `filecreate`, `filestat`, `filedelete` engines: 10,000 files of 4 KiB in 10 directories | 1 and 8 jobs |
-| 7 | A real tree | unpack a Linux source tarball, `git status`, remove it | once |
-| 8 | Start-up | time from start to serving, after 6 and after 7 without removal | once each |
+| 6 | Small files | 10,000 files of 4 KiB, each written whole and synced at the end, one directory per job; then listed with their attributes, then removed. Each step is timed | 1 and 8 jobs |
+| 7 | A real tree | unpack a Linux source tarball, `git add` all of it, `git status`, remove it; each step is timed | once |
+| 8 | Start-up | time from start to serving with empty local directories, after the workloads that write | once per target |
 
 ## Compared with
 
-The same client runs the workloads 1 to 7 against four other targets (Mountpoint only those it can do, see below). Each runs alone; the client is restarted between targets.
+The same client runs the workloads 1 to 7 against four other targets (Mountpoint only those it can do, see below). Each runs alone; between targets the client unmounts and drops its caches.
 
 | Target | Set up as | Mounted with |
 |---|---|---|
@@ -145,14 +145,16 @@ Answered without EC2, see [ADR 0021](ADR/0021-write-latency.md): they were synch
 
 ## Procedure
 
-1. `terraform apply` in `bench/terraform`.
-2. Build `nfs4s3` for linux/arm64 locally, and copy it and the fio job files (to be written, under `bench/`) to the instances by way of the bucket. Install the release of ZeroFS for arm64 on the server and on the client.
-3. For each workload: `mkfs` with a new `--fs-id`, start the server, mount, run, collect the fio output and the metrics file, unmount, stop.
-4. `fsck --verify-data` after the workloads that write, as in the client tests.
-5. The same workloads on the gp3 volume, on ZeroFS (over NFS, then over 9P), on EFS, and those that Mountpoint can do on Mountpoint.
-6. Copy the results back by way of the bucket, then `terraform destroy`.
+[`bench/run.sh`](../bench/run.sh) does it, see [`bench/README.md`](../bench/README.md):
 
-About six and a half hours, most of it unattended: three for `nfs4s3` with its variations, two for ZeroFS, one for EFS and gp3, half an hour for Mountpoint.
+1. `terraform apply` in `bench/terraform`.
+2. `bench/run.sh smoke`: every target and every step at a small size, about half an hour, to find what fails before the hours of the full run are paid for.
+3. `bench/run.sh full`. It builds `nfs4s3` for linux/arm64 and copies it and the job files to the instances by way of the bucket, installs ZeroFS on the server and Mountpoint on the client, and then for each target: a new file system, the workloads that write, a start of the server with nothing kept locally (workload 8), the workloads that read, cold and then warm, and `fsck --verify-data` as in the client tests. The results come back by way of the bucket.
+4. `terraform destroy`.
+
+The variations that are settings of the server or of the mount (`--read-ahead`, `--flush-interval`, `--commit-pipeline`, `--async`, `nconnect`) are targets of their own, in a profile of their own (`bench/run.sh variations`), so each runs all workloads, not only the one it was meant for. That is simpler and costs time.
+
+The six and a half hours that this plan first named were too few. The jobs that run for a fixed time alone are 38 minutes per target: 33 jobs of 70 seconds, most of them the random reads, cold and warm, in four variations and three repetitions. That is four and a half hours for the seven targets of `full`, and as much again for the seven variations. What is bounded by size comes on top and is not known before a run: the sequential jobs, the small files, and the source tree, which on `nfs4s3` without `--async` is tens of thousands of commits. The `smoke` run gives the first numbers to estimate it from, and the cost below, which assumes 8 hours of instances, is to be read with that in mind: an hour of both instances is $0.46.
 
 ## Cost
 
@@ -184,7 +186,7 @@ The amounts are the estimates, not the prices: the requests of `nfs4s3` come fro
 ## Needed before it can run
 
 - The go-ahead to run `terraform apply` with the profile that was set up for the test on S3, or a profile for it. It creates a VPC, two EC2 instances, a bucket, an EFS file system and an IAM role, and the server sends metrics to CloudWatch.
-- The fio job files and the script that runs them on each target.
+- A `smoke` run that gets through: the scripts were tried locally only as far as that goes without the instances.
 
 ## Not in this plan
 

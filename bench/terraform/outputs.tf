@@ -28,3 +28,7 @@ output "efs_dns_name" {
   description = "What the client mounts EFS from."
   value       = var.enable_efs ? aws_efs_file_system.this[0].dns_name : null
 }
+
+output "region" {
+  value = var.region
+}
