@@ -270,3 +270,52 @@ func TestPipelineOverlaps(t *testing.T) {
 		t.Errorf("with a pipeline of four no two uploads were under way together")
 	}
 }
+
+// TestPendingSinceWhileTheNextGroupUploads checks what the store reports
+// while one group is answered and the next is on its way: the health check
+// reads it to tell whether commits are stuck. See tla/Pending.tla, whose
+// configuration Pending.before.fails.cfg is the store that failed here.
+func TestPendingSinceWhileTheNextGroupUploads(t *testing.T) {
+	for _, pipeline := range []int{1, 4} {
+		t.Run(fmt.Sprint("pipeline ", pipeline), func(t *testing.T) {
+			gated := &gateStore{Store: objstore.NewMemory()}
+			s := openStore(t, gated, withPipeline(pipeline))
+			if since := s.Stats().PendingSince; !since.IsZero() {
+				t.Fatalf("pending since %v with no commit", since)
+			}
+			gated.hold()
+			first := commitAsync(t, s, "first")
+			gated.waitGates(t, 1)
+			began := time.Now()
+			second := commitAsync(t, s, "second")
+			if pipeline > 1 {
+				gated.waitGates(t, 2)
+			}
+			if since := s.Stats().PendingSince; since.IsZero() || since.After(began) {
+				t.Errorf("pending since %v while the first commit, begun before %v, waits", since, began)
+			}
+
+			gated.waitGates(t, 1)[0].pass <- nil
+			if err := <-first; err != nil {
+				t.Fatal(err)
+			}
+			// The first commit is answered and the second still waits.
+			gates := gated.waitGates(t, 2)
+			since := s.Stats().PendingSince
+			if since.IsZero() {
+				t.Error("nothing is pending while the second commit waits for its upload")
+			}
+			if pipeline > 1 && since.Before(began) {
+				t.Errorf("pending since %v, when the first commit began: the second began after %v", since, began)
+			}
+
+			gates[1].pass <- nil
+			if err := <-second; err != nil {
+				t.Fatal(err)
+			}
+			if since := s.Stats().PendingSince; !since.IsZero() {
+				t.Errorf("pending since %v after all commits were answered", since)
+			}
+		})
+	}
+}
