@@ -2,9 +2,12 @@
 # One phase of one target, as root on the client: mount, run the workloads,
 # unmount, upload what they wrote down.
 #
-#   client.sh TARGET write|read
+#   client.sh TARGET PHASE [last]
+#
+# PHASE is one of workloads.sh. With "last", what the target left on a file
+# system that outlives the run is removed.
 set -uo pipefail
-target=$1 phase=$2
+target=$1 phase=$2 last=${3:-}
 cd "$(dirname "$0")/.." || exit 2
 set -a
 . ./env
@@ -43,7 +46,7 @@ efs)
 mountpoint)
     args=(--region "$REGION" --prefix "mountpoint/$RUN_ID-$target/" --allow-delete)
     if [ "$mount_opts" = cache ]; then
-        # A read phase starts with nothing in the cache.
+        # Every phase starts with nothing in the cache.
         rm -rf $cache
         mkdir -p $cache
         args+=(--cache $cache)
@@ -73,11 +76,11 @@ if [ "${mounted-yes}" = yes ]; then
     nfs4 | nfs3 | efs) cp /proc/self/mountstats "$out/mountstats-$phase.txt" ;;
     esac
     # What the comparison left on a file system that is kept is removed.
-    if [ "$phase" = read ] && [ "$mount" = efs ]; then
+    if [ -n "$last" ] && [ "$mount" = efs ]; then
         rm -rf "$dir"
     fi
     umount $mnt || status=1
-elif [ "$phase" = read ]; then
+elif [ -n "$last" ]; then
     rm -rf "$dir"
 fi
 aws s3 sync --only-show-errors "$out" "s3://$BUCKET/results/$RUN_ID/$target/client/"

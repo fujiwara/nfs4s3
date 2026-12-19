@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -214,20 +215,32 @@ func TestTakeoverAtAGap(t *testing.T) {
 // TestPipelineOverlaps checks that the uploads do overlap. Writers that each
 // wait for their commit before the next otherwise wait twice: for the upload
 // that is under way, and for their own.
+//
+// It counts the uploads that are under way together, and does not compare
+// times: on a slow machine what a commit costs besides the upload hides the
+// gain.
 func TestPipelineOverlaps(t *testing.T) {
 	const (
-		// Long against what a commit costs besides, on a slow machine
-		// with the race detector too.
 		delay   = 100 * time.Millisecond
 		writers = 4
 		commits = 5
 	)
-	run := func(pipeline int) time.Duration {
+	run := func(pipeline int) (together int64, took time.Duration) {
 		slow := objstore.NewInject(objstore.NewMemory())
 		s := openStore(t, slow, withPipeline(pipeline))
+		var underWay, most atomic.Int64
 		slow.SetHook(func(op objstore.Op, key string) error {
-			if op == objstore.OpPut {
+			// The uploads of the commits; a compaction uploads too.
+			if op == objstore.OpPut && strings.Contains(key, "/ltx/0/") {
+				n := underWay.Add(1)
+				for {
+					m := most.Load()
+					if n <= m || most.CompareAndSwap(m, n) {
+						break
+					}
+				}
 				time.Sleep(delay)
+				underWay.Add(-1)
 			}
 			return nil
 		})
@@ -245,11 +258,64 @@ func TestPipelineOverlaps(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		return time.Since(start)
+		return most.Load(), time.Since(start)
 	}
-	one, four := run(1), run(4)
-	t.Logf("%d writers, %d commits each: %v one upload at a time, %v with four on their way", writers, commits, one, four)
-	if four > one*5/6 {
-		t.Errorf("four uploads at a time took %v, one at a time %v", four, one)
+	one, oneTook := run(1)
+	four, fourTook := run(4)
+	t.Logf("%d writers, %d commits each: %v one upload at a time, %v with four on their way", writers, commits, oneTook, fourTook)
+	if one != 1 {
+		t.Errorf("without a pipeline %d uploads were under way together", one)
+	}
+	if four < 2 {
+		t.Errorf("with a pipeline of four no two uploads were under way together")
+	}
+}
+
+// TestPendingSinceWhileTheNextGroupUploads checks what the store reports
+// while one group is answered and the next is on its way: the health check
+// reads it to tell whether commits are stuck. See tla/Pending.tla, whose
+// configuration Pending.before.fails.cfg is the store that failed here.
+func TestPendingSinceWhileTheNextGroupUploads(t *testing.T) {
+	for _, pipeline := range []int{1, 4} {
+		t.Run(fmt.Sprint("pipeline ", pipeline), func(t *testing.T) {
+			gated := &gateStore{Store: objstore.NewMemory()}
+			s := openStore(t, gated, withPipeline(pipeline))
+			if since := s.Stats().PendingSince; !since.IsZero() {
+				t.Fatalf("pending since %v with no commit", since)
+			}
+			gated.hold()
+			first := commitAsync(t, s, "first")
+			gated.waitGates(t, 1)
+			began := time.Now()
+			second := commitAsync(t, s, "second")
+			if pipeline > 1 {
+				gated.waitGates(t, 2)
+			}
+			if since := s.Stats().PendingSince; since.IsZero() || since.After(began) {
+				t.Errorf("pending since %v while the first commit, begun before %v, waits", since, began)
+			}
+
+			gated.waitGates(t, 1)[0].pass <- nil
+			if err := <-first; err != nil {
+				t.Fatal(err)
+			}
+			// The first commit is answered and the second still waits.
+			gates := gated.waitGates(t, 2)
+			since := s.Stats().PendingSince
+			if since.IsZero() {
+				t.Error("nothing is pending while the second commit waits for its upload")
+			}
+			if pipeline > 1 && since.Before(began) {
+				t.Errorf("pending since %v, when the first commit began: the second began after %v", since, began)
+			}
+
+			gates[1].pass <- nil
+			if err := <-second; err != nil {
+				t.Fatal(err)
+			}
+			if since := s.Stats().PendingSince; !since.IsZero() {
+				t.Errorf("pending since %v after all commits were answered", since)
+			}
+		})
 	}
 }

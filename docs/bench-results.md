@@ -84,7 +84,7 @@ The table above says "from S3" and not "cold" or "warm", because for `nfs4s3` th
 - The random reads run before the sequential ones on the file of the one-job read, and in their first repetition they fetched all of it (13,716 ranges of 1 MiB for a file of 8 GiB). So `seq-read-j1-cold`, 589 MiB/s, read from the cache.
 - The files of the one-job and of the four-job read are 16 GiB together and the cache is 11. Each "warm" read found its file evicted by the other. So `seq-read-j1-warm`, 78 MiB/s, and both four-job reads, about 200 MiB/s, read from S3.
 
-The order of the jobs and the size of the cache have to change before cold and warm mean the same on every target.
+This is changed since: every read phase starts on a server that has kept nothing, the cold random read is one job, and the warm ones follow a read of the whole file (`bench/README.md`). The numbers of this run are from before that.
 
 ### The requests to S3, as `nfs4s3` saw them
 
@@ -156,7 +156,6 @@ With one job there is little to gain: a commit takes 39 ms, of which 35 are the 
 
 ### For the next run
 
-- Fix the order of the read jobs and the cache size, so that cold and warm are what they say.
 - Run `variations`, and `gp3` again for its tree.
 - Credentials that outlast the run; the limit of the instances counted from the start of the run; an estimate that includes what is bounded by size.
 - A collector on the client: what the NFS client waited for is only in the `mountstats` saved at the end of a phase.
