@@ -1239,3 +1239,21 @@ func (e *testEnv) waitMoves() {
 		}
 	}
 }
+
+// TestNoBackgroundWorkAfterClose checks that nothing joins the work that
+// Close waits for once it has begun: operations of clients, which start
+// read-ahead and the move of inline data, can still be running then.
+func TestNoBackgroundWorkAfterClose(t *testing.T) {
+	env := newEnv(t)
+	ran := make(chan struct{}, 2)
+	if !env.fs.spawn(func() { ran <- struct{}{} }) {
+		t.Fatal("background work did not start on an open file system")
+	}
+	<-ran
+	if err := env.fs.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if env.fs.spawn(func() { ran <- struct{}{} }) {
+		t.Error("background work started after Close")
+	}
+}

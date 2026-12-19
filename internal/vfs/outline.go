@@ -84,7 +84,7 @@ func (fs *FS) noteInline(ino uint64, added []*extent) {
 	}
 	ranges := mergeRanges(st.ranges)
 	st.bytes, st.ranges, st.moving = 0, nil, true
-	fs.wg.Go(func() {
+	started := fs.spawn(func() {
 		defer func() { <-fs.outlineSlots }()
 		err := fs.outline(fs.bg, ino, ranges)
 		fs.inlMu.Lock()
@@ -100,6 +100,9 @@ func (fs *FS) noteInline(ino uint64, added []*extent) {
 			fs.opts.Logger.Warn("failed to move inline data to a segment", "inode", ino, "error", err)
 		}
 	})
+	if !started {
+		<-fs.outlineSlots
+	}
 }
 
 // mergeRanges sorts ranges and joins those that touch or overlap.

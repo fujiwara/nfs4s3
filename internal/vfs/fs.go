@@ -324,6 +324,24 @@ type FS struct {
 	bg   context.Context
 	stop func()
 	wg   sync.WaitGroup
+	// bgMu guards bgClosed: whether Close has begun, after which no
+	// background work may start.
+	bgMu     sync.Mutex
+	bgClosed bool
+}
+
+// spawn starts background work that Close waits for, and reports whether it
+// did: not once Close has begun, which may already be waiting. Operations
+// of clients can still run then, and a WaitGroup must not gain work while
+// it is waited for at zero.
+func (fs *FS) spawn(work func()) bool {
+	fs.bgMu.Lock()
+	defer fs.bgMu.Unlock()
+	if fs.bgClosed {
+		return false
+	}
+	fs.wg.Go(work)
+	return true
 }
 
 // Open opens the file system that Mkfs created in the metadata store.
@@ -386,6 +404,9 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 // Close flushes the buffered writes and stops the background work. It does
 // not close the stores or the cache.
 func (fs *FS) Close(ctx context.Context) error {
+	fs.bgMu.Lock()
+	fs.bgClosed = true
+	fs.bgMu.Unlock()
 	fs.stop()
 	fs.wg.Wait()
 	err := fs.Sync(ctx)

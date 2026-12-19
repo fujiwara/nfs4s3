@@ -63,7 +63,7 @@ func (fs *FS) noteRead(ino, offset, end, size uint64) {
 	}
 	st.ahead = to
 	fs.raMu.Unlock()
-	fs.wg.Go(func() {
+	started := fs.spawn(func() {
 		defer func() { <-fs.raSlots }()
 		reached := fs.readAhead(fs.bg, ino, from, to)
 		if reached >= to {
@@ -77,6 +77,9 @@ func (fs *FS) noteRead(ino, offset, end, size uint64) {
 		}
 		fs.raMu.Unlock()
 	})
+	if !started {
+		<-fs.raSlots
+	}
 }
 
 // readAhead has the cache load the segments behind [from, to) of a file,
