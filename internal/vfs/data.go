@@ -548,6 +548,23 @@ func (fs *FS) flush(ctx context.Context, ino uint64, chunks []chunk, pending pen
 		})
 	}
 
+	done, applied, err := fs.commitFlush(ctx, commitCtx, ino, cuts, added, segTotal, pending)
+	if applied {
+		// The change is in the metadata store and will reach S3 in its
+		// turn. Wait for that without the lock of the inode: readers
+		// see buffered writes anyway, and writers need not wait for S3
+		// behind a flush.
+		if err := fs.persisted(commitCtx); err != nil {
+			return false, err
+		}
+	}
+	return done, err
+}
+
+// commitFlush commits what a flush changes in the metadata, under the lock
+// of the inode. With AsyncAll it returns when the change is applied and says
+// so; the caller waits for S3.
+func (fs *FS) commitFlush(ctx, commitCtx context.Context, ino uint64, cuts []byteRange, added []*extent, segTotal map[segment.ID]uint64, pending pendingAttr) (done, applied bool, err error) {
 	defer fs.lock(ino)()
 	var b metastore.Batch
 	now := fs.now()
@@ -569,18 +586,17 @@ func (fs *FS) flush(ctx context.Context, ino uint64, chunks []chunk, pending pen
 		for id, bytes := range segmentBytes(added) {
 			b.Put(segmentFreeKey(id, freeID), encodeSegmentFree(bytes))
 		}
-		return true, errors.Join(err, fs.meta.Commit(commitCtx, &b))
+		return true, false, errors.Join(err, fs.meta.Commit(commitCtx, &b))
 	}
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	lo, hi := cuts[0].Start, cuts[len(cuts)-1].End
-	old, err := fs.extentsFrom(ctx, ino, lo, hi)
+	old, err := fs.extentsUnder(ctx, ino, cuts)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
 	fs.replaceExtents(&b, ino, old, cutExtents(old, cuts), added...)
-	n.Size = max(n.Size, hi)
+	n.Size = max(n.Size, cuts[len(cuts)-1].End)
 	// The times and the change attribute are those of the write, which
 	// clients have already been shown.
 	n.Ctime = max(n.Ctime, pending.wtime)
@@ -592,10 +608,16 @@ func (fs *FS) flush(ctx context.Context, ino uint64, chunks []chunk, pending pen
 		n.Mode = clearSetID(n.Mode)
 	}
 	putInode(&b, n)
-	if err := fs.meta.Commit(commitCtx, &b); err != nil {
-		return false, err
+	if fs.opts.Async == AsyncAll {
+		if err := fs.lazy.CommitLazy(commitCtx, &b); err != nil {
+			return false, false, err
+		}
+		return true, true, nil
 	}
-	return true, nil
+	if err := fs.meta.Commit(commitCtx, &b); err != nil {
+		return false, false, err
+	}
+	return true, false, nil
 }
 
 // Sync persists the buffered writes of all files.

@@ -188,6 +188,59 @@ func TestAsyncAll(t *testing.T) {
 	env.checkInvariants()
 }
 
+// TestAsyncAllFlushDoesNotHoldWriters checks that with AsyncAll a write to a
+// file does not wait for S3 behind the background flush of that file.
+func TestAsyncAllFlushDoesNotHoldWriters(t *testing.T) {
+	env := newAsyncEnv(t, AsyncAll)
+	ctx := t.Context()
+	f := env.create(alice, RootIno, "f", 0o644)
+	if err := env.fs.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.fs.Write(ctx, alice, f.Ino, 0, pattern(10000, 1), true); err != nil {
+		t.Fatal(err)
+	}
+	// The data of the flush reaches S3, its metadata does not yet.
+	waiting, release := make(chan struct{}, 1), make(chan struct{})
+	env.objs.SetHook(func(op objstore.Op, key string) error {
+		if op == objstore.OpPut && strings.HasPrefix(key, "fs-test/meta/") {
+			select {
+			case waiting <- struct{}{}:
+			default:
+			}
+			<-release
+		}
+		return nil
+	})
+	flushed := make(chan error, 1)
+	go func() { flushed <- env.fs.Sync(ctx) }()
+	<-waiting
+	written := make(chan error, 1)
+	go func() {
+		written <- env.fs.Write(ctx, alice, f.Ino, 5000, pattern(10000, 2), true)
+	}()
+	select {
+	case err := <-written:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("a write waits for the flush that waits for S3")
+	}
+	select {
+	case err := <-flushed:
+		t.Fatalf("the flush returned before its metadata was in S3: %v", err)
+	default:
+	}
+	close(release)
+	if err := <-flushed; err != nil {
+		t.Fatal(err)
+	}
+	want := append(pattern(5000, 1)[:5000:5000], pattern(10000, 2)...)
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	env.checkInvariants()
+}
+
 // TestAsyncCloseLosesNothing checks that a file system that is closed has
 // uploaded everything.
 func TestAsyncCloseLosesNothing(t *testing.T) {

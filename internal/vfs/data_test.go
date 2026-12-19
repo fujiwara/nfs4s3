@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/fujiwara/nfs4s3/internal/blockcache"
+	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/objstore"
 )
 
@@ -1000,4 +1002,63 @@ func TestReadDuringTruncate(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
+}
+
+// TestFlushTouchesOnlyWhatItCuts checks that a flush of small writes to a
+// large file reads and rewrites only the extents under the writes: with
+// random writes, what a flush costs must not grow with the file.
+func TestFlushTouchesOnlyWhatItCuts(t *testing.T) {
+	const piece = 1 << 20
+	env := newEnv(t)
+	ctx := t.Context()
+	f := env.create(alice, RootIno, "f", 0o644)
+	want := pattern(16*piece, 3)
+	for i := range 16 {
+		env.write(alice, f.Ino, uint64(i*piece), want[i*piece:(i+1)*piece])
+		env.commit(f.Ino)
+	}
+	offsets := func(extents []*extent) []uint64 {
+		var out []uint64
+		for _, e := range extents {
+			out = append(out, e.Offset/piece)
+		}
+		return out
+	}
+	// Two writes close to each other and one far away: the extents
+	// between the far ones are not even read.
+	cuts := []byteRange{{1*piece + 5, 1*piece + 10}, {3*piece + 5, 3*piece + 10}, {12*piece - 1, 12*piece + 1}}
+	old, err := env.fs.extentsUnder(ctx, f.Ino, cuts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := offsets(old); !slices.Equal(got, []uint64{1, 2, 3, 11, 12}) {
+		t.Errorf("extents read for the cuts: %v, want 1 2 3 11 12", got)
+	}
+	// The extent between the two close writes is read but not written.
+	var b metastore.Batch
+	env.fs.replaceExtents(&b, f.Ino, old, cutExtents(old, cuts))
+	for _, op := range b.Ops() {
+		if bytes.Equal(op.Key, extentKey(f.Ino, 2*piece)) {
+			t.Errorf("the batch writes the extent at %d, which no write touched", 2*piece)
+		}
+	}
+	// Per cut extent: its removal, the pieces before and after the cut.
+	// And one key for the bytes that the segments lost.
+	if b.Len() > 4*3+4 {
+		t.Errorf("the batch for three small writes has %d operations", b.Len())
+	}
+
+	// The same through a flush, and the file reads back as written.
+	for _, c := range cuts {
+		data := pattern(int(c.End-c.Start), byte(c.Start))
+		copy(want[c.Start:], data)
+		env.write(alice, f.Ino, c.Start, data)
+	}
+	env.commit(f.Ino)
+	got, _, err := env.fs.Read(ctx, alice, f.Ino, 0, len(want))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantContent(t, got, want)
+	env.checkInvariants()
 }
