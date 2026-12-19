@@ -452,8 +452,11 @@ func (fs *FS) deleteSegments(ctx context.Context, dead []*gcSegment, stats *GCSt
 // references, which the next run deletes again.
 func (fs *FS) deleteSegment(ctx context.Context, id segment.ID) error {
 	// What makes the segment garbage must be in S3 before the segment
-	// goes: a crash would bring back the files that point into it.
-	if err := fs.persisted(ctx); err != nil {
+	// goes: a crash would bring back the files that point into it. The
+	// run read the metadata without the locks of those who change it,
+	// so it has seen changes whose upload is still on its way, in every
+	// mode.
+	if err := fs.durable(ctx); err != nil {
 		return err
 	}
 	if err := fs.objs.Delete(ctx, segment.Key(fs.opts.FSID, id)); err != nil {

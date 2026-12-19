@@ -773,3 +773,63 @@ func readFile(ctx context.Context, fs *FS, ino uint64) ([]byte, error) {
 		}
 	}
 }
+
+// TestGCWaitsForWhatItRead checks that the GC does not delete a segment on
+// the strength of a removal that is applied but not in S3 yet: the one who
+// removes waits for the upload, the GC reads without waiting with it, and a
+// crash would bring the file back. See tla/Gc.tla, Gc.applied.fails.cfg.
+func TestGCWaitsForWhatItRead(t *testing.T) {
+	objs := objstore.NewInject(objstore.NewMemory())
+	// The real metadata store, whose commits are applied before they are
+	// uploaded, and no early acknowledgements.
+	env := newEnvOn(t, objs, openLazyMeta(t, objs, 0))
+	ctx := t.Context()
+	file := env.create(alice, RootIno, "file", 0o644)
+	env.write(alice, file.Ino, 0, pattern(100000, 4))
+	env.commit(file.Ino)
+
+	// The upload of the removal does not arrive for now.
+	var deleted atomic.Int64
+	held, release := make(chan struct{}, 1), make(chan struct{})
+	objs.SetHook(func(op objstore.Op, key string) error {
+		switch {
+		case op == objstore.OpPut && strings.Contains(key, "/meta/"):
+			select {
+			case held <- struct{}{}:
+			default:
+			}
+			<-release
+		case op == objstore.OpDelete && !strings.Contains(key, "/meta/"):
+			deleted.Add(1)
+		}
+		return nil
+	})
+	removed := make(chan error, 1)
+	go func() { removed <- tRemove(env.fs, ctx, alice, RootIno, "file") }()
+	<-held
+	collected := make(chan error, 1)
+	go func() {
+		_, err := env.fs.GC(ctx, GCOptions{RepackThreshold: 0.5})
+		collected <- err
+	}()
+	select {
+	case err := <-collected:
+		t.Errorf("the GC ended (%v) while the removal it read is not in S3", err)
+	case <-time.After(300 * time.Millisecond):
+	}
+	if n := deleted.Load(); n != 0 {
+		t.Errorf("the GC deleted %d segments while the removal that frees them is not in S3", n)
+	}
+
+	close(release)
+	if err := <-removed; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-collected; err != nil {
+		t.Fatal(err)
+	}
+	if n := deleted.Load(); n != 1 {
+		t.Errorf("the GC deleted %d segments after the removal arrived, want 1", n)
+	}
+	env.checkInvariants()
+}

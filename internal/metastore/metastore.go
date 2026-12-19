@@ -61,6 +61,17 @@ type Store interface {
 	Close(ctx context.Context) error
 }
 
+// Syncer is a Store whose readers see a batch before it is in S3: between
+// the moment a commit is applied and the moment it returns, a crash can
+// still take back what a Get or a Scan shows. Whoever acts on what it read
+// in a way that cannot be undone, as the garbage collection does when it
+// deletes an object, calls Sync first.
+type Syncer interface {
+	// Sync returns after every batch that was applied before the call
+	// has been persisted to S3. It fails as Commit does.
+	Sync(ctx context.Context) error
+}
+
 // Lazy is a Store that can acknowledge a batch before it is in S3.
 type Lazy interface {
 	Store
