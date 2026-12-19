@@ -7,6 +7,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -214,20 +215,32 @@ func TestTakeoverAtAGap(t *testing.T) {
 // TestPipelineOverlaps checks that the uploads do overlap. Writers that each
 // wait for their commit before the next otherwise wait twice: for the upload
 // that is under way, and for their own.
+//
+// It counts the uploads that are under way together, and does not compare
+// times: on a slow machine what a commit costs besides the upload hides the
+// gain.
 func TestPipelineOverlaps(t *testing.T) {
 	const (
-		// Long against what a commit costs besides, on a slow machine
-		// with the race detector too.
 		delay   = 100 * time.Millisecond
 		writers = 4
 		commits = 5
 	)
-	run := func(pipeline int) time.Duration {
+	run := func(pipeline int) (together int64, took time.Duration) {
 		slow := objstore.NewInject(objstore.NewMemory())
 		s := openStore(t, slow, withPipeline(pipeline))
+		var underWay, most atomic.Int64
 		slow.SetHook(func(op objstore.Op, key string) error {
-			if op == objstore.OpPut {
+			// The uploads of the commits; a compaction uploads too.
+			if op == objstore.OpPut && strings.Contains(key, "/ltx/0/") {
+				n := underWay.Add(1)
+				for {
+					m := most.Load()
+					if n <= m || most.CompareAndSwap(m, n) {
+						break
+					}
+				}
 				time.Sleep(delay)
+				underWay.Add(-1)
 			}
 			return nil
 		})
@@ -245,11 +258,15 @@ func TestPipelineOverlaps(t *testing.T) {
 			})
 		}
 		wg.Wait()
-		return time.Since(start)
+		return most.Load(), time.Since(start)
 	}
-	one, four := run(1), run(4)
-	t.Logf("%d writers, %d commits each: %v one upload at a time, %v with four on their way", writers, commits, one, four)
-	if four > one*5/6 {
-		t.Errorf("four uploads at a time took %v, one at a time %v", four, one)
+	one, oneTook := run(1)
+	four, fourTook := run(4)
+	t.Logf("%d writers, %d commits each: %v one upload at a time, %v with four on their way", writers, commits, oneTook, fourTook)
+	if one != 1 {
+		t.Errorf("without a pipeline %d uploads were under way together", one)
+	}
+	if four < 2 {
+		t.Errorf("with a pipeline of four no two uploads were under way together")
 	}
 }

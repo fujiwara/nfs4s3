@@ -833,11 +833,13 @@ func (s *Store) settleLoop() {
 }
 
 func (s *Store) answer(g *group, err error) {
-	for _, r := range g.requests {
-		r.err <- err
-	}
+	// Before the callers go on: one that looks at the statistics right
+	// after its commit must not see that commit as pending.
 	if len(s.settling) == 0 {
 		s.pendingSince.Store(0)
+	}
+	for _, r := range g.requests {
+		r.err <- err
 	}
 }
 
