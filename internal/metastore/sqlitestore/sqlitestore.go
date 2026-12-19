@@ -290,7 +290,15 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 		from := generationRoot(opts.Prefix, h.Data)
 		err := seal(ctx, s.objectStore, from)
 		if err == nil {
-			err = restore(ctx, opts, from, dbPath)
+			start := time.Now()
+			if err = restore(ctx, opts, from, dbPath); err == nil {
+				// The time of a start grows with this.
+				var size int64
+				if info, serr := os.Stat(dbPath); serr == nil {
+					size = info.Size()
+				}
+				opts.Logger.Info("restored the metadata", "bytes", size, "seconds", time.Since(start).Seconds())
+			}
 		}
 		if err != nil {
 			// A process that claimed the store after this one removes

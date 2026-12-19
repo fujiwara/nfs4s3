@@ -114,6 +114,8 @@ No job failed in `sync` or `full`, and `fsck --verify-data` found no problem on 
 
 ## What to look into next
 
+Items 1 to 3 were taken up in [ADR 0026](ADR/0026-read-path-and-flush-cost.md), which also has the reason for item 4. Nothing of it has run on EC2 yet.
+
 In the order of what they would give. `bench/breakdown.py` prints where the server's time went during a job; the numbers below are from it.
 
 ### 1. Reading from S3 fetches too little at a time
