@@ -20,6 +20,7 @@ $ tla/check.sh Replay     # those of one module
 | [`Gc.tla`](Gc.tla) | The garbage collection of segments against flushes and restarts | see below |
 | [`Lazy.tla`](Lazy.tla) | Which requests the commit loop of the metadata store answers, and what is in S3 by then | see below |
 | [`Pending.tla`](Pending.tla) | What the metadata store reports about the commit in progress, which the health check reads | see below |
+| [`Clients.tla`](Clients.tla) | The records of the clients against expiry, the grace period and restarts | see below |
 
 ### Replay
 
@@ -137,6 +138,32 @@ The violations that TLC finds:
 - `Pending.before.fails.cfg`, `Shown`: the settle loop ends group 1 while the commit loop uploads group 2. No group is queued, so the value is cleared: nothing is reported while group 2 waits, and if its upload never ends the health check never says so. `TestPendingSinceWhileTheNextGroupUploads` is this sequence. The same variable also breaks `NotLate` and `AnsweredIsGone`.
 
 The model was written after the first of these was found by a test, to see what else one variable shared by two loops gets wrong.
+
+### Clients
+
+The opens and locks of the clients are in memory. After a restart the clients that have a record may take back what they held, for a grace period; only the name of a client is recorded, so a reclaim is granted to whoever has a record. The record must therefore be gone, in S3, before another client hears that it was given what the first one held. The model has two clients and one lock; a client that held the lock and has not learned what became of it tries to reclaim when it reaches a server.
+
+The properties:
+
+- `Unbroken`: a client that holds the lock has held it without a break. Nobody else was given it in between; a client that lost it was told so, by a reclaim that was refused.
+- `OneHolder`: one client at most holds the lock, and the server knows which.
+- `Recorded`: a client that holds the lock has a record, so it can take the lock back after a restart.
+
+| Configuration | Server | Result |
+|---|---|---|
+| `Clients.cfg` | as it is | holds |
+| `Clients.fails.cfg` | answers a request while the record of a client whose lease ran out is being deleted | violated |
+| `Clients.grace.fails.cfg` | the same, no lease runs out: a client does not come back in the grace period | violated |
+| `Clients.session.fails.cfg` | records a client when it makes its session | violated |
+
+All three are the server as it was, and each is a test in `internal/nfs4/records_test.go`.
+
+- `Clients.fails.cfg`: the lease of client a runs out and its state goes, in memory. The deletion of its record waits for S3, outside the lock of the state table. Client b is given the lock and answered. The server goes away, and the next one finds the record of a, which takes the lock back.
+- `Clients.session.fails.cfg`: a loses the lock to b, properly. Then a comes back and makes a session, which recorded it, and the server goes away before a has asked for anything. For the next server a is a client like b.
+
+A record is now written when a client can hold something: when it has reclaimed, or has said that it has nothing more to reclaim (`RECLAIM_COMPLETE`), which a client does before it asks for anything new. The first version of that rule forgot the clients that have reclaimed and not yet said that they are done when the time of the grace period is up; `Recorded` is there because the model found that.
+
+Time is not in the model. A client whose lease ran out stops using what it holds by its own clock; in the model it is stale from the moment the server discards it.
 
 ## What the models are not
 

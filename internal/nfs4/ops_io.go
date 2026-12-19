@@ -240,6 +240,7 @@ func (c *compound) opOpen() uint32 {
 	}
 	if o != nil && claim == claimPrevious {
 		c.state.reclaimedOpens++
+		c.client.reclaimed = true
 	}
 	c.unlockState()
 	if o == nil {

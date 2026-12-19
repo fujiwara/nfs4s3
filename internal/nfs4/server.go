@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"slices"
 	"sync"
 	"time"
 
@@ -148,10 +149,20 @@ func (s *Server) Stats() Stats {
 // about the files that are no longer open, which can take a commit.
 // It also writes the client records that changed, before the reply to the
 // request that changed them is sent, and cleans up after the grace period.
+//
+// And it waits for the records of the clients whose state was discarded to
+// be gone, whoever discarded it: the request may have been given what such
+// a client held, and must not hear so before that client can no longer
+// reclaim it.
 func (s *Server) unlockState() {
 	t := s.state
 	released, owners, graceEnded := t.released, t.changedOwners, t.graceEnded
 	t.released, t.changedOwners, t.graceEnded = nil, nil, false
+	for o := range t.forgetting {
+		if !slices.Contains(owners, o) {
+			owners = append(owners, o)
+		}
+	}
 	ended := t.endedSessions
 	t.endedSessions = nil
 	opens, locks := t.reclaimedOpens, t.reclaimedLocks
@@ -185,25 +196,37 @@ func (s *Server) syncRecord(ctx context.Context, owner string) {
 	s.recMu.Lock()
 	defer s.recMu.Unlock()
 	s.state.mu.Lock()
-	want := s.state.confirmed[owner] != nil || s.state.reclaimable[owner]
+	want := s.state.wantsRecord(owner)
+	forget, forgetting := s.state.forgetting[owner]
 	s.state.mu.Unlock()
-	if want == s.recorded[owner] {
-		return
+	if want != s.recorded[owner] {
+		var err error
+		if want {
+			err = s.fs.PutClientRecord(ctx, []byte(owner))
+		} else {
+			err = s.fs.DeleteClientRecord(ctx, []byte(owner))
+		}
+		if err != nil {
+			// The owner stays among those to forget, and the next
+			// request or the next look at the leases tries again.
+			s.storeFailed("failed to update a client record", err)
+			return
+		}
+		if want {
+			s.recorded[owner] = true
+		} else {
+			delete(s.recorded, owner)
+		}
 	}
-	var err error
-	if want {
-		err = s.fs.PutClientRecord(ctx, []byte(owner))
-	} else {
-		err = s.fs.DeleteClientRecord(ctx, []byte(owner))
-	}
-	if err != nil {
-		s.storeFailed("failed to update a client record", err)
-		return
-	}
-	if want {
-		s.recorded[owner] = true
-	} else {
-		delete(s.recorded, owner)
+	if forgetting {
+		// The record is what the state table said it should be when
+		// this began. If the state was discarded again since, that
+		// is another one to wait for.
+		s.state.mu.Lock()
+		if s.state.forgetting[owner] == forget {
+			delete(s.state.forgetting, owner)
+		}
+		s.state.mu.Unlock()
 	}
 }
 
