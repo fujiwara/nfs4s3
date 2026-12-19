@@ -107,7 +107,10 @@ small_files() {
 
 # tree unpacks a source tree, has git look at all of it, and removes it.
 tree() {
-    local tarball=/var/tmp/bench-tree.tar
+    # Named after the URL: a tree that an earlier run with another profile
+    # fetched is not this one.
+    local tarball
+    tarball=/var/tmp/bench-tree-$(echo "$TREE_URL" | sha256sum | cut -c1-12).tar
     if [ ! -s "$tarball" ]; then
         curl --fail --silent --show-error --location --output "$tarball" "$TREE_URL" || {
             failed "tree: download of $TREE_URL"

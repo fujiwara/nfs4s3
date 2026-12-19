@@ -1,0 +1,5 @@
+os: Ubuntu 26.04.1 LTS
+kernel: 7.0.0-1021-aws
+instance type: m7gd.xlarge
+nfs4s3: nfs4s3 v0.0.0
+zerofs: zerofs 2.3.7

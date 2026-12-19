@@ -64,8 +64,8 @@ The targets do not promise the same, and the summary starts with a table of what
 
 Where every change waits for S3, the time is the round trips to S3, and a longer run says nothing new: in `smoke`, ZeroFS with `sync_writes` took 0.8 s per small file and wrote 8 MiB/s. So `nfs4s3` and `zerofs-nfs-sync` are not in `full` but in a profile of their own, `sync`, at the sizes of `smoke` with jobs of 30 seconds, and without the source tree. The settings of `nfs4s3` that change how writes wait (`--flush-interval`, `--commit-pipeline`, `--async namespace`) are targets of `sync` too, each with one setting changed from the default. `full` has the targets that do not wait for S3, and its large tree is there to see that they get through it. `variations` has what is worth the sizes of `full`, `nconnect=4` and `--read-ahead 0`, beside `nfs4s3` by default; they wait for S3 too, so they leave out the tree and create 1,000 small files.
 
-## Tried
+## Results
 
-Each of the nine targets has passed `smoke`, over several runs on the same instances on 2026-12-18 (Ubuntu 26.04.1, kernel 7.0.0-1021-aws, fio 3.41, ZeroFS 2.3.7, mount-s3 1.26.0). `full` and `variations` were not run yet.
+[docs/bench-results.md](../docs/bench-results.md) has the first runs of `sync` and `full`, of 2026-12-18: the numbers, what went wrong, and what to look into next. The summaries of those runs are in `results/`; other results are not kept in the repository unless added with `git add -f`.
 
-In `smoke`, the source tree (that of fio) took 155 s to unpack on `nfs4s3` and 2.6 s with `--async all`; 200 small files took 16 s to create on `nfs4s3` and 165 s on `zerofs-nfs-sync`.
+`bench/breakdown.py RESULTS TARGET [JOB...]` prints what `nfs4s3` did during a job, from the metrics the collector saved: the NFS operations, the commits and the requests to S3, with their counts, mean durations and share of the time.
