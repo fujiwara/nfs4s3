@@ -39,4 +39,4 @@ Neither model has a clock. What is argued with time is not checked: that a reade
 ## Consequences
 
 - Three models, none of them connected to the code (ADR 0017, decision 3). The mistake in the garbage collection was found by writing down what the code does step by step, and then confirmed with a test.
-- Left to model: the grace period and reclaims of client state.
+- Left to model: the grace period and reclaims of client state. Done in [ADR 0028](0028-client-records.md).

@@ -117,6 +117,7 @@ func (c *compound) opLock() uint32 {
 	}
 	if reclaim {
 		t.reclaimedLocks++
+		c.client.reclaimed = true
 	}
 	l.ranges = setRange(l.ranges, r, true)
 	l.id.seqid++

@@ -186,9 +186,12 @@ type Store struct {
 	onCommit func(batches int, d time.Duration)
 	// What Stats reports.
 	commits, batches, syncRetries atomic.Uint64
-	// pendingSince is when the group that is being committed was taken
-	// up, in Unix nanoseconds, or zero while there is none.
-	pendingSince atomic.Int64
+	// pending are the groups that wait for the object store, in the
+	// order in which they were taken up. Stats reports the first. Two
+	// loops add and remove them, and one variable that both set did not
+	// hold what tla/Pending.tla asks for.
+	pendingMu sync.Mutex
+	pending   []*group
 
 	// closing is closed when Close begins. It ends the wait of commits
 	// that cannot reach the object store.
@@ -682,10 +685,9 @@ func (s *Store) CommitLazy(ctx context.Context, batch *metastore.Batch) error {
 
 // Sync waits until what is committed locally is in the object store.
 func (s *Store) Sync(ctx context.Context) error {
-	if s.lazy <= 0 {
-		// Every batch was persisted before its commit returned.
-		return s.request(ctx, nil)
-	}
+	// Also without lazy commits: a batch is applied, and visible to
+	// readers, before its upload has arrived. The request goes through
+	// the loops behind every group that was taken up before it.
 	return s.request(ctx, &commitRequest{})
 }
 
@@ -734,6 +736,11 @@ func (s *Store) commitLoop() {
 		unsynced int
 		timer    *time.Timer
 		due      <-chan time.Time
+		// failed is why an upload was given up. Its batches are
+		// applied and not in S3, and neither is anything after
+		// them: no later request is answered as done. See
+		// tla/Lazy.tla.
+		failed error
 	)
 	for {
 		g := &group{}
@@ -764,6 +771,15 @@ func (s *Store) commitLoop() {
 				break drain
 			}
 		}
+		if failed != nil {
+			for _, r := range g.requests {
+				r.err <- failed
+			}
+			if !open {
+				return
+			}
+			continue
+		}
 		// The requests that wait for the object store stay in the group.
 		var waiting, lazy []*commitRequest
 		for _, r := range g.requests {
@@ -778,7 +794,7 @@ func (s *Store) commitLoop() {
 		}
 		sync := len(waiting) > 0 || expired || !open
 		if sync {
-			s.pendingSince.CompareAndSwap(0, g.start.UnixNano())
+			s.notePending(g)
 		}
 		err := s.apply(g.requests)
 		for _, r := range lazy {
@@ -799,6 +815,7 @@ func (s *Store) commitLoop() {
 			if g.batches == 0 {
 				g.idle = true
 			} else if err := s.syncUntilDone(context.Background(), &g.uploads); err != nil {
+				failed = err
 				s.answer(g, err)
 				break
 			}
@@ -823,7 +840,6 @@ func (s *Store) settleLoop() {
 	// nothing can be read: no later group is acknowledged.
 	var failed error
 	for g := range s.settling {
-		s.pendingSince.Store(g.start.UnixNano())
 		err := failed
 		if err == nil && !g.idle {
 			err = s.settle(&g.uploads)
@@ -841,12 +857,29 @@ func (s *Store) settleLoop() {
 }
 
 func (s *Store) answer(g *group, err error) {
+	// Before the callers go on: one that looks at the statistics right
+	// after its commit must not see that commit as pending.
+	s.endPending(g)
 	for _, r := range g.requests {
 		r.err <- err
 	}
-	if len(s.settling) == 0 {
-		s.pendingSince.Store(0)
+}
+
+// notePending records that a group waits for the object store.
+func (s *Store) notePending(g *group) {
+	s.pendingMu.Lock()
+	s.pending = append(s.pending, g)
+	s.pendingMu.Unlock()
+}
+
+// endPending records that the wait of a group is over. A group that was
+// never noted is left out.
+func (s *Store) endPending(g *group) {
+	s.pendingMu.Lock()
+	if i := slices.Index(s.pending, g); i >= 0 {
+		s.pending = slices.Delete(s.pending, i, i+1)
 	}
+	s.pendingMu.Unlock()
 }
 
 // collect adds to the group the requests that arrive within the window.
@@ -890,9 +923,11 @@ func (s *Store) Stats() Stats {
 		Batches:     s.batches.Load(),
 		SyncRetries: s.syncRetries.Load(),
 	}
-	if ns := s.pendingSince.Load(); ns != 0 {
-		st.PendingSince = time.Unix(0, ns)
+	s.pendingMu.Lock()
+	if len(s.pending) > 0 {
+		st.PendingSince = s.pending[0].start
 	}
+	s.pendingMu.Unlock()
 	return st
 }
 

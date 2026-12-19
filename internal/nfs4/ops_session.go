@@ -223,10 +223,8 @@ func (c *compound) opCreateSession() uint32 {
 		delete(t.unconfirmed, cl.owner)
 		t.confirmed[cl.owner] = cl
 		cl.confirmed = true
-		// The client is recorded before it hears of its session, so
-		// that it can reclaim whatever it gets after a restart of
-		// the server.
-		t.changedOwners = append(t.changedOwners, cl.owner)
+		// It is recorded when it can hold something: see
+		// wantsRecord.
 	}
 	cl.lastSeen = c.cfg.Now()
 

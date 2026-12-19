@@ -62,6 +62,9 @@ type client struct {
 	// reclaimComplete is whether the client has sent RECLAIM_COMPLETE,
 	// which it must before it opens files.
 	reclaimComplete bool
+	// reclaimed is whether the client has taken back an open or a lock
+	// in the grace period.
+	reclaimed bool
 
 	// seq is the sequence ID of the next CREATE_SESSION, and
 	// createSessionReply the reply to the previous one.
@@ -174,6 +177,36 @@ type stateTable struct {
 	// changedOwners collects the client owners whose record may have
 	// to be written or deleted.
 	changedOwners []string
+	// forgetting holds the client owners whose state was discarded and
+	// whose record may still be there. Until it is gone, in S3, nobody
+	// may hear that it was given what they held: after a restart they
+	// could take it back. See tla/Clients.tla. The value tells one
+	// discarding from the next.
+	forgetting map[string]uint64
+	forgets    uint64
+}
+
+// forget notes that the state of a client owner was discarded.
+func (t *stateTable) forget(owner string) {
+	if t.forgetting == nil {
+		t.forgetting = make(map[string]uint64)
+	}
+	t.forgets++
+	t.forgetting[owner] = t.forgets
+	t.changedOwners = append(t.changedOwners, owner)
+}
+
+// wantsRecord reports whether a client owner should have a record: when it
+// may reclaim, and when it may hold something, which it can only after it
+// has reclaimed or has said that it has nothing more to reclaim. A client
+// that has only made a session has no record: one that lost its state does
+// not know so yet, and a record would let it reclaim after a restart.
+func (t *stateTable) wantsRecord(owner string) bool {
+	if t.reclaimable[owner] {
+		return true
+	}
+	c := t.confirmed[owner]
+	return c != nil && (c.reclaimComplete || c.reclaimed)
 }
 
 // graceExtension is how long after a reclaim the grace period lasts at
@@ -201,16 +234,20 @@ func (t *stateTable) inGrace(now time.Time) bool {
 
 func (t *stateTable) endGrace() {
 	// The records of the clients that did not come back go.
-	for o := range t.reclaimable {
-		t.changedOwners = append(t.changedOwners, o)
-	}
+	reclaimable := t.reclaimable
 	t.grace, t.graceEnded, t.reclaimable = false, true, nil
+	for o := range reclaimable {
+		t.forget(o)
+	}
 }
 
 // reclaimDone notes that a client has nothing more to reclaim. When that
 // was the last one, the grace period ends early.
 func (t *stateTable) reclaimDone(c *client) {
 	c.reclaimComplete = true
+	// From here on the client can hold something: it is recorded
+	// before it hears so.
+	t.changedOwners = append(t.changedOwners, c.owner)
 	if !t.grace {
 		return
 	}
@@ -291,7 +328,7 @@ func (t *stateTable) removeClient(c *client) {
 	delete(t.clients, c.id)
 	if t.confirmed[c.owner] == c {
 		delete(t.confirmed, c.owner)
-		t.changedOwners = append(t.changedOwners, c.owner)
+		t.forget(c.owner)
 	}
 	if t.unconfirmed[c.owner] == c {
 		delete(t.unconfirmed, c.owner)

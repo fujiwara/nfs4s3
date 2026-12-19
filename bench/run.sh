@@ -72,7 +72,7 @@ echo "run $run_id: $targets"
 # The jobs that run for a fixed time, which is most of a run. Those that are
 # bounded by size (sequential, small files, the tree) come on top.
 count() { echo "$1" | wc -w; }
-timed_jobs=$((REPEAT * ($(count "$FSYNC_JOBS") + 1) + 2 * REPEAT * $(count "$RAND_BS") * $(count "$RAND_DEPTHS")))
+timed_jobs=$((REPEAT * ($(count "$FSYNC_JOBS") + 1) + (REPEAT + 1) * $(count "$RAND_BS") * $(count "$RAND_DEPTHS")))
 echo "at least $((timed_jobs * (RUNTIME + RAMP) / 60)) minutes of timed jobs per target, $(($(count "$targets") * timed_jobs * (RUNTIME + RAMP) / 60)) in all"
 began=$(date +%s)
 stage=$(mktemp -d)
@@ -105,6 +105,17 @@ remote "$client" 900 "$fetch client"
 
 # How long one phase of one target may take: all of its jobs, with room.
 phase_seconds=$((REPEAT * 40 * (RUNTIME + RAMP + 60) + 3600))
+# The read phases of remote/workloads.sh, the last of which cleans up.
+read_phases=
+for j in $SEQ_JOBS; do
+    read_phases+=" read-seq-j$j"
+done
+for bs in $RAND_BS; do
+    for depth in $RAND_DEPTHS; do
+        read_phases+=" read-rand-cold-$bs-$depth"
+    done
+done
+read_phases+=" read-rand-warm"
 failed=()
 for target in $targets; do
     echo "=== $target ($(date -u +%H:%M:%S))"
@@ -113,12 +124,20 @@ for target in $targets; do
     remote "$server" 900 "/opt/bench/remote/server.sh start $target" || ok=no
     if [ $ok = yes ]; then
         remote "$client" "$phase_seconds" "/opt/bench/remote/client.sh $target write" || ok=no
-        # Reading goes on after a failed write, on what there is.
-        if remote "$server" 1800 "/opt/bench/remote/server.sh restart $target"; then
-            remote "$client" "$phase_seconds" "/opt/bench/remote/client.sh $target read" || ok=no
-        else
-            ok=no
-        fi
+        # Reading goes on after a failed write, on what there is. Every
+        # read phase starts on a server that has kept nothing, so that what
+        # one phase read is not in the caches of the next.
+        again=
+        for phase in $read_phases; do
+            last=
+            test "$phase" != read-rand-warm || last=last
+            if remote "$server" 1800 "/opt/bench/remote/server.sh restart $target $again"; then
+                remote "$client" "$phase_seconds" "/opt/bench/remote/client.sh $target $phase $last" || ok=no
+            else
+                ok=no
+            fi
+            again=again
+        done
     fi
     remote "$server" 3600 "/opt/bench/remote/server.sh stop $target" || ok=no
     test $ok = yes || failed+=("$target")
