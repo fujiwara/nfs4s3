@@ -47,4 +47,5 @@ The first column is from a run without the pause and with the default interval o
 - A file that is rewritten all the time is copied for nothing now and then.
 - The number of objects in S3 goes down to about one per 32 MiB of small files.
 - Not verified: on a real S3; with millions of small segments in one run (the extents of the chosen segments are held in memory, about 100 bytes each); how reads fare while a merge runs.
+- The measurements of the database, of the thresholds and of the table with rowids are in [sizing.md](../sizing.md).
 - Not decided: lowering `--inline-threshold`. With the merge, what it still costs in default mode is the `fsync` of small writes, which then takes an upload of a segment besides the commit.

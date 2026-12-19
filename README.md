@@ -138,11 +138,22 @@ Logs are written to the standard error output, one JSON object a line (`log/slog
 | `--cache-memory` | `256MiB` | Memory for the cache of file data read from S3. `0` disables the cache |
 | `--cache-disk` | `1GiB` | Disk space below `--dir` for the data that falls out of the memory cache. `0` disables it |
 | `--segment-size` | `32MiB` | Size at which a segment, the object that file data is uploaded in, is closed |
-| `--inline-threshold` | `4KiB` | Writes up to this size are stored with the metadata instead of in a segment |
+| `--inline-threshold` | `4KiB` | Writes up to this size are stored with the metadata instead of in a segment. See [the size of the metadata](#the-size-of-the-metadata) |
 | `--inline-limit` | `1MiB` | How much data of one file may gather with the metadata before it is moved to a segment in the background. `0` never moves it |
 | `--read-ahead` | `32MiB` | How far ahead of a sequential read data is fetched from S3. `0` disables it |
 
 Sizes take the units `KiB`, `MiB`, `GiB` and `TiB`.
+
+#### The size of the metadata
+
+The metadata is one database, which the server restores from S3 when it starts: its size is what a start costs. It takes about 200 to 300 bytes per file, so 200 to 300 MB for a million files, plus what is stored inline.
+
+A write up to `--inline-threshold` is stored in the database, which saves a request to S3 when it is synced. Values of 1 to 4 KiB take a page of 4 KiB each there. In a tree of many small files (a tenth to a third of the files of a system or a source tree are that size) the database is then about 1.8 KB per file; with `--inline-threshold 900` it is 0.5 KB.
+
+- Few, large files: leave the default.
+- Many small files: `--inline-threshold 900`. With `--async all` nothing measured got slower. Without `--async`, a writer that syncs every small write does about half as many a second (10 against 18, with 40 ms per request to S3).
+
+The threshold can be changed at any start and holds for what is written from then on. The measurements are in [docs/sizing.md](docs/sizing.md).
 
 ### Acknowledging before S3 has it
 
