@@ -110,18 +110,48 @@ small_files() {
     timed "small-j$j-remove" remove
 }
 
+# fetched URL prints the name of the local copy of an archive, which it
+# downloads once. Named after the URL: a tree that an earlier run with
+# another profile fetched is not this one.
+fetched() {
+    local tarball
+    tarball=/var/tmp/bench-tree-$(echo "$1" | sha256sum | cut -c1-12).tar
+    if [ ! -s "$tarball" ]; then
+        curl --fail --silent --show-error --location --output "$tarball" "$1" || return 1
+    fi
+    echo "$tarball"
+}
+
+# keep unpacks a source tree that stays, for read-kept, and gives the server
+# KEEP_SETTLE seconds for what it does in the background with what was
+# written, such as merging the segments of small files.
+keep() {
+    local tarball
+    tarball=$(fetched "$KEEP_URL") || {
+        failed "kept: download of $KEEP_URL"
+        return
+    }
+    mkdir -p "$dir/kept"
+    unpack() {
+        tar -xf "$tarball" -C "$dir/kept" && sync -f "$dir/kept"
+    }
+    timed kept-unpack unpack
+    echo "--- settling for ${KEEP_SETTLE:-0} s"
+    sleep "${KEEP_SETTLE:-0}"
+}
+
+# read_kept reads every file of the kept tree, 16 at a time.
+read_kept() {
+    find "$dir/kept" -type f -print0 | xargs -0 -P 16 -n 32 cat >/dev/null
+}
+
 # tree unpacks a source tree, has git look at all of it, and removes it.
 tree() {
-    # Named after the URL: a tree that an earlier run with another profile
-    # fetched is not this one.
     local tarball
-    tarball=/var/tmp/bench-tree-$(echo "$TREE_URL" | sha256sum | cut -c1-12).tar
-    if [ ! -s "$tarball" ]; then
-        curl --fail --silent --show-error --location --output "$tarball" "$TREE_URL" || {
-            failed "tree: download of $TREE_URL"
-            return
-        }
-    fi
+    tarball=$(fetched "$TREE_URL") || {
+        failed "tree: download of $TREE_URL"
+        return
+    }
     mkdir -p "$dir/tree"
     timed tree-unpack tar -xf "$tarball" -C "$dir/tree"
     add() {
@@ -163,6 +193,20 @@ write)
             tree
         fi
     fi
+    if [ "$can" = posix ] && [ -n "${KEEP_URL:-}" ]; then
+        keep
+    fi
+    ;;
+read-kept)
+    # After a start of the server with nothing kept: a request to where the
+    # target keeps its data for every file, unless files share what is read.
+    drop_caches
+    find "$dir/kept" -type f | wc -l >"$out/kept-files-count"
+    du -sb --apparent-size "$dir/kept" | cut -f1 >"$out/kept-bytes"
+    drop_caches
+    timed kept-read-cold read_kept
+    drop_caches
+    timed kept-read-warm read_kept
     ;;
 read-seq-j*)
     # After a start of the server with nothing kept: the first pass comes
@@ -199,7 +243,7 @@ read-rand-warm)
     done
     ;;
 *)
-    echo "usage: $0 write|read-seq-jJ|read-rand-cold-BS-QD|read-rand-warm DIR OUT posix|objects" >&2
+    echo "usage: $0 write|read-seq-jJ|read-rand-cold-BS-QD|read-kept|read-rand-warm DIR OUT posix|objects" >&2
     exit 2
     ;;
 esac

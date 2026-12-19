@@ -23,6 +23,15 @@ target_config() {
     nfs4s3-pipeline8) kind=nfs4s3 server_args='--commit-pipeline 8' mount=nfs4 mount_opts=$nfs41 waits=yes ;;
     nfs4s3-async-namespace) kind=nfs4s3 server_args='--async namespace' mount=nfs4 mount_opts=$nfs41 waits=yes ;;
     nfs4s3-async-all) kind=nfs4s3 server_args='--async all' mount=nfs4 mount_opts=$nfs41 ;;
+    # Small files: without the merging of small segments, with a garbage
+    # collection that gets to it before the files are read, and with less
+    # stored inline.
+    nfs4s3-nomerge) kind=nfs4s3 server_args='--gc-merge-below 0' mount=nfs4 mount_opts=$nfs41 waits=yes ;;
+    nfs4s3-merge) kind=nfs4s3 server_args='--gc-interval 30s' mount=nfs4 mount_opts=$nfs41 waits=yes ;;
+    nfs4s3-inline900) kind=nfs4s3 server_args='--gc-interval 30s --inline-threshold 900' mount=nfs4 mount_opts=$nfs41 waits=yes ;;
+    nfs4s3-async-all-nomerge) kind=nfs4s3 server_args='--async all --gc-merge-below 0' mount=nfs4 mount_opts=$nfs41 ;;
+    nfs4s3-async-all-merge) kind=nfs4s3 server_args='--async all --gc-interval 30s' mount=nfs4 mount_opts=$nfs41 ;;
+    nfs4s3-async-all-inline900) kind=nfs4s3 server_args='--async all --gc-interval 30s --inline-threshold 900' mount=nfs4 mount_opts=$nfs41 ;;
     zerofs-nfs) kind=zerofs mount=nfs3 mount_opts=async,nolock,rsize=1048576,wsize=1048576,tcp,port=2049,mountport=2049,hard ;;
     # Every write waits for S3, which is what nfs4s3 promises by default.
     zerofs-nfs-sync) kind=zerofs server_args=$'[lsm]\nsync_writes = true' mount=nfs3 mount_opts=async,nolock,rsize=1048576,wsize=1048576,tcp,port=2049,mountport=2049,hard waits=yes ;;
