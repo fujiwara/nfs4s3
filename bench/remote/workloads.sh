@@ -1,10 +1,15 @@
 #!/bin/bash
 # Runs the workloads of one phase in a directory, as root.
 #
-#   workloads.sh write|read DIR OUT posix|objects
+#   workloads.sh PHASE DIR OUT posix|objects
 #
-# "write" is everything that writes. "read" reads what "write" left, after
-# the server was started again with nothing kept: first cold, then warm.
+# "write" is everything that writes. The other phases read what it left, each
+# after the server was started again with nothing kept:
+#
+#   read-seq-jJ           a sequential read with J jobs: once cold, then warm
+#   read-rand-cold-BS-QD  random reads of one size and depth, cold
+#   read-rand-warm        all random reads, after the whole file was read
+#
 # "objects" leaves out what a target cannot do that only creates and reads
 # whole files (Mountpoint).
 #
@@ -159,34 +164,42 @@ write)
         fi
     fi
     ;;
-read)
-    # Random reads first: the sequential read leaves the whole file in the
-    # caches of the server.
-    for state in cold warm; do
-        for r in $(seq "$REPEAT"); do
-            for bs in $RAND_BS; do
-                for depth in $RAND_DEPTHS; do
-                    drop_caches
-                    fio_job "rand-read-$bs-qd$depth-$state.$r" rand-read.fio BS="$bs" DEPTH="$depth" FILE=seq-j1.0 SIZE="${SEQ_MB}M"
-                done
+read-seq-j*)
+    # After a start of the server with nothing kept: the first pass comes
+    # from where the target keeps its data, the passes after it from what
+    # the server kept of the first. The client has dropped what it kept.
+    j=${phase#read-seq-j}
+    for r in $(seq $((REPEAT + 1))); do
+        drop_caches
+        name=seq-read-j$j-warm.$((r - 1))
+        test "$r" != 1 || name=seq-read-j$j-cold.1
+        fio_job "$name" seq-read.fio SIZE=$((SEQ_MB / j))M JOBS="$j" TAG="seq-j$j"
+    done
+    ;;
+read-rand-cold-*)
+    # One job after a start of the server with nothing kept. What it reads
+    # stays with the server, so a second job would not be cold, and a long
+    # one is cold only at its beginning.
+    spec=${phase#read-rand-cold-}
+    drop_caches
+    fio_job "rand-read-${spec%-*}-qd${spec#*-}-cold.1" rand-read.fio BS="${spec%-*}" DEPTH="${spec#*-}" FILE=seq-j1.0 SIZE="${SEQ_MB}M"
+    ;;
+read-rand-warm)
+    # The server has read the whole file once.
+    echo "--- filling the caches of the server"
+    drop_caches
+    cat "$dir/seq-j1.0" >/dev/null || failed "read-rand-warm: reading the file"
+    for r in $(seq "$REPEAT"); do
+        for bs in $RAND_BS; do
+            for depth in $RAND_DEPTHS; do
+                drop_caches
+                fio_job "rand-read-$bs-qd$depth-warm.$r" rand-read.fio BS="$bs" DEPTH="$depth" FILE=seq-j1.0 SIZE="${SEQ_MB}M"
             done
         done
-        if [ "$state" = cold ]; then
-            # The first pass is the cold one; those after it are warm on
-            # the server, and the client has dropped what it kept.
-            for r in $(seq $((REPEAT + 1))); do
-                for j in $SEQ_JOBS; do
-                    drop_caches
-                    name=seq-read-j$j-warm.$((r - 1))
-                    test "$r" != 1 || name=seq-read-j$j-cold.1
-                    fio_job "$name" seq-read.fio SIZE=$((SEQ_MB / j))M JOBS="$j" TAG="seq-j$j"
-                done
-            done
-        fi
     done
     ;;
 *)
-    echo "usage: $0 write|read DIR OUT posix|objects" >&2
+    echo "usage: $0 write|read-seq-jJ|read-rand-cold-BS-QD|read-rand-warm DIR OUT posix|objects" >&2
     exit 2
     ;;
 esac

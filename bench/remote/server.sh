@@ -2,13 +2,15 @@
 # The server side of one target, as root on the server.
 #
 #   server.sh start TARGET     a new file system, served
-#   server.sh restart TARGET   stopped and started with nothing kept locally
+#   server.sh restart TARGET [again]
+#                              stopped and started with nothing kept locally;
+#                              with "again" the time of the start is not noted
 #   server.sh stop TARGET      stopped, checked, and its logs uploaded
 #   server.sh finish           the metrics the collector wrote are uploaded
 #
 # Every start notes in startup.tsv how long it took until the port answered.
 set -euo pipefail
-action=$1 target=${2:-}
+action=$1 target=${2:-} again=${3:-}
 cd "$(dirname "$0")/.."
 . ./env
 . remote/targets.sh
@@ -44,7 +46,7 @@ wait_for_port() {
 }
 
 # start_server WHY starts the program of the target on empty local
-# directories.
+# directories, and notes how long that took unless WHY is empty.
 start_server() {
     local start port=2049
     case $kind in
@@ -93,7 +95,9 @@ TOML
         journalctl --unit=$unit --no-pager --lines=50 >&2
         return 1
     fi
-    printf '%s\t%s\n' "$1" "$(echo "$(date +%s.%N) $start" | awk '{ printf "%.3f", $1 - $2 }')" >>"$out/startup.tsv"
+    if [ -n "$1" ]; then
+        printf '%s\t%s\n' "$1" "$(echo "$(date +%s.%N) $start" | awk '{ printf "%.3f", $1 - $2 }')" >>"$out/startup.tsv"
+    fi
 }
 
 stop_server() {
@@ -112,7 +116,11 @@ start)
     ;;
 restart)
     stop_server
-    start_server "after the writes"
+    if [ -n "$again" ]; then
+        start_server ""
+    else
+        start_server "after the writes"
+    fi
     ;;
 stop)
     status=0
