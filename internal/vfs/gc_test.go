@@ -887,6 +887,39 @@ func TestGCMergesSmallSegments(t *testing.T) {
 	}
 }
 
+// TestGCMergeSharesUploads checks that the files of a merge are pointed to
+// their copies at the same time, so that their commits share uploads of the
+// metadata. One after the other, each waits for S3 by itself: on a real S3 a
+// merge of 5,351 files took 12 minutes, and the server did little else.
+func TestGCMergeSharesUploads(t *testing.T) {
+	objs := objstore.NewInject(objstore.NewMemory())
+	// The real metadata store, which uploads what is committed.
+	env := newEnvOn(t, objs, openLazyMeta(t, objs, 0))
+	const files, size = 30, 5000
+	for i := range files {
+		ino := env.create(alice, RootIno, fmt.Sprint("f", i), 0o644).Ino
+		env.write(alice, ino, 0, pattern(size, byte(i)))
+		env.commit(ino)
+	}
+	var uploads atomic.Int64
+	objs.SetHook(func(op objstore.Op, key string) error {
+		if op == objstore.OpPut && strings.Contains(key, "/meta/") {
+			uploads.Add(1)
+			time.Sleep(20 * time.Millisecond)
+		}
+		return nil
+	})
+	s := env.gc(GCOptions{MergeBelow: 100_000})
+	objs.SetHook(nil)
+	if s.MergedSegments != files || s.MergedBytes != files*size {
+		t.Fatalf("%+v", s)
+	}
+	if n := uploads.Load(); n == 0 || n > files/3 {
+		t.Errorf("pointing %d files to their copies took %d uploads of the metadata", files, n)
+	}
+	env.checkInvariants()
+}
+
 // TestGCMergeNeedsEnough checks that small segments are left alone when
 // together they would make a small segment again, unless they are sparse.
 func TestGCMergeNeedsEnough(t *testing.T) {
