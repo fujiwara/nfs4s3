@@ -190,6 +190,7 @@ func DefaultGCOptions() GCOptions {
 		StrayAge:        24 * time.Hour,
 		RepackThreshold: 0.5,
 		RepackLimit:     1 << 30,
+		MergeBelow:      1 << 20,
 	}
 }
 

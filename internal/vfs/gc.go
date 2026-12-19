@@ -36,6 +36,13 @@ type GCOptions struct {
 	// RepackLimit bounds the bytes one run copies into new segments.
 	// Zero means no limit.
 	RepackLimit int64
+
+	// MergeBelow is the size of referenced data below which a segment
+	// is small: small segments are copied together into larger ones,
+	// when there is that much to copy. Files that are written one by
+	// one leave a segment each, and reading them takes a request each.
+	// Zero or less merges none.
+	MergeBelow int64
 }
 
 // GCStats is what one run of the garbage collection saw and did.
@@ -53,6 +60,13 @@ type GCStats struct {
 	// What the scan of the extents saw.
 	Extents    uint64
 	MaxExtents uint64 // of one file
+
+	// SmallSegments counts the segments with less referenced data than
+	// MergeBelow, MergedSegments those of them that this run copied
+	// into larger ones, and MergedBytes what it copied.
+	SmallSegments  int
+	MergedSegments int
+	MergedBytes    uint64
 
 	DeletedSegments int // unreferenced for longer than the grace time
 	DeletedBytes    uint64
@@ -73,9 +87,10 @@ type GCStats struct {
 // String summarizes the stats in one line.
 func (s GCStats) String() string {
 	return fmt.Sprintf("%d segments with %d bytes, %d referenced; deleted %d segments (%d bytes) and %d stray objects; "+
-		"%d segments and %d stray objects wait; repacked %d segments (%d bytes)",
+		"%d segments and %d stray objects wait; repacked %d segments (%d bytes); merged %d of %d small segments (%d bytes)",
 		s.Segments, s.SegmentBytes, s.LiveBytes, s.DeletedSegments, s.DeletedBytes, s.DeletedStrays,
-		s.WaitingSegments, s.WaitingStrays, s.RepackedSegments, s.RepackedBytes)
+		s.WaitingSegments, s.WaitingStrays, s.RepackedSegments, s.RepackedBytes,
+		s.MergedSegments, s.SmallSegments, s.MergedBytes)
 }
 
 // flights tells which segments may still gain references.
@@ -196,6 +211,8 @@ func (fs *FS) GC(ctx context.Context, opts GCOptions) (GCStats, error) {
 	fs.gcTotals.deletedStrays.Add(uint64(stats.DeletedStrays))
 	fs.gcTotals.repackedSegments.Add(uint64(stats.RepackedSegments))
 	fs.gcTotals.repackedBytes.Add(stats.RepackedBytes)
+	fs.gcTotals.mergedSegments.Add(uint64(stats.MergedSegments))
+	fs.gcTotals.mergedBytes.Add(stats.MergedBytes)
 	if err != nil {
 		fs.gcTotals.failures.Add(1)
 		return stats, storeError(err)
@@ -212,6 +229,7 @@ type gcTotals struct {
 	deletedSegments, deletedBytes   atomic.Uint64
 	deletedStrays                   atomic.Uint64
 	repackedSegments, repackedBytes atomic.Uint64
+	mergedSegments, mergedBytes     atomic.Uint64
 	lastRun                         atomic.Int64
 }
 
@@ -235,6 +253,7 @@ type Stats struct {
 	DeletedSegments, DeletedBytes   uint64
 	DeletedStrays                   uint64
 	RepackedSegments, RepackedBytes uint64
+	MergedSegments, MergedBytes     uint64
 }
 
 // Stats returns the counts of the file system.
@@ -250,6 +269,8 @@ func (fs *FS) Stats() Stats {
 		DeletedStrays:    fs.gcTotals.deletedStrays.Load(),
 		RepackedSegments: fs.gcTotals.repackedSegments.Load(),
 		RepackedBytes:    fs.gcTotals.repackedBytes.Load(),
+		MergedSegments:   fs.gcTotals.mergedSegments.Load(),
+		MergedBytes:      fs.gcTotals.mergedBytes.Load(),
 	}
 	if ns := fs.gcTotals.lastRun.Load(); ns != 0 {
 		st.GCLastRun = time.Unix(0, ns)
@@ -357,7 +378,7 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 	slices.SortFunc(ordered, func(a, b *gcSegment) int { return bytes.Compare(a.id[:], b.id[:]) })
 
 	now := fs.opts.Now()
-	var sparse, dead []*gcSegment
+	var sparse, small, dead []*gcSegment
 	seenDead := make(map[segment.ID]time.Time)
 	for _, s := range ordered {
 		stats.Segments++
@@ -386,7 +407,12 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 			}
 			stats.AccountedBytes += uint64(unaccounted)
 		}
-		if s.ratio() < opts.RepackThreshold {
+		switch {
+		case opts.MergeBelow > 0 && s.live < uint64(opts.MergeBelow):
+			// Rewritten alone it would be a small segment again.
+			small = append(small, s)
+			stats.SmallSegments++
+		case s.ratio() < opts.RepackThreshold:
 			sparse = append(sparse, s)
 		}
 	}
@@ -407,6 +433,9 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 		if err := fs.repack(ctx, opts, sparse, &stats); err != nil {
 			return stats, err
 		}
+	}
+	if err := fs.merge(ctx, opts, small, &stats); err != nil {
+		return stats, err
 	}
 	return stats, nil
 }
@@ -532,22 +561,10 @@ func (fs *FS) repack(ctx context.Context, opts GCOptions, sparse []*gcSegment, s
 		budget += int64(s.live)
 		chosen[s.id] = nil
 	}
-	err := fs.scan(ctx, []byte{kindExtent}, nil, func(kv metastore.KV) (bool, error) {
-		off, ok := parseExtentKey(kv.Key)
-		if !ok {
-			return false, fmt.Errorf("%w: extent key", ErrCorrupt)
+	err := fs.extentsOf(ctx, func(x repackExtent) {
+		if _, ok := chosen[x.ext.Segment]; ok {
+			chosen[x.ext.Segment] = append(chosen[x.ext.Segment], x)
 		}
-		e, err := decodeExtent(off, kv.Value)
-		if err != nil {
-			return false, err
-		}
-		if e.inline() {
-			return true, nil
-		}
-		if _, ok := chosen[e.Segment]; ok {
-			chosen[e.Segment] = append(chosen[e.Segment], repackExtent{binary.BigEndian.Uint64(kv.Key[1:]), e})
-		}
-		return true, nil
 	})
 	if err != nil {
 		return err
@@ -557,7 +574,7 @@ func (fs *FS) repack(ctx context.Context, opts GCOptions, sparse []*gcSegment, s
 		if !ok || len(extents) == 0 {
 			continue
 		}
-		moved, skipped, err := fs.repackSegment(ctx, s.id, extents)
+		moved, skipped, err := fs.repackExtents(ctx, extents)
 		stats.RepackedBytes += moved
 		stats.SkippedBytes += skipped
 		if err != nil {
@@ -568,24 +585,110 @@ func (fs *FS) repack(ctx context.Context, opts GCOptions, sparse []*gcSegment, s
 	return nil
 }
 
-// repackSegment moves the given extents of one segment into new segments.
-// It returns the bytes it moved, and the bytes it copied in vain because
-// their extents had changed by the time it came to commit.
-func (fs *FS) repackSegment(ctx context.Context, id segment.ID, extents []repackExtent) (moved, skipped uint64, err error) {
-	defer fs.flights.begin()()
-	key := segment.Key(fs.opts.FSID, id)
-	records := make([]record, len(extents))
-	for i, x := range extents {
-		e := x.ext
-		// Not through the cache: this data is on its way out.
-		data, err := segment.ReadRange(ctx, fs.objs, key, e.RecordOffset+uint64(e.Skip), uint64(e.Length))
+// extentsOf calls fn with every extent that points into a segment, in the
+// order of the files and of their offsets.
+func (fs *FS) extentsOf(ctx context.Context, fn func(repackExtent)) error {
+	return fs.scan(ctx, []byte{kindExtent}, nil, func(kv metastore.KV) (bool, error) {
+		off, ok := parseExtentKey(kv.Key)
+		if !ok {
+			return false, fmt.Errorf("%w: extent key", ErrCorrupt)
+		}
+		e, err := decodeExtent(off, kv.Value)
 		if err != nil {
-			return 0, 0, err
+			return false, err
 		}
-		if e.Skip == 0 && e.Length == e.RecordLength && segment.Checksum(data) != e.RecordChecksum {
-			return 0, 0, fmt.Errorf("%w: %s: checksum mismatch of the record at %d", segment.ErrCorrupt, key, e.RecordOffset)
+		if !e.inline() {
+			fn(repackExtent{binary.BigEndian.Uint64(kv.Key[1:]), e})
 		}
-		records[i] = record{x.ino, e.Offset, data}
+		return true, nil
+	})
+}
+
+// merge copies what the small segments hold into segments of the usual
+// size. That is worth it when together they make more than a small segment;
+// those that are also sparse are rewritten in any case, to free their
+// space.
+func (fs *FS) merge(ctx context.Context, opts GCOptions, small []*gcSegment, stats *GCStats) error {
+	var live uint64
+	for _, s := range small {
+		live += s.live
+	}
+	all := len(small) > 1 && live >= uint64(opts.MergeBelow)
+	chosen := make(map[segment.ID]bool)
+	var budget int64
+	for _, s := range small {
+		if !all && s.ratio() >= opts.RepackThreshold {
+			continue
+		}
+		if opts.RepackLimit > 0 && budget+int64(s.live) > opts.RepackLimit && len(chosen) > 0 {
+			break
+		}
+		budget += int64(s.live)
+		chosen[s.id] = true
+	}
+	if len(chosen) == 0 {
+		return nil
+	}
+	// In the order of the files, so that what is read together lies
+	// together.
+	var extents []repackExtent
+	err := fs.extentsOf(ctx, func(x repackExtent) {
+		if chosen[x.ext.Segment] {
+			extents = append(extents, x)
+		}
+	})
+	if err != nil {
+		return err
+	}
+	for len(extents) > 0 {
+		// One segment's worth at a time, cut between files.
+		var size int64
+		n := 0
+		for n < len(extents) && (size < fs.opts.SegmentTargetSize || extents[n].ino == extents[n-1].ino) {
+			size += int64(extents[n].ext.Length)
+			n++
+		}
+		moved, skipped, err := fs.repackExtents(ctx, extents[:n])
+		stats.MergedBytes += moved
+		stats.SkippedBytes += skipped
+		if err != nil {
+			return err
+		}
+		extents = extents[n:]
+	}
+	stats.MergedSegments += len(chosen)
+	return nil
+}
+
+// repackReaders is how many extents are read at a time for a move.
+const repackReaders = 16
+
+// repackExtents copies extents into new segments and points the files
+// there. The extents are in the order of their files. It is a move of
+// tla/Gc.tla.
+func (fs *FS) repackExtents(ctx context.Context, extents []repackExtent) (moved, skipped uint64, err error) {
+	defer fs.flights.begin()()
+	records := make([]record, len(extents))
+	var g errgroup.Group
+	g.SetLimit(repackReaders)
+	for i, x := range extents {
+		g.Go(func() error {
+			e := x.ext
+			key := segment.Key(fs.opts.FSID, e.Segment)
+			// Not through the cache: this data is on its way out.
+			data, err := segment.ReadRange(ctx, fs.objs, key, e.RecordOffset+uint64(e.Skip), uint64(e.Length))
+			if err != nil {
+				return err
+			}
+			if e.Skip == 0 && e.Length == e.RecordLength && segment.Checksum(data) != e.RecordChecksum {
+				return fmt.Errorf("%w: %s: checksum mismatch of the record at %d", segment.ErrCorrupt, key, e.RecordOffset)
+			}
+			records[i] = record{x.ino, e.Offset, data}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return 0, 0, err
 	}
 	stored, err := fs.packer.pack(ctx, records)
 	if err != nil {
@@ -598,7 +701,7 @@ func (fs *FS) repackSegment(ctx context.Context, id segment.ID, extents []repack
 		for end < len(extents) && extents[end].ino == extents[start].ino {
 			end++
 		}
-		m, s, err := fs.repackFile(ctx, id, extents[start:end], stored[start:end])
+		m, s, err := fs.repackFile(ctx, extents[start:end], stored[start:end])
 		moved += m
 		skipped += s
 		if err != nil {
@@ -611,12 +714,14 @@ func (fs *FS) repackSegment(ctx context.Context, id segment.ID, extents []repack
 	return moved, skipped, nil
 }
 
-func (fs *FS) repackFile(ctx context.Context, id segment.ID, extents []repackExtent, stored []packed) (moved, skipped uint64, err error) {
+func (fs *FS) repackFile(ctx context.Context, extents []repackExtent, stored []packed) (moved, skipped uint64, err error) {
 	ino := extents[0].ino
 	defer fs.lock(ino)()
 	var b metastore.Batch
 	now := fs.now()
 	unused := make(map[segment.ID]uint64)
+	// left is what moves away, by the segment it was in.
+	left := make(map[segment.ID]uint64)
 	seen := make(map[segment.ID]bool)
 	for i, x := range extents {
 		s := stored[i]
@@ -644,10 +749,11 @@ func (fs *FS) repackFile(ctx context.Context, id segment.ID, extents []repackExt
 			RecordChecksum: s.ref.Checksum,
 		}).encode())
 		moved += uint64(s.ref.Length)
+		left[x.ext.Segment] += uint64(s.ref.Length)
 	}
 	freeID := segment.NewID()
-	if moved > 0 {
-		b.Put(segmentFreeKey(id, freeID), encodeSegmentFree(moved))
+	for seg, n := range left {
+		b.Put(segmentFreeKey(seg, freeID), encodeSegmentFree(n))
 	}
 	for seg, n := range unused {
 		b.Put(segmentFreeKey(seg, freeID), encodeSegmentFree(n))
@@ -681,7 +787,8 @@ func (fs *FS) gcLoop(ctx context.Context) {
 		default:
 			fs.opts.Logger.Info("garbage collection", "segments", stats.Segments, "bytes", stats.SegmentBytes,
 				"live_bytes", stats.LiveBytes, "deleted_segments", stats.DeletedSegments, "deleted_bytes", stats.DeletedBytes,
-				"deleted_strays", stats.DeletedStrays, "repacked_segments", stats.RepackedSegments, "repacked_bytes", stats.RepackedBytes)
+				"deleted_strays", stats.DeletedStrays, "repacked_segments", stats.RepackedSegments, "repacked_bytes", stats.RepackedBytes,
+				"small_segments", stats.SmallSegments, "merged_segments", stats.MergedSegments, "merged_bytes", stats.MergedBytes)
 		}
 	}
 }

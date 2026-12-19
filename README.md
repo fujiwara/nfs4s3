@@ -70,6 +70,7 @@ Data in S3 is never overwritten. A file that is overwritten, truncated or remove
 
 - A segment that nothing refers to is deleted, after it has been so for `--gc-grace` (default 1h).
 - A segment of which less than `--repack-threshold` (default 0.5) is still in use is rewritten: what is in use is copied into a new segment, and the old one becomes unreferenced.
+- Segments with less than `--gc-merge-below` (default 1MiB) in use are copied together into segments of the usual size, once there is that much to copy. Files that are written one at a time get a segment each, and without this a read of each that is not cached takes a request to S3.
 - An object that the metadata does not know, which a server leaves behind when it stops right after an upload, is deleted when it is older than `--gc-stray-age` (default 24h).
 
 `nfs4s3 gc` does the same once, without serving and without the waiting times. It opens the file system as `serve` does, so a server that serves it stops. To have a running server collect now, send `POST /gc` to its admin endpoint.
@@ -108,7 +109,7 @@ The metrics, all prefixed `nfs4s3.`:
 | `meta.commit.pending` | How long the change in progress has been waiting for S3, in seconds. While it grows, nothing can change the file system |
 | `write_buffer.size`, `write_buffer.limit`, `write.refused` | Written data not uploaded yet, and writes that clients had to repeat because the buffer was full |
 | `cache.blocks{source}` | Blocks read from the cache in memory, from the cache on disk, and from S3 |
-| `gc.runs`, `gc.failures`, `gc.last_run`, `gc.deleted.segments`, `gc.deleted.size`, `gc.deleted.strays`, `gc.repacked.segments`, `gc.repacked.size` | What the garbage collection did |
+| `gc.runs`, `gc.failures`, `gc.last_run`, `gc.deleted.segments`, `gc.deleted.size`, `gc.deleted.strays`, `gc.repacked.segments`, `gc.repacked.size`, `gc.merged.segments`, `gc.merged.size` | What the garbage collection did |
 | `segments`, `segments.size`, `segments.live_size`, `segments.waiting`, `segments.by_live_ratio{ratio}`, `extents`, `file.extents.max` | What the last run of the garbage collection saw: how much is stored, how much of it is in use, and how fragmented the worst file is |
 
 Durations are histograms in seconds, sizes are in bytes, and counters are cumulative. The metrics that Litestream (`litestream_`) and the Go runtime (`go_`, `process_`) keep for Prometheus are sent along, under their Prometheus names.
