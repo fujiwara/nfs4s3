@@ -1,6 +1,7 @@
 package sqlitestore
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -183,5 +184,69 @@ func TestFencedLazyWriter(t *testing.T) {
 	b.Put([]byte("after"), []byte("v"))
 	if err := old.CommitLazy(t.Context(), &b); !errors.Is(err, metastore.ErrFenced) {
 		t.Errorf("CommitLazy of a fenced writer: %v, want ErrFenced", err)
+	}
+}
+
+// TestSyncWaitsForACommitOnItsWay checks Sync on a store without lazy
+// commits: a commit is applied, and readers see it, before its upload has
+// arrived, and Sync must not return before that.
+func TestSyncWaitsForACommitOnItsWay(t *testing.T) {
+	for _, pipeline := range []int{1, 4} {
+		t.Run(fmt.Sprint("pipeline ", pipeline), func(t *testing.T) {
+			gated := &gateStore{Store: objstore.NewMemory()}
+			s := openStore(t, gated, withPipeline(pipeline))
+			gated.hold()
+			committed := commitAsync(t, s, "k")
+			gate := gated.waitGates(t, 1)[0]
+			waitFor(t, "the commit to be applied", func() bool {
+				v, err := s.Get(t.Context(), []byte("k"))
+				return err == nil && v != nil
+			})
+			synced := make(chan error, 1)
+			go func() { synced <- s.Sync(context.Background()) }()
+			if !pending(synced) {
+				t.Fatal("Sync returned while a commit that readers see is not uploaded")
+			}
+			gate.pass <- nil
+			if err := <-synced; err != nil {
+				t.Fatalf("Sync: %v", err)
+			}
+			if err := <-committed; err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// TestSyncBehindAnUploadThatWasGivenUp is tla/Lazy.fails.cfg: the store is
+// closed while a commit cannot be uploaded, and a Sync waits behind it.
+func TestSyncBehindAnUploadThatWasGivenUp(t *testing.T) {
+	for _, lazy := range []time.Duration{0, time.Hour} {
+		t.Run(fmt.Sprint("lazy ", lazy), func(t *testing.T) {
+			inject := objstore.NewInject(objstore.NewMemory())
+			s := openStore(t, inject, withLazy(lazy))
+			down := errors.New("the object store is down")
+			inject.SetHook(func(op objstore.Op, key string) error {
+				if op == objstore.OpPut {
+					return down
+				}
+				return nil
+			})
+			committed := commitAsync(t, s, "k")
+			waitFor(t, "the upload to be tried again", func() bool { return s.Stats().SyncRetries > 0 })
+			synced := make(chan error, 1)
+			go func() { synced <- s.Sync(context.Background()) }()
+			// The Sync is queued behind the commit.
+			time.Sleep(50 * time.Millisecond)
+			closed := make(chan error, 1)
+			go func() { closed <- s.Close(context.Background()) }()
+			if err := <-committed; !errors.Is(err, metastore.ErrClosed) {
+				t.Errorf("Commit = %v, want %v", err, metastore.ErrClosed)
+			}
+			if err := <-synced; err == nil {
+				t.Error("Sync succeeded behind a commit that is not in S3")
+			}
+			<-closed
+		})
 	}
 }

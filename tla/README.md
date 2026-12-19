@@ -18,6 +18,8 @@ $ tla/check.sh Replay     # those of one module
 | [`Replay.tla`](Replay.tla) | A call that is not idempotent (remove, rename, link, mkdir), sent again by its client after the server restarted | see below |
 | [`Takeover.tla`](Takeover.tla) | Becoming the writer of the metadata store: the head object, generations, commits of a writer that was replaced, writes of the head whose outcome is not told | see below |
 | [`Gc.tla`](Gc.tla) | The garbage collection of segments against flushes and restarts | see below |
+| [`Lazy.tla`](Lazy.tla) | Which requests the commit loop of the metadata store answers, and what is in S3 by then | see below |
+| [`Pending.tla`](Pending.tla) | What the metadata store reports about the commit in progress, which the health check reads | see below |
 | [`Clients.tla`](Clients.tla) | The records of the clients against expiry, the grace period and restarts | see below |
 
 ### Replay
@@ -78,7 +80,7 @@ Flushes upload a segment and commit its record and an extent of a file; a segmen
 
 The properties:
 
-- `NoDangling`: the segment that an extent points to exists.
+- `NoDangling`: the segment that an extent points to exists, for the extents the server sees and for those that are in S3, which the next server sees after a restart.
 - `Recorded`: it has a record, so the garbage collection knows it.
 
 | Configuration | Garbage collection | Result |
@@ -87,12 +89,55 @@ The properties:
 | `Gc.grace.cfg` | as it was until this model: asks which segments are in flight before it reads the records; with the grace time | holds |
 | `Gc.early.fails.cfg` | the same without the grace time (`--gc-grace 0`) | violated |
 | `Gc.fails.cfg` | without flights | violated |
+| `Gc.applied.fails.cfg` | deletes on what it read, without waiting until that is in S3; with the grace time | violated |
 
 `Gc.early.fails.cfg` is a mistake the model found in the code. A segment that is created after the run asked for the flights, and recorded by the commit of its first flush before the run reads the records, is unknown to the answer and yet among the records. If the file of that flush is removed, the segment has no reference, and the run deletes it while a second flush is about to commit an extent that points into it. The grace time covered it: it takes two runs to delete a segment, and by the second the segment is known to be in flight or has all its references. The grace time is there for readers, and nothing was meant to depend on it. The run now asks after it read the records; `TestGCLeavesNewFlightsAlone` is the case.
 
+`Gc.applied.fails.cfg` is a second mistake the model found, once it told what is applied to the local database from what is in S3. Who changes the metadata waits for the upload under a lock; the run takes no such lock and reads what is applied. A file is removed, the run sees its segment without references, in two runs, and deletes the object; the server goes away before the removal has arrived, and the next one restores a file that points to the object that is gone. The run now waits, before it deletes an object, until what it read is in S3 (`WaitDurable`). It did so only with `--async`. `TestGCWaitsForWhatItRead` is this sequence up to the deletion.
+
 Time is not in the model: neither the readers that the grace time is for, nor the age below which an object without a record is kept.
 
-The configurations are small so that the check takes seconds. `Gc.cfg` and `Gc.grace.cfg` were also checked once with three flushes (20 and 65 million states).
+The configurations are small so that the check takes a minute. `Gc.cfg` and `Gc.grace.cfg` were also checked once with three flushes (20 and 65 million states).
+
+### Lazy
+
+The commit loop of the metadata store takes requests in groups: batches that wait for S3, batches that are answered when they are applied locally (`--async`), and `Sync`, which asks that everything applied before it be in S3. A group in which nobody waits is not uploaded, and the loop counts its batches; a group with nothing to upload, by that count, is answered without an upload. An upload is tried until it succeeds, and given up only when the store is closed.
+
+The properties:
+
+- `SyncDurable`: who was told that its batch, or everything before its `Sync`, is in S3 was told the truth.
+- `ClosedDurable`: a store that ended without giving up an upload left nothing behind.
+
+| Configuration | Loop | Result |
+|---|---|---|
+| `Lazy.cfg` | refuses every request after an upload was given up | holds |
+| `Lazy.fails.cfg` | goes on, as it was | violated |
+
+`Lazy.fails.cfg`: a group is applied, its upload is given up because the store is closed, and its callers get the error. The count knows nothing of its batches, so a `Sync` that was waiting behind it is answered at once. That takes a `Sync` under way while the store is closed, which the server does not do; the garbage collection relies on `Sync` since it waits for what it read, so the loop is held to it. `TestSyncBehindAnUploadThatWasGivenUp` is this sequence.
+
+### Pending
+
+The store reports since when a commit has been waiting for S3, and `/healthz` calls the server stuck when that is too long ago. Two loops touch the value: the commit loop, which notes a group of commits and uploads it, and the settle loop, which answers the groups in order when they have arrived. A group is its number, which stands for the time it began.
+
+The properties:
+
+- `Shown`: while a group waits for S3, the store says that something waits.
+- `NotLate`: what it reports began no later than any group that waits, so a wait never looks shorter than it is.
+- `AnsweredIsGone`: a caller that was answered does not find its own commit in progress.
+- `Quiet`: when all is done, nothing is reported.
+
+| Configuration | The value is | Result |
+|---|---|---|
+| `Pending.cfg` | the first of a list of the groups that were noted and are not over: the store as it is | holds |
+| `Pending.fails.cfg` | one variable that both loops set, cleared after the callers of a group were answered: the store as it was | violated |
+| `Pending.before.fails.cfg` | the same variable, cleared before the callers are answered | violated |
+
+The violations that TLC finds:
+
+- `Pending.fails.cfg`, `AnsweredIsGone`: a commit is answered, and its caller reads that a commit is pending. A test did exactly this and failed now and then.
+- `Pending.before.fails.cfg`, `Shown`: the settle loop ends group 1 while the commit loop uploads group 2. No group is queued, so the value is cleared: nothing is reported while group 2 waits, and if its upload never ends the health check never says so. `TestPendingSinceWhileTheNextGroupUploads` is this sequence. The same variable also breaks `NotLate` and `AnsweredIsGone`.
+
+The model was written after the first of these was found by a test, to see what else one variable shared by two loops gets wrong.
 
 ### Clients
 

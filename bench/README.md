@@ -41,7 +41,9 @@ For each target, one after the other:
 1. The server starts the program of the target on a new file system (`nfs4s3`, ZeroFS; nothing for EFS, Mountpoint and the local volume).
 2. The client mounts it and runs what writes: sequential writes, random writes with and without `fsync`, small files, a source tree.
 3. The server is stopped and started with empty local directories, and the time of the start is noted.
-4. The client mounts again and reads what was written: random reads, a sequential read that is the cold one, the same again warm.
+4. The client mounts again and reads what was written, in phases: a sequential read with each number of jobs, random reads of each size and depth, and all random reads once more. Before every phase the server is started again with empty local directories, so that a phase finds nothing of what another read.
+   - *Cold* is the first pass of a sequential read, and the one random read job of a phase. A long random read job is cold only at its beginning: what it reads stays with the server.
+   - *Warm* is the sequential read again, and the random reads after the whole file was read once.
 5. The server is stopped; `nfs4s3 fsck --verify-data` checks what is in the bucket.
 
 Mountpoint runs only what creates and reads whole files. On EFS the jobs are bounded by size and run once, because it charges by the byte.

@@ -11,7 +11,10 @@
 
 - A change that makes a design decision adds an ADR to `docs/ADR/` in the same commit: the next number, the format of the existing ones, with what was measured and what was not verified.
 - Limits and things left undone go into `docs/known-issues.md`.
-- A change to how commits reach S3, to takeover or fencing, or to the garbage collection is modelled in `tla/` first; `make test-tla` must pass.
+- Logic that loses or corrupts data, or grants two clients the same thing, when its steps happen in the wrong order is modelled in `tla/` before it is written or changed; `make test-tla` must pass. That is: whatever depends on an order between concurrent actors or across a crash. How commits reach S3, takeover and fencing, the garbage collection, the records of clients across a restart, and what the server reports about its own health are modelled.
+  - The model states what must hold as properties, and keeps the way that is wrong as a `<Module>.<name>.fails.cfg`.
+  - A sequence that a model finds becomes a Go test of that sequence.
+  - When such a mistake is found some other way, the model is extended until it finds it too.
 - `docs/design.md` is the original design, in Japanese. Everything else in the repository is in English.
 
 ## Checking a change

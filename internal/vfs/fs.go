@@ -251,8 +251,11 @@ type FS struct {
 	meta metastore.Store
 	// lazy is meta when changes are acknowledged early, or nil.
 	lazy metastore.Lazy
-	objs objstore.Store
-	opts Options
+	// syncer is meta when its readers see changes before they are in S3,
+	// or nil.
+	syncer metastore.Syncer
+	objs   objstore.Store
+	opts   Options
 
 	id      uint64
 	handles *HandleCodec
@@ -325,6 +328,8 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 			return nil, errors.New("vfs: the metadata store cannot acknowledge changes before they are persisted")
 		}
 	}
+	// A store without it has every change in S3 when a reader sees it.
+	syncer, _ := meta.(metastore.Syncer)
 	v, err := meta.Get(ctx, keyFormat)
 	if err != nil {
 		return nil, err
@@ -357,6 +362,7 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 		ra:       make(map[uint64]*readState),
 		raSlots:  make(chan struct{}, readAheadSlots),
 		lazy:     lazy,
+		syncer:   syncer,
 		flights:  newFlights(),
 	}
 	fs.packer = newPacker(fs, opts.Uploaders, opts.GroupCommitWindow)
@@ -529,6 +535,17 @@ func (fs *FS) commitLazy(ctx context.Context, b *metastore.Batch) error {
 func (fs *FS) persisted(ctx context.Context) error {
 	if fs.lazy != nil {
 		return fs.lazy.Sync(ctx)
+	}
+	return nil
+}
+
+// durable waits until every change that a reader of the metadata can see
+// by now is in S3. It is for those who read without the locks that the
+// ones who change hold until their commit has returned, and then do what a
+// restart cannot take back: see tla/Gc.tla, WaitDurable.
+func (fs *FS) durable(ctx context.Context) error {
+	if fs.syncer != nil {
+		return fs.syncer.Sync(ctx)
 	}
 	return nil
 }
