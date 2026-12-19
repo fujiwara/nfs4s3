@@ -7,6 +7,7 @@
 #   bench/run.sh variations  the settings of nfs4s3 that the plan varies
 #   bench/run.sh small       small files that are read after a restart
 #   bench/run.sh tree        a large tree, written while the collection runs
+#   bench/run.sh writes      the random writes of full and the start after them
 #
 # It needs the aws CLI with credentials for the account (AWS_PROFILE), jq, go
 # and the state of Terraform. The instances are reached through Systems

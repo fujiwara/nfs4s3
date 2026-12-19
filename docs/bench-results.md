@@ -1,6 +1,6 @@
-# Benchmark on EC2, 2026-12-18
+# Benchmark on EC2, 2026-12-18 and 2026-12-19
 
-The first run of the plan in [bench-plan.md](bench-plan.md), with the scripts in [`bench/`](../bench/README.md). What was run, what came out, what went wrong, and what to look into next.
+The first run of the plan in [bench-plan.md](bench-plan.md), with the scripts in [`bench/`](../bench/README.md). What was run, what came out, what went wrong, and what to look into next. `nfs4s3` was measured again a day later, after the changes that the first run led to: [`nfs4s3` again](#nfs4s3-again-2026-12-19).
 
 ## Setup
 
@@ -99,7 +99,117 @@ This is changed since: every read phase starts on a server that has kept nothing
 
 A `PUT` takes the same time up to 1 MiB and grows with the size beyond. These are what a local test with `S3FAULT_ARGS` should imitate: one delay for all requests is not it.
 
-## What went wrong
+## `nfs4s3` again, 2026-12-19
+
+After the changes of [ADR 0026](ADR/0026-read-path-and-flush-cost.md) to [ADR 0029](ADR/0029-merge-small-segments.md). Only the `nfs4s3` targets ran; the numbers of the other targets are those of the day before, on the same instances, which were stopped in between. A difference of a tenth between the days may be the day.
+
+| Run | What | Time |
+|---|---|---:|
+| `small` | six settings: with and without the merging of small segments, `--inline-threshold 900`, each with and without `--async all`; a tree of 4,463 files (git 2.45.0) that is kept and read after a restart | 135 min |
+| `sync` | the five settings of `nfs4s3` that wait for S3 | 49 min |
+| `full` | `nfs4s3-async-all` | 76 min |
+| `writes` | the random writes of `full` and the start after them, with the default threshold and with 900 bytes, `--async all` | 39 min |
+
+No job failed, and `fsck --verify-data` found no problem on any target. The summaries are in `bench/results/20261219-*`.
+
+### Where every change waits for S3
+
+Nothing changed, as it should not: the time is the round trips to S3.
+
+| | 2026-12-18 | 2026-12-19 |
+|---|---:|---:|
+| Random write with fsync, 1 job, IOPS | 24 | 24 |
+| Random write with fsync, 16 jobs, IOPS | 162 | 162 |
+| The same with `--commit-pipeline 8` | 243 | 259 |
+| Random write without fsync, IOPS | 10,951 | 10,223 |
+| Sequential write, 1 / 4 jobs, MiB/s | 158 / 177 | 155 / 181 |
+| 200 small files created, 1 job, s | 16.7 | 17.2 |
+| Start after the writes, s | 2.4 | 2.3 |
+
+The sequential read of a file of 128 MiB right after a start is 152 MiB/s with one job and 271 with four. The run of the day before has no number for that.
+
+### Where nothing waits for S3 (`--async all`)
+
+Medians of three repetitions.
+
+| | 2026-12-18 | 2026-12-19 |
+|---|---:|---:|
+| Random write with fsync, 1 job, IOPS | 245 | 2,300 |
+| Random write with fsync, 16 jobs, IOPS | 1,689 | 4,165 |
+| Random write without fsync, IOPS | 58,758 | 58,589 |
+| Sequential write, 1 / 4 jobs, MiB/s | 246 / 261 | 278 / 263 |
+| Sequential read from S3, 1 job, MiB/s | 78 | 270 |
+| Sequential read from S3, 4 jobs, MiB/s | 194–200 | 450 |
+| Sequential read again, 1 / 4 jobs, MiB/s | | 592 / 592 |
+| Random read 4k, depth 1, right after a start, IOPS | | 11 |
+| Random read 64k, depth 1, right after a start, IOPS | | 14 |
+| Random read 4k, depth 1 / 16, the file read before, IOPS | | 2,967 / 9,422 |
+| Random read 64k, depth 16, the file read before, MiB/s | | 518 |
+| 10,000 small files created, 1 job, s | 37.6 | 36.3 |
+| 10,000 small files listed, s | 6.8 | 10.9 |
+| 10,000 small files removed, s | 11.3 | 11.3 |
+| Linux tree unpacked, s | 464 | 506 |
+| Linux tree, `git add`, s | 1,120 | 714 |
+| Linux tree, `git status`, s | 17 | 18 |
+| Linux tree removed, s | 204 | 190 |
+| Start after the writes, s | 40.5 | 62.4 |
+
+- Items 1 to 3 of the list below are done: reading from S3 is 2.3 to 3.5 times as fast, a write with `fsync` 2.5 to 9 times.
+- The random reads of the day before were 3,562 IOPS (4k, depth 16) and 211 MiB/s (64k), on caches that were filled in part: they compare with neither row.
+- **A random read right after a start takes 90 ms**: one `GET` of a block of 1 MiB, 89 ms on average, for 4 KiB. Mountpoint does 10 a second without its cache. Not looked into.
+- **The start after the writes got longer**, item 4 below: the database was 1.70 GB, its restore took 44 s, and the snapshot that a start uploads for its new generation the rest. More writes with `fsync` in the same time leave more inline data. See the next table.
+- Listing 10,000 files took 4 s longer. Not looked into; the day before said it is likely the client.
+
+### The inline threshold, where nothing waits for S3
+
+The random writes of `full` (a file of 256 MiB, three repetitions of 60 s with `fsync` and one and 16 jobs, and without), `--async all`:
+
+| | `--inline-threshold` 4 KiB | 900 bytes |
+|---|---:|---:|
+| Metadata database after the writes | 1.33 GB | 64 MB |
+| Start after the writes, s | 51.4 | 3.3 |
+| Random write with fsync, 1 job, IOPS | 2,250 | 2,852 |
+| Random write with fsync, 16 jobs, IOPS | 4,371 | 10,361 |
+| Random write without fsync, IOPS | 63,417 | 54,911 |
+| Sequential write, 1 job, MiB/s | 252 | 283 |
+
+With the default, every write of 4 KiB goes into the database, and the file of the database keeps the size it once had. Where every change waits for S3 the lower threshold costs a writer that syncs alone half its rate (next table); here it costs a tenth of the writes without `fsync`, and gives a start of 3 s for one of 51.
+
+### Small files that are read after a restart
+
+A tree of 4,463 files, 16 at a time, one run each. *Merge* is the merging of small segments by the garbage collection, here every 30 s so that it has run before the files are read.
+
+| | no merge | merge | merge, 900 bytes | `--async all`, no merge | merge | merge, 900 bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| Unpacking the tree, s | 1,037 | 1,106 | 1,177 | 24.5 | 22.3 | 21.5 |
+| Reading it after a restart, s | 4.7 | 1.8 | 1.7 | 2.4 | 1.8 | 1.6 |
+| Reading it again, s | 1.6 | 1.7 | 1.5 | 1.8 | 1.7 | 1.5 |
+| Segments in use at the end | 1,426 | 45 | 29 | 631 | 37 | 36 |
+| Random write with fsync, 1 job, IOPS | 24 | 23 | 13 | 3,740 | 3,750 | 3,747 |
+| Random write with fsync, 16 jobs, IOPS | 165 | 162 | 160 | 8,333 | 8,399 | 12,553 |
+| Start after the writes, s | 1.5 | 1.5 | 1.0 | 4.6 | 4.3 | 1.2 |
+
+- With the merge, reading the files from S3 takes what reading them from the cache takes. The gain is smaller than in the local runs (33 to 8 s), where a request took 40 ms: here a `GET` of a small range takes 25 to 30.
+- Where every file waits for S3, a file takes 0.23 to 0.26 s to write whatever the setting.
+
+### What went wrong this time
+
+| What | Effect | State |
+|---|---|---|
+| **The merge committed each file by itself**, one after the other, each commit waiting for S3 | in the first `full`, a run of the garbage collection took 12 minutes for 5,351 files; the commit loop was busy all the time, and the client, whose changes do not wait for S3, waited for it: `SETATTR` took 5.0 ms (0.7 the day before), unpacking the Linux tree 1,964 s (464) | the commits of a merge run 64 at a time and share uploads: the same run takes 58 s, the tree 506 s. `full` was run again, and the numbers above are from that run. The local runs had too few files to show it |
+| A start with a database of 1.8 GB takes 66 s, and `server.sh` waited 60 | in the first `full` the sequential read with one job was skipped | it waits 300 s |
+| The instances were started again and not made again | `/data`, the directory of the metrics and the timer that stops the instances had to be set up by hand | no difference seen in the numbers of `sync` |
+| The estimate was 5 hours | it took 6.5 with the run that was made twice; unpacking 4,463 files where each waits for S3 takes 17 minutes | |
+
+### What to look into next, after this run
+
+- **The start with a large database.** 62 s with 1.7 GB: the restore, and then a snapshot of all of it for the new generation. A lower `--inline-threshold` keeps the database small (3.3 s); whether that becomes the default is not decided.
+- **The commit loop holds up changes that do not wait for it.** With 20 commits a second instead of 8, a `SETATTR` with `--async all` took 5 ms instead of 0.7. The merge no longer causes that many, but any writer that syncs does.
+- **A random read from S3 fetches 1 MiB for 4 KiB**, 90 ms.
+- `--commit-pipeline 8` still gives 259 IOPS where the ceiling is far higher (item 5 below).
+- `variations` has still not run.
+
+## What went wrong on 2026-12-18
 
 | What | Effect | State |
 |---|---|---|
@@ -112,9 +222,9 @@ A `PUT` takes the same time up to 1 MiB and grows with the size beyond. These ar
 
 No job failed in `sync` or `full`, and `fsck --verify-data` found no problem on any `nfs4s3` target.
 
-## What to look into next
+## What to look into next, as of 2026-12-18
 
-Items 1 to 4 were taken up in [ADR 0026](ADR/0026-read-path-and-flush-cost.md). Nothing of it has run on EC2 yet.
+Items 1 to 4 were taken up in [ADR 0026](ADR/0026-read-path-and-flush-cost.md). What that gave on EC2 is [above](#nfs4s3-again-2026-12-19): 1 to 3 are done, 4 is not.
 
 In the order of what they would give. `bench/breakdown.py` prints where the server's time went during a job; the numbers below are from it.
 
