@@ -851,11 +851,27 @@ func (fs *FS) removeExtents(ctx context.Context, b *metastore.Batch, ino, offset
 // replaceExtents adds to the batch the replacement of the extents old by the
 // extents kept, which are what is left of them, plus new ones.
 func (fs *FS) replaceExtents(b *metastore.Batch, ino uint64, old, kept []*extent, added ...*extent) {
+	// An extent that is kept whole is left as it is in the store: kept
+	// then holds the extent of old itself.
+	whole := make(map[*extent]struct{})
+	isOld := make(map[*extent]struct{}, len(old))
 	for _, e := range old {
-		b.Delete(extentKey(ino, e.Offset))
+		isOld[e] = struct{}{}
 	}
 	for _, e := range kept {
-		b.Put(extentKey(ino, e.Offset), e.encode())
+		if _, ok := isOld[e]; ok {
+			whole[e] = struct{}{}
+		}
+	}
+	for _, e := range old {
+		if _, ok := whole[e]; !ok {
+			b.Delete(extentKey(ino, e.Offset))
+		}
+	}
+	for _, e := range kept {
+		if _, ok := whole[e]; !ok {
+			b.Put(extentKey(ino, e.Offset), e.encode())
+		}
 	}
 	for _, e := range added {
 		b.Put(extentKey(ino, e.Offset), e.encode())
@@ -872,6 +888,37 @@ func (fs *FS) replaceExtents(b *metastore.Batch, ino uint64, old, kept []*extent
 	}
 }
 
+// extentScanPage is the first page of a scan for the extents of a range: a
+// read of a file written in large pieces finds its extents in it.
+const extentScanPage = 16
+
+// extentsUnder returns the extents of a file that overlap any of the
+// ranges, which are sorted and free of overlaps, in order. It does not look
+// at what lies between ranges that are far apart, as those of random writes
+// to a large file are.
+func (fs *FS) extentsUnder(ctx context.Context, ino uint64, ranges []byteRange) ([]*extent, error) {
+	var extents []*extent
+	for i := 0; i < len(ranges); {
+		lo, hi := ranges[i].Start, ranges[i].End
+		// A scan starts MaxExtentSize before its range anyway.
+		for i++; i < len(ranges) && ranges[i].Start-hi <= MaxExtentSize; i++ {
+			hi = ranges[i].End
+		}
+		found, err := fs.extentsFrom(ctx, ino, lo, hi)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range found {
+			// An extent may reach from one group of ranges into the next.
+			if len(extents) > 0 && e.Offset <= extents[len(extents)-1].Offset {
+				continue
+			}
+			extents = append(extents, e)
+		}
+	}
+	return extents, nil
+}
+
 // extentsFrom returns the extents of a file that overlap [start, end), in
 // order.
 func (fs *FS) extentsFrom(ctx context.Context, ino, start, end uint64) ([]*extent, error) {
@@ -880,7 +927,7 @@ func (fs *FS) extentsFrom(ctx context.Context, ino, start, end uint64) ([]*exten
 		from = start - MaxExtentSize + 1
 	}
 	var extents []*extent
-	err := fs.scan(ctx, extentPrefix(ino), extentKey(ino, from), func(kv metastore.KV) (bool, error) {
+	err := fs.scanPaged(ctx, extentPrefix(ino), extentKey(ino, from), extentScanPage, func(kv metastore.KV) (bool, error) {
 		offset, ok := parseExtentKey(kv.Key)
 		if !ok {
 			return false, fmt.Errorf("%w: extent key", ErrCorrupt)

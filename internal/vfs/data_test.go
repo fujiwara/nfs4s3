@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/fujiwara/nfs4s3/internal/blockcache"
+	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/objstore"
 )
 
@@ -653,7 +656,11 @@ func TestCachedReads(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	waitAhead("the read-ahead", func() bool { return env.gets()-gets >= 4+8 })
+	waitAhead("the read-ahead", func() bool { return cache.Stats().Misses-before.Misses >= 4+8 })
+	// The blocks ahead came several with one request.
+	if n := env.gets() - gets; n >= 4+8 {
+		t.Errorf("%d requests for the 4 blocks read and the 8 ahead", n)
+	}
 	time.Sleep(20 * time.Millisecond)
 	hits := cache.Stats().MemoryHits
 	for i := 4; i < 10; i++ {
@@ -676,6 +683,7 @@ func TestCachedReads(t *testing.T) {
 func TestObjectStoreFailures(t *testing.T) {
 	env := newFaultyEnv(t, func(o *Options) {
 		o.InlineThreshold = 64
+		o.InlineLimit = 256
 		o.SegmentTargetSize = 6000
 	})
 	ctx := t.Context()
@@ -1006,4 +1014,259 @@ func TestReadDuringTruncate(t *testing.T) {
 	}
 	close(done)
 	wg.Wait()
+}
+
+// TestFlushTouchesOnlyWhatItCuts checks that a flush of small writes to a
+// large file reads and rewrites only the extents under the writes: with
+// random writes, what a flush costs must not grow with the file.
+func TestFlushTouchesOnlyWhatItCuts(t *testing.T) {
+	const piece = 1 << 20
+	env := newEnv(t)
+	ctx := t.Context()
+	f := env.create(alice, RootIno, "f", 0o644)
+	want := pattern(16*piece, 3)
+	for i := range 16 {
+		env.write(alice, f.Ino, uint64(i*piece), want[i*piece:(i+1)*piece])
+		env.commit(f.Ino)
+	}
+	offsets := func(extents []*extent) []uint64 {
+		var out []uint64
+		for _, e := range extents {
+			out = append(out, e.Offset/piece)
+		}
+		return out
+	}
+	// Two writes close to each other and one far away: the extents
+	// between the far ones are not even read.
+	cuts := []byteRange{{1*piece + 5, 1*piece + 10}, {3*piece + 5, 3*piece + 10}, {12*piece - 1, 12*piece + 1}}
+	old, err := env.fs.extentsUnder(ctx, f.Ino, cuts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := offsets(old); !slices.Equal(got, []uint64{1, 2, 3, 11, 12}) {
+		t.Errorf("extents read for the cuts: %v, want 1 2 3 11 12", got)
+	}
+	// The extent between the two close writes is read but not written.
+	var b metastore.Batch
+	env.fs.replaceExtents(&b, f.Ino, old, cutExtents(old, cuts))
+	for _, op := range b.Ops() {
+		if bytes.Equal(op.Key, extentKey(f.Ino, 2*piece)) {
+			t.Errorf("the batch writes the extent at %d, which no write touched", 2*piece)
+		}
+	}
+	// Per cut extent: its removal, the pieces before and after the cut.
+	// And one key for the bytes that the segments lost.
+	if b.Len() > 4*3+4 {
+		t.Errorf("the batch for three small writes has %d operations", b.Len())
+	}
+
+	// The same through a flush, and the file reads back as written.
+	for _, c := range cuts {
+		data := pattern(int(c.End-c.Start), byte(c.Start))
+		copy(want[c.Start:], data)
+		env.write(alice, f.Ino, c.Start, data)
+	}
+	env.commit(f.Ino)
+	got, _, err := env.fs.Read(ctx, alice, f.Ino, 0, len(want))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantContent(t, got, want)
+	env.checkInvariants()
+}
+
+// inlineBytes returns how much of a file is stored in the metadata.
+func (e *testEnv) inlineBytes(ino uint64) (n int) {
+	e.t.Helper()
+	extents, err := e.fs.extentsFrom(e.t.Context(), ino, 0, MaxFileSize)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	for _, x := range extents {
+		n += len(x.Inline)
+	}
+	return n
+}
+
+// TestInlineDataMovesToSegments checks that the small writes a file gathers
+// in the metadata are moved to a segment once they pass the limit, and that
+// a small file stays inline.
+func TestInlineDataMovesToSegments(t *testing.T) {
+	env := newEnv(t, func(o *Options) {
+		o.InlineThreshold = 1000
+		o.InlineLimit = 4000
+	})
+	small := env.create(alice, RootIno, "small", 0o644)
+	env.write(alice, small.Ino, 0, pattern(1000, 1))
+	env.commit(small.Ino)
+
+	// Small writes all over a file, and some one after the other, as to
+	// a log.
+	f := env.create(alice, RootIno, "f", 0o644)
+	want := make([]byte, 100000)
+	put := func(off, n int, seed byte) {
+		copy(want[off:], pattern(n, seed))
+		env.write(alice, f.Ino, uint64(off), want[off:off+n])
+		env.commit(f.Ino)
+	}
+	put(99000, 1000, 1)
+	for i := range 3 {
+		put(50000+i*700, 700, byte(2+i))
+	}
+	// 3,900 bytes so far: the next write passes the limit, and not this
+	// one, or the move could begin without it.
+	put(10000, 800, 5)
+	if n := env.inlineBytes(f.Ino); n == 0 {
+		t.Fatal("nothing is inline before the limit is passed")
+	}
+	puts := env.puts()
+	put(20000, 1000, 6)
+	for deadline := time.Now().Add(10 * time.Second); env.inlineBytes(f.Ino) != 0; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the inline data was not moved")
+		}
+	}
+	// One upload for the write, one for all that was moved.
+	if n := env.puts() - puts; n > 1 {
+		t.Errorf("moving the inline data took %d uploads of segments", n)
+	}
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	// The three writes in a row are one extent now.
+	extents, err := env.fs.extentsFrom(t.Context(), f.Ino, 50000, 52100)
+	if err != nil || len(extents) != 1 || extents[0].Length != 2100 {
+		t.Errorf("the writes in a row became %d extents, %v", len(extents), err)
+	}
+	if n := env.inlineBytes(small.Ino); n != 1000 {
+		t.Errorf("the small file has %d bytes inline, want 1000", n)
+	}
+	env.waitMoves()
+	env.checkInvariants()
+
+	// A crash after the move: the file is as it was.
+	env.reopen()
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	env.checkInvariants()
+}
+
+// TestInlineMoveMeetsChanges checks the move of inline data against a file
+// that changes while the data is on its way to S3: what was overwritten or
+// cut off meanwhile must not come back.
+func TestInlineMoveMeetsChanges(t *testing.T) {
+	env := newEnv(t, func(o *Options) {
+		o.InlineThreshold = 1000
+		o.InlineLimit = 3000
+	})
+	ctx := t.Context()
+	f := env.create(alice, RootIno, "f", 0o644)
+	gone := env.create(alice, RootIno, "gone", 0o644)
+	want := make([]byte, 40000)
+	put := func(ino uint64, off, n int, seed byte) {
+		if ino == f.Ino {
+			copy(want[off:], pattern(n, seed))
+		}
+		env.write(alice, ino, uint64(off), pattern(n, seed))
+		env.commit(ino)
+	}
+	// Hold the uploads of the moves, which are the segments from now on
+	// that the test does not let through itself.
+	var (
+		mu      sync.Mutex
+		held    = make(chan struct{}, 2)
+		release = make(chan struct{})
+		pass    bool
+	)
+	env.objs.SetHook(func(op objstore.Op, key string) error {
+		mu.Lock()
+		through := pass
+		mu.Unlock()
+		if op == objstore.OpPut && strings.Contains(key, "/seg/") && !through {
+			held <- struct{}{}
+			<-release
+		}
+		return nil
+	})
+	for _, ino := range []uint64{f.Ino, gone.Ino} {
+		for i := range 3 {
+			put(ino, i*10000, 1000, byte(1+i))
+		}
+		// One file after the other: moves that begin together can
+		// share a segment, and so an upload.
+		<-held
+	}
+	mu.Lock()
+	pass = true
+	mu.Unlock()
+	// The first write is overwritten, the third is cut off, the second
+	// stays. The other file is removed.
+	put(f.Ino, 0, 1000, 9)
+	size := uint64(15000)
+	if _, err := env.fs.SetAttr(ctx, alice, f.Ino, SetAttr{Size: &size}); err != nil {
+		t.Fatal(err)
+	}
+	want = want[:size]
+	if _, err := env.fs.Remove(ctx, alice, RootIno, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	close(release)
+	env.waitMoves()
+
+	wantContent(t, env.readAll(alice, f.Ino), want)
+	attr, err := env.fs.GetAttr(ctx, f.Ino)
+	if err != nil || attr.Size != size {
+		t.Errorf("size %d after the move, want %d (%v)", attr.Size, size, err)
+	}
+	extents, err := env.fs.extentsFrom(ctx, f.Ino, 0, MaxFileSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := 0
+	for _, e := range extents {
+		if !e.inline() {
+			moved++
+			if e.Offset != 10000 {
+				t.Errorf("an extent at %d points to a segment; only the write at 10000 was unchanged", e.Offset)
+			}
+		}
+	}
+	if moved != 1 {
+		t.Errorf("%d extents were moved, want 1", moved)
+	}
+	env.checkInvariants()
+}
+
+// waitMoves waits until no inline data is on its way to a segment.
+func (e *testEnv) waitMoves() {
+	e.t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		moving := false
+		e.fs.inlMu.Lock()
+		for _, st := range e.fs.inl {
+			moving = moving || st.moving
+		}
+		e.fs.inlMu.Unlock()
+		if !moving {
+			return
+		}
+		if time.Now().After(deadline) {
+			e.t.Fatal("inline data is still being moved")
+		}
+	}
+}
+
+// TestNoBackgroundWorkAfterClose checks that nothing joins the work that
+// Close waits for once it has begun: operations of clients, which start
+// read-ahead and the move of inline data, can still be running then.
+func TestNoBackgroundWorkAfterClose(t *testing.T) {
+	env := newEnv(t)
+	ran := make(chan struct{}, 2)
+	if !env.fs.spawn(func() { ran <- struct{}{} }) {
+		t.Fatal("background work did not start on an open file system")
+	}
+	<-ran
+	if err := env.fs.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if env.fs.spawn(func() { ran <- struct{}{} }) {
+		t.Error("background work started after Close")
+	}
 }

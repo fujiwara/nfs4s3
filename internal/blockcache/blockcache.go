@@ -10,7 +10,6 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -19,6 +18,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -33,9 +33,14 @@ const (
 	// DefaultMemoryBytes is the default size of the memory tier.
 	DefaultMemoryBytes = 256 << 20
 
-	defaultPrefetchers = 8
-	fetchTimeout       = time.Minute
-	spillQueue         = 64
+	defaultPrefetchers    = 16
+	defaultPrefetchBlocks = 4
+	fetchTimeout          = time.Minute
+	spillQueue            = 64
+
+	// diskChunk is the unit in which a block on disk is checked and read:
+	// a read of a few bytes reads this much of the file.
+	diskChunk = 16 << 10
 )
 
 // Options configure New. Zero fields take the defaults.
@@ -54,9 +59,13 @@ type Options struct {
 	// contains. Required when DiskBytes is set.
 	Dir string
 
-	// Prefetchers bounds the blocks that Prefetch loads at a time.
-	// Default 8.
+	// Prefetchers bounds the requests that Prefetch has under way at a
+	// time. Default 16.
 	Prefetchers int
+
+	// PrefetchBlocks is how many adjacent blocks Prefetch asks for with
+	// one request. Default 4.
+	PrefetchBlocks int
 
 	// Logger receives the errors of background work. Nil discards them.
 	Logger *slog.Logger
@@ -97,6 +106,9 @@ type memEntry struct {
 type diskEntry struct {
 	id   blockID
 	size int64
+	// sums are the CRC-32C of the chunks of the file. They are kept here
+	// and not in the file: the disk tier does not outlive the process.
+	sums []uint32
 }
 
 // Cache is a block cache in front of an object store. It is safe for
@@ -135,10 +147,13 @@ func New(store objstore.Store, opts Options) (*Cache, error) {
 	if opts.Prefetchers == 0 {
 		opts.Prefetchers = defaultPrefetchers
 	}
+	if opts.PrefetchBlocks == 0 {
+		opts.PrefetchBlocks = defaultPrefetchBlocks
+	}
 	if opts.Logger == nil {
 		opts.Logger = slog.New(slog.DiscardHandler)
 	}
-	if opts.BlockSize < 0 || opts.MemoryBytes < 0 || opts.DiskBytes < 0 || opts.Prefetchers < 0 {
+	if opts.BlockSize < 0 || opts.MemoryBytes < 0 || opts.DiskBytes < 0 || opts.Prefetchers < 0 || opts.PrefetchBlocks < 0 {
 		return nil, errors.New("blockcache: negative option")
 	}
 	c := &Cache{
@@ -192,12 +207,37 @@ func (c *Cache) ReadAt(ctx context.Context, key string, offset, length int64) ([
 	bs := c.opts.BlockSize
 	first, last := offset/bs, (offset+length-1)/bs
 	// Start all loads before waiting for any, so that they run together.
-	flights := make([]*flight, 0, last-first+1)
+	sources := make([]source, 0, last-first+1)
 	for n := first; n <= last; n++ {
-		flights = append(flights, c.load(blockID{key, n}, false))
+		sources = append(sources, c.load(blockID{key, n}))
 	}
 	out := make([]byte, length)
-	for i, f := range flights {
+	for i, src := range sources {
+		id := blockID{key, first + int64(i)}
+		start := id.n * bs
+		from, to := max(offset, start), min(offset+length, start+bs)
+		if src.flight == nil {
+			// On disk: read what is asked for and leave the block
+			// there. Taking the whole block into memory for every
+			// small read costs more than the read.
+			err := c.readDisk(id, src.disk, out[from-offset:to-offset], from-start)
+			if err == nil {
+				c.diskHits.Add(1)
+				continue
+			}
+			if errors.Is(err, errShortBlock) {
+				return nil, fmt.Errorf("blockcache: %s ends at %d, before the end of the range %d+%d", key, start+src.disk.size, offset, length)
+			}
+			// The file was evicted meanwhile, or the disk failed.
+			// The object store still has the block.
+			c.forget(id)
+			src = c.load(id)
+			if src.flight == nil {
+				// Written to the disk again in this moment.
+				src.flight = c.fetchBlock(id)
+			}
+		}
+		f := src.flight
 		select {
 		case <-f.done:
 		case <-ctx.Done():
@@ -206,8 +246,6 @@ func (c *Cache) ReadAt(ctx context.Context, key string, offset, length int64) ([
 		if f.err != nil {
 			return nil, f.err
 		}
-		start := (first + int64(i)) * bs
-		from, to := max(offset, start), min(offset+length, start+bs)
 		if to-start > int64(len(f.data)) {
 			return nil, fmt.Errorf("blockcache: %s ends at %d, before the end of the range %d+%d", key, start+int64(len(f.data)), offset, length)
 		}
@@ -216,95 +254,161 @@ func (c *Cache) ReadAt(ctx context.Context, key string, offset, length int64) ([
 	return out, nil
 }
 
-// Prefetch loads the blocks of a range in the background, as far as there
-// are free prefetchers. It does not report errors: a later read finds them.
-func (c *Cache) Prefetch(key string, offset, length int64) {
+// Prefetch loads the blocks of a range in the background, with one request
+// for several adjacent blocks, as far as there are free prefetchers. It
+// returns how many bytes from the offset are in the cache or on their way.
+// It does not report errors: a later read finds them.
+func (c *Cache) Prefetch(key string, offset, length int64) int64 {
 	if offset < 0 || length <= 0 {
-		return
+		return 0
 	}
 	bs := c.opts.BlockSize
-	for n := offset / bs; n <= (offset+length-1)/bs; n++ {
-		c.load(blockID{key, n}, true)
+	first, last := offset/bs, (offset+length-1)/bs
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for n := first; n <= last; {
+		if c.present(blockID{key, n}) {
+			n++
+			continue
+		}
+		count := int64(1)
+		for count < int64(c.opts.PrefetchBlocks) && n+count <= last && !c.present(blockID{key, n + count}) {
+			count++
+		}
+		select {
+		case c.prefetchers <- struct{}{}:
+		default:
+			return max(n*bs-offset, 0)
+		}
+		flights := c.takeOff(key, n, count)
+		go func(n int64) {
+			defer func() { <-c.prefetchers }()
+			c.fetch(key, n, flights)
+		}(n)
+		n += count
 	}
+	return length
 }
 
-// load returns the flight that delivers a block, starting one unless the
-// block is in memory or already on its way. A prefetch gives up, and
-// returns nil, when all prefetchers are busy.
-func (c *Cache) load(id blockID, prefetch bool) *flight {
+// present reports whether a block is in the cache or on its way. The
+// caller holds mu.
+func (c *Cache) present(id blockID) bool {
+	if _, ok := c.mem[id]; ok {
+		return true
+	}
+	if _, ok := c.flights[id]; ok {
+		return true
+	}
+	_, ok := c.disk[id]
+	return ok
+}
+
+// source is where a read gets a block from: a flight, or the file of the
+// disk tier that the entry describes.
+type source struct {
+	flight *flight
+	disk   diskEntry
+}
+
+// load says where a block comes from, starting a fetch unless the block is
+// in the cache or already on its way.
+func (c *Cache) load(id blockID) source {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if el, ok := c.mem[id]; ok {
 		c.memList.MoveToFront(el)
-		if !prefetch {
-			c.memoryHits.Add(1)
-		}
-		return &flight{done: closed, data: el.Value.(memEntry).data}
+		c.memoryHits.Add(1)
+		return source{flight: &flight{done: closed, data: el.Value.(memEntry).data}}
 	}
+	if f, ok := c.flights[id]; ok {
+		return source{flight: f}
+	}
+	if el, ok := c.disk[id]; ok {
+		c.diskList.MoveToFront(el)
+		return source{disk: el.Value.(diskEntry)}
+	}
+	return source{flight: c.fetchBlockLocked(id)}
+}
+
+// fetchBlock fetches one block from the object store, whatever the disk
+// holds.
+func (c *Cache) fetchBlock(id blockID) *flight {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if f, ok := c.flights[id]; ok {
 		return f
 	}
-	if prefetch {
-		select {
-		case c.prefetchers <- struct{}{}:
-		default:
-			return nil
-		}
-	}
-	f := &flight{done: make(chan struct{})}
-	c.flights[id] = f
-	_, onDisk := c.disk[id]
-	// The load does not belong to the caller that happened to start it:
-	// others may be waiting for it when that caller gives up.
-	go func() {
-		if prefetch {
-			defer func() { <-c.prefetchers }()
-		}
-		f.data, f.err = c.fetch(id, onDisk)
-		c.mu.Lock()
-		delete(c.flights, id)
-		if f.err == nil {
-			c.insert(id, f.data)
-		}
-		c.mu.Unlock()
-		close(f.done)
-	}()
-	return f
+	return c.fetchBlockLocked(id)
 }
 
-// fetch reads a block from the disk tier or from the object store.
-func (c *Cache) fetch(id blockID, onDisk bool) ([]byte, error) {
-	if onDisk {
-		data, err := c.readDisk(id)
-		if err == nil {
-			c.diskHits.Add(1)
-			c.mu.Lock()
-			if el, ok := c.disk[id]; ok {
-				c.diskList.MoveToFront(el)
-			}
-			c.mu.Unlock()
-			return data, nil
-		}
-		// The file was evicted meanwhile, or the disk failed. The
-		// object store still has the block.
-		c.forget(id)
+func (c *Cache) fetchBlockLocked(id blockID) *flight {
+	flights := c.takeOff(id.key, id.n, 1)
+	// The load does not belong to the caller that happened to start it:
+	// others may be waiting for it when that caller gives up.
+	go c.fetch(id.key, id.n, flights)
+	return flights[0]
+}
+
+// takeOff registers the flights of count blocks from block n on. The
+// caller holds mu and fetches them.
+func (c *Cache) takeOff(key string, n, count int64) []*flight {
+	flights := make([]*flight, count)
+	for i := range flights {
+		flights[i] = &flight{done: make(chan struct{})}
+		c.flights[blockID{key, n + int64(i)}] = flights[i]
 	}
+	return flights
+}
+
+// land ends a flight.
+func (c *Cache) land(id blockID, f *flight, data []byte, err error) {
+	f.data, f.err = data, err
+	c.mu.Lock()
+	delete(c.flights, id)
+	if err == nil {
+		c.insert(id, data)
+	}
+	c.mu.Unlock()
+	close(f.done)
+}
+
+// fetch reads adjacent blocks, from block n on, from the object store with
+// one request, and lands each as soon as it has arrived.
+func (c *Cache) fetch(key string, n int64, flights []*flight) {
+	bs := c.opts.BlockSize
 	ctx, cancel := context.WithTimeout(c.ctx, fetchTimeout)
 	defer cancel()
-	c.misses.Add(1)
-	rc, err := c.store.GetRange(ctx, id.key, id.n*c.opts.BlockSize, c.opts.BlockSize)
+	c.misses.Add(int64(len(flights)))
+	fail := func(from int, err error) {
+		for i := from; i < len(flights); i++ {
+			c.land(blockID{key, n + int64(i)}, flights[i], nil, err)
+		}
+	}
+	rc, err := c.store.GetRange(ctx, key, n*bs, int64(len(flights))*bs)
 	if err != nil {
-		return nil, fmt.Errorf("blockcache: %w", err)
+		fail(0, fmt.Errorf("blockcache: %w", err))
+		return
 	}
 	defer rc.Close()
-	data, err := io.ReadAll(io.LimitReader(rc, c.opts.BlockSize))
-	if err != nil {
-		return nil, fmt.Errorf("blockcache: read %s at block %d: %w", id.key, id.n, err)
+	for i, f := range flights {
+		id := blockID{key, n + int64(i)}
+		data := make([]byte, bs)
+		got, err := io.ReadFull(rc, data)
+		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			fail(i, fmt.Errorf("blockcache: read %s at block %d: %w", key, id.n, err))
+			return
+		}
+		if got == 0 {
+			fail(i, fmt.Errorf("blockcache: %s has no block %d", key, id.n))
+			return
+		}
+		// The last block of an object is short.
+		c.land(id, f, data[:got:got], nil)
+		if got < len(data) {
+			fail(i+1, fmt.Errorf("blockcache: %s has no block %d", key, id.n+1))
+			return
+		}
 	}
-	if len(data) == 0 {
-		return nil, fmt.Errorf("blockcache: %s has no block %d", id.key, id.n)
-	}
-	return data, nil
 }
 
 // insert puts a block into memory and moves the least recently used ones
@@ -362,32 +466,52 @@ func (c *Cache) spillLoop() {
 	}
 }
 
-// A file of the disk tier is the block followed by its CRC-32C, so that a
-// damaged file is fetched again instead of being served.
+// The chunks of a file of the disk tier are checked against their CRC-32C,
+// so that a damaged file is fetched again instead of being served.
 var crcTable = crc32.MakeTable(crc32.Castagnoli)
 
-func (c *Cache) readDisk(id blockID) ([]byte, error) {
-	b, err := os.ReadFile(c.path(id))
+var errShortBlock = errors.New("blockcache: the block ends before the range")
+
+// readDisk fills p with the bytes of a block on disk from an offset on. It
+// reads and checks only the chunks that hold them.
+func (c *Cache) readDisk(id blockID, e diskEntry, p []byte, offset int64) error {
+	if offset+int64(len(p)) > e.size {
+		return errShortBlock
+	}
+	f, err := os.Open(c.path(id))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if len(b) <= 4 {
-		return nil, errors.New("blockcache: short file")
+	defer f.Close()
+	first, last := offset/diskChunk, (offset+int64(len(p))-1)/diskChunk
+	start, end := first*diskChunk, min((last+1)*diskChunk, e.size)
+	buf := p
+	if start != offset || end != offset+int64(len(p)) {
+		buf = make([]byte, end-start)
 	}
-	data := b[: len(b)-4 : len(b)-4]
-	if crc32.Checksum(data, crcTable) != binary.BigEndian.Uint32(b[len(b)-4:]) {
-		return nil, errors.New("blockcache: checksum mismatch")
+	if _, err := f.ReadAt(buf, start); err != nil {
+		return err
 	}
-	return data, nil
+	for n := first; n <= last; n++ {
+		chunk := buf[n*diskChunk-start : min((n+1)*diskChunk, e.size)-start]
+		if crc32.Checksum(chunk, crcTable) != e.sums[n] {
+			return errors.New("blockcache: checksum mismatch")
+		}
+	}
+	if &buf[0] != &p[0] {
+		copy(p, buf[offset-start:])
+	}
+	return nil
 }
 
 func (c *Cache) writeDisk(e memEntry) error {
 	path := c.path(e.id)
 	tmp := path + ".tmp"
-	b := make([]byte, 0, len(e.data)+4)
-	b = append(b, e.data...)
-	b = binary.BigEndian.AppendUint32(b, crc32.Checksum(e.data, crcTable))
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	sums := make([]uint32, 0, (len(e.data)+diskChunk-1)/diskChunk)
+	for chunk := range slices.Chunk(e.data, diskChunk) {
+		sums = append(sums, crc32.Checksum(chunk, crcTable))
+	}
+	if err := os.WriteFile(tmp, e.data, 0o600); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -398,7 +522,7 @@ func (c *Cache) writeDisk(e memEntry) error {
 	var evicted []blockID
 	c.mu.Lock()
 	if _, ok := c.disk[e.id]; !ok {
-		c.disk[e.id] = c.diskList.PushFront(diskEntry{e.id, int64(len(e.data))})
+		c.disk[e.id] = c.diskList.PushFront(diskEntry{e.id, int64(len(e.data)), sums})
 		c.diskBytes += int64(len(e.data))
 	}
 	for c.diskBytes > c.opts.DiskBytes && c.diskList.Len() > 1 {

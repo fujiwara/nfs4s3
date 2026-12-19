@@ -74,6 +74,11 @@ type Options struct {
 	// the metadata store instead of a segment. Default 4 KiB.
 	InlineThreshold int
 
+	// InlineLimit is how much data of one file may gather in the metadata
+	// store before it is moved to a segment in the background. Default
+	// 1 MiB; negative never moves it.
+	InlineLimit int64
+
 	// SegmentTargetSize is the size at which a flush starts a new segment.
 	// Default 32 MiB.
 	SegmentTargetSize int64
@@ -101,7 +106,7 @@ type Options struct {
 	Cache *blockcache.Cache
 
 	// ReadAhead is how far ahead of a sequential read segments are loaded
-	// into the cache. Default 8 MiB; negative disables. It has no effect
+	// into the cache. Default 32 MiB; negative disables. It has no effect
 	// without a cache.
 	ReadAhead int64
 
@@ -141,6 +146,9 @@ func (o *Options) setDefaults() error {
 	if o.InlineThreshold < 0 || o.InlineThreshold > MaxExtentSize {
 		return fmt.Errorf("vfs: invalid inline threshold %d", o.InlineThreshold)
 	}
+	if o.InlineLimit == 0 {
+		o.InlineLimit = 1 << 20
+	}
 	if o.SegmentTargetSize == 0 {
 		o.SegmentTargetSize = 32 << 20
 	}
@@ -151,7 +159,7 @@ func (o *Options) setDefaults() error {
 		o.Uploaders = 4
 	}
 	if o.ReadAhead == 0 {
-		o.ReadAhead = 8 << 20
+		o.ReadAhead = 32 << 20
 	}
 	if o.BufferLimit < 0 || o.Uploaders < 0 || o.GroupCommitWindow < 0 {
 		return errors.New("vfs: negative option")
@@ -296,6 +304,11 @@ type FS struct {
 	ra      map[uint64]*readState
 	raSlots chan struct{}
 
+	// What files have gathered inline, to be moved to segments.
+	inlMu        sync.Mutex
+	inl          map[uint64]*inlineState
+	outlineSlots chan struct{}
+
 	// flights tells the GC which segments it must leave alone.
 	flights *flights
 	// gcMu serializes the runs of the GC and guards gcDead: when each
@@ -314,6 +327,24 @@ type FS struct {
 	bg   context.Context
 	stop func()
 	wg   sync.WaitGroup
+	// bgMu guards bgClosed: whether Close has begun, after which no
+	// background work may start.
+	bgMu     sync.Mutex
+	bgClosed bool
+}
+
+// spawn starts background work that Close waits for, and reports whether it
+// did: not once Close has begun, which may already be waiting. Operations
+// of clients can still run then, and a WaitGroup must not gain work while
+// it is waited for at zero.
+func (fs *FS) spawn(work func()) bool {
+	fs.bgMu.Lock()
+	defer fs.bgMu.Unlock()
+	if fs.bgClosed {
+		return false
+	}
+	fs.wg.Go(work)
+	return true
 }
 
 // Open opens the file system that Mkfs created in the metadata store.
@@ -358,12 +389,14 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 		bufs:     make(map[uint64]*fileBuf),
 		holds:    make(map[uint64]int),
 		inoBatch: inoBatch, scanPageSize: scanPageSize,
-		flushNow: make(chan struct{}, 1),
-		ra:       make(map[uint64]*readState),
-		raSlots:  make(chan struct{}, readAheadSlots),
-		lazy:     lazy,
-		syncer:   syncer,
-		flights:  newFlights(),
+		flushNow:     make(chan struct{}, 1),
+		ra:           make(map[uint64]*readState),
+		raSlots:      make(chan struct{}, readAheadSlots),
+		inl:          make(map[uint64]*inlineState),
+		outlineSlots: make(chan struct{}, outlineSlots),
+		lazy:         lazy,
+		syncer:       syncer,
+		flights:      newFlights(),
 	}
 	fs.packer = newPacker(fs, opts.Uploaders, opts.GroupCommitWindow)
 	fs.bg, fs.stop = context.WithCancel(context.Background())
@@ -377,6 +410,9 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 // Close flushes the buffered writes and stops the background work. It does
 // not close the stores or the cache.
 func (fs *FS) Close(ctx context.Context) error {
+	fs.bgMu.Lock()
+	fs.bgClosed = true
+	fs.bgMu.Unlock()
 	fs.stop()
 	fs.wg.Wait()
 	err := fs.Sync(ctx)
@@ -579,8 +615,16 @@ func (fs *FS) allocIno(ctx context.Context) (uint64, error) {
 // scan calls fn for the entries with the prefix from start on, page by page,
 // until fn returns false.
 func (fs *FS) scan(ctx context.Context, prefix, start []byte, fn func(kv metastore.KV) (bool, error)) error {
+	return fs.scanPaged(ctx, prefix, start, fs.scanPageSize, fn)
+}
+
+// scanPaged is scan with a first page of the given size, for a caller that
+// expects to stop after a few keys: the store reads a whole page whatever
+// fn makes of it. The pages grow from there.
+func (fs *FS) scanPaged(ctx context.Context, prefix, start []byte, page int, fn func(kv metastore.KV) (bool, error)) error {
 	for {
-		kvs, err := fs.meta.Scan(ctx, prefix, start, fs.scanPageSize)
+		page = min(page, fs.scanPageSize)
+		kvs, err := fs.meta.Scan(ctx, prefix, start, page)
 		if err != nil {
 			return err
 		}
@@ -590,10 +634,11 @@ func (fs *FS) scan(ctx context.Context, prefix, start []byte, fn func(kv metasto
 				return err
 			}
 		}
-		if len(kvs) < fs.scanPageSize {
+		if len(kvs) < page {
 			return nil
 		}
 		start = append(slices.Clone(kvs[len(kvs)-1].Key), 0)
+		page *= 4
 	}
 }
 

@@ -48,8 +48,10 @@ func (fs *FS) noteRead(ino, offset, end, size uint64) {
 	}
 	st.next = max(st.next, end)
 	from, to := max(st.next, st.ahead), min(st.next+window, size)
-	// Ask again only when half of what was asked for has been read.
-	if from >= to || st.ahead > st.next+window/2 {
+	// Ask again when a quarter of the window has been read: what is on
+	// its way stays close to a whole window, in requests large enough
+	// for the cache to ask for several blocks at once.
+	if from >= to || st.ahead > st.next+window*3/4 {
 		fs.raMu.Unlock()
 		return
 	}
@@ -61,21 +63,51 @@ func (fs *FS) noteRead(ino, offset, end, size uint64) {
 	}
 	st.ahead = to
 	fs.raMu.Unlock()
-	fs.wg.Go(func() {
+	started := fs.spawn(func() {
 		defer func() { <-fs.raSlots }()
-		fs.readAhead(fs.bg, ino, from, to)
+		reached := fs.readAhead(fs.bg, ino, from, to)
+		if reached >= to {
+			return
+		}
+		// The cache had no room for all of it. Ask for the rest with the
+		// next read, instead of leaving it to the reads themselves.
+		fs.raMu.Lock()
+		if st := fs.ra[ino]; st != nil && st.ahead == to {
+			st.ahead = reached
+		}
+		fs.raMu.Unlock()
 	})
+	if !started {
+		<-fs.raSlots
+	}
 }
 
-// readAhead has the cache load the segments behind [from, to) of a file.
-// It is a hint: errors are left for the read that needs the data.
-func (fs *FS) readAhead(ctx context.Context, ino, from, to uint64) {
+// readAhead has the cache load the segments behind [from, to) of a file,
+// and returns up to where it did. It is a hint: errors are left for the
+// read that needs the data.
+func (fs *FS) readAhead(ctx context.Context, ino, from, to uint64) uint64 {
 	extents, err := func() ([]*extent, error) {
 		defer fs.rlock(ino)()
 		return fs.extentsFrom(ctx, ino, from, to)
 	}()
 	if err != nil {
-		return
+		return to
+	}
+	// What lies one after the other in a segment, as a file written in
+	// order does, is asked for as one range.
+	var run struct {
+		key            string
+		offset, length uint64 // in the segment
+		start          uint64 // in the file
+	}
+	flush := func() (reached uint64, ok bool) {
+		if run.length == 0 {
+			return 0, true
+		}
+		got := uint64(fs.opts.Cache.Prefetch(run.key, int64(run.offset), int64(run.length)))
+		reached, ok = run.start+got, got >= run.length
+		run.length = 0
+		return reached, ok
 	}
 	for _, e := range extents {
 		if e.inline() {
@@ -85,7 +117,19 @@ func (fs *FS) readAhead(ctx context.Context, ino, from, to uint64) {
 		if start >= end {
 			continue
 		}
+		key := segment.Key(fs.opts.FSID, e.Segment)
 		offset := e.RecordOffset + uint64(e.Skip) + start - e.Offset
-		fs.opts.Cache.Prefetch(segment.Key(fs.opts.FSID, e.Segment), int64(offset), int64(end-start))
+		if run.length > 0 && run.key == key && run.offset+run.length == offset {
+			run.length += end - start
+			continue
+		}
+		if reached, ok := flush(); !ok {
+			return reached
+		}
+		run.key, run.offset, run.length, run.start = key, offset, end-start, start
 	}
+	if reached, ok := flush(); !ok {
+		return reached
+	}
+	return to
 }

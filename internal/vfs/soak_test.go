@@ -224,6 +224,7 @@ func TestSoak(t *testing.T) {
 
 	env := newEnv(t, func(o *Options) {
 		o.InlineThreshold = 64
+		o.InlineLimit = 512
 		o.SegmentTargetSize = 128 << 10
 		o.GroupCommitWindow = time.Millisecond
 		o.ReadAhead = 64 << 10

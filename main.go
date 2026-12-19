@@ -66,7 +66,7 @@ type ServeCmd struct {
 	GroupCommitWindow time.Duration `help:"How long to wait for more changes before uploading, so that they share requests to S3. Adds that much latency to every change." default:"0s" env:"NFS4S3_GROUP_COMMIT_WINDOW"`
 	CacheMemory       Size          `help:"Memory for the cache of data read from S3. 0 disables the cache." default:"256MiB" env:"NFS4S3_CACHE_MEMORY"`
 	CacheDisk         Size          `help:"Disk space, below --dir, for the cache of data read from S3. 0 keeps the cache in memory only." default:"1GiB" env:"NFS4S3_CACHE_DISK"`
-	ReadAhead         Size          `help:"How far ahead of a sequential read data is fetched from S3. 0 disables it." default:"8MiB" env:"NFS4S3_READ_AHEAD"`
+	ReadAhead         Size          `help:"How far ahead of a sequential read data is fetched from S3. 0 disables it." default:"32MiB" env:"NFS4S3_READ_AHEAD"`
 
 	GCInterval      time.Duration `name:"gc-interval" help:"How often the garbage collection runs. 0 disables it." default:"10m" env:"NFS4S3_GC_INTERVAL"`
 	GCGrace         time.Duration `name:"gc-grace" help:"How long a segment that nothing refers to is kept before it is deleted." default:"1h" env:"NFS4S3_GC_GRACE"`
@@ -78,6 +78,7 @@ type ServeCmd struct {
 	HealthStall     time.Duration `help:"How long a change may wait for S3 before /healthz reports the server as unhealthy." default:"30s" env:"NFS4S3_HEALTH_STALL"`
 	SegmentSize     Size          `help:"Size at which a segment, the unit of upload of file data, is closed." default:"32MiB" env:"NFS4S3_SEGMENT_SIZE"`
 	InlineThreshold Size          `help:"Writes up to this size are stored with the metadata instead of in a segment." default:"4KiB" env:"NFS4S3_INLINE_THRESHOLD"`
+	InlineLimit     Size          `help:"How much data of one file may gather with the metadata before it is moved to a segment. 0 never moves it." default:"1MiB" env:"NFS4S3_INLINE_LIMIT"`
 
 	// onListen, if set, is called with the address the server listens on.
 	// onAdminListen is the same for the admin endpoint.
@@ -456,6 +457,10 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 	if cache != nil {
 		defer cache.Close()
 	}
+	inlineLimit := int64(cli.Serve.InlineLimit)
+	if inlineLimit <= 0 {
+		inlineLimit = -1
+	}
 	readAhead := int64(cli.Serve.ReadAhead)
 	if readAhead <= 0 {
 		readAhead = -1
@@ -493,6 +498,7 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 		GCInterval:        gcInterval,
 		SegmentTargetSize: int64(cli.Serve.SegmentSize),
 		InlineThreshold:   int(cli.Serve.InlineThreshold),
+		InlineLimit:       inlineLimit,
 		GC:                gcOpts,
 		FlushInterval:     flush,
 		BufferLimit:       int64(cli.Serve.BufferLimit),

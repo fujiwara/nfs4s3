@@ -12,6 +12,8 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 - **Every run of the garbage collection reads all extents.** It counts the references itself, because the counts in the segment records can be too high after a crash. With the SQLite store these are local reads; their cost on a large file system is not measured, and it would matter for a store that reads from S3. See [ADR 0011](ADR/0011-garbage-collection.md).
 - **Repacking fetches every extent with a request of its own**, one after the other, and a run copies at most 1 GiB.
 - **The time a segment has been unreferenced is kept in memory.** After a restart the grace time starts again, so a server that restarts more often than `--gc-grace` deletes nothing. The `gc` command does not wait.
+- **With `--async all`, an `fsync` can still take a second or two** under random writes to a large file; before [ADR 0026](ADR/0026-read-path-and-flush-cost.md) it was ten. Where the rest comes from is not known.
+- **The read-ahead of many sequential readers does not fit the memory cache**: 32 MiB per stream, so more than 8 streams with the default of 256 MiB push each other's blocks out.
 - **Fragmented files are not rewritten.** A file of many small extents stays so until its segments become sparse enough to be repacked, and repacking keeps the extents as they are. The GC reports the largest number of extents of a file.
 - **The check keeps every inode in memory**; see [ADR 0010](ADR/0010-fsck.md).
 
@@ -30,7 +32,8 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 ## Metadata store (SQLite + Litestream)
 
 - **Request volume of background compaction is not measured.** See [ADR 0002](ADR/0002-sqlite-fencing-and-compaction.md).
-- **Start-up cost grows with the database**: every start restores the whole database and uploads a new snapshot. Not measured yet.
+- **Start-up cost grows with the database**: every start restores the whole database and uploads a new snapshot. With 500 MB in the database that took 24 s locally, and 40 s on EC2 after the writes of the benchmark. The server logs the size and the time of the restore.
+- **Inline data that a file holds when the server stops stays in the database.** Small writes are moved to a segment once a file has gathered `--inline-limit` of them, but the count is kept in memory, so what was there before a restart is moved only when it is written again. And the database file does not shrink: SQLite keeps the pages. See [ADR 0026](ADR/0026-read-path-and-flush-cost.md).
 - **A commit waits for S3 without limit.** While S3 cannot be reached, changes of metadata, and everything that needs the locks they hold, wait. That is intended (see [ADR 0007](ADR/0007-m5-data-path.md)). The metric `nfs4s3.meta.commit.pending` and `/healthz` report it; nothing else is done about it.
 - **With `--async`, an upload under way holds up the changes that arrive.** They are acknowledged before S3 has them, but they are applied by the loop that also starts the uploads, so with `--commit-pipeline 1` a change that arrives during an upload waits for it. See [ADR 0024](ADR/0024-async.md).
 - **`--async` has not run on a real S3.** The soak test with a real client has no check that fits it when the server is killed: it expects every acknowledged change to be there afterwards. `TestAsyncCrashes` checks what `--async` does promise, without a client.

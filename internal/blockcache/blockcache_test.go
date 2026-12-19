@@ -327,40 +327,138 @@ func TestPrefetch(t *testing.T) {
 	data := testData(20*testBlock, 7)
 	c, store := newTestCache(t, map[string][]byte{"a": data}, func(o *Options) {
 		o.MemoryBytes = 20 * testBlock
-		o.Prefetchers = 3
+		o.Prefetchers = 2
+		o.PrefetchBlocks = 3
 	})
 	release := make(chan struct{})
 	store.SetHook(func(objstore.Op, string) error { <-release; return nil })
-	// Only as many blocks as there are prefetchers are on their way.
-	c.Prefetch("a", 0, 10*testBlock)
+	// Each prefetcher asks for several blocks with one request, and what
+	// is beyond them is left: the answer says how far the prefetch got.
+	if got := c.Prefetch("a", 0, 10*testBlock); got != 6*testBlock {
+		t.Errorf("the prefetch covers %d bytes, want %d", got, 6*testBlock)
+	}
 	c.mu.Lock()
 	flying := len(c.flights)
 	c.mu.Unlock()
-	if flying != 3 {
-		t.Errorf("%d blocks being prefetched, want 3", flying)
+	if flying != 6 {
+		t.Errorf("%d blocks being prefetched, want 6", flying)
 	}
 	close(release)
 	waitFor(t, "the prefetch", func() bool {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return len(c.mem) == 3 && len(c.flights) == 0
+		return len(c.mem) == 6 && len(c.flights) == 0
 	})
+	if n := store.Count(objstore.OpGetRange); n != 2 {
+		t.Errorf("the prefetch of 6 blocks took %d requests, want 2", n)
+	}
 	before := store.Count(objstore.OpGetRange)
-	if _, err := c.ReadAt(t.Context(), "a", 0, 3*testBlock); err != nil {
-		t.Fatal(err)
+	got, err := c.ReadAt(t.Context(), "a", 0, 6*testBlock)
+	if err != nil || !bytes.Equal(got, data[:6*testBlock]) {
+		t.Fatalf("reading prefetched blocks: %v", err)
 	}
 	if n := store.Count(objstore.OpGetRange) - before; n != 0 {
 		t.Errorf("reading prefetched blocks took %d requests", n)
 	}
-	// A prefetch of what is there already, or of nothing, does nothing.
-	c.Prefetch("a", 0, 3*testBlock)
+	// What is there already is not asked for again: one request for the
+	// blocks 6 and 7, between those in the cache and one read meanwhile.
+	if _, err := c.ReadAt(t.Context(), "a", 8*testBlock, 1); err != nil {
+		t.Fatal(err)
+	}
+	before = store.Count(objstore.OpGetRange)
+	if got := c.Prefetch("a", testBlock/2, 9*testBlock); got != 9*testBlock {
+		t.Errorf("the prefetch covers %d bytes, want %d", got, 9*testBlock)
+	}
+	waitFor(t, "the second prefetch", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.mem) == 10 && len(c.flights) == 0
+	})
+	if n := store.Count(objstore.OpGetRange) - before; n != 2 {
+		t.Errorf("the prefetch of 3 blocks around one in the cache took %d requests, want 2", n)
+	}
+	// The end of the object is inside the last request.
+	c.Prefetch("a", 18*testBlock, 5*testBlock)
+	// A prefetch of nothing does nothing, one of what is missing fails
+	// without a trace.
 	c.Prefetch("a", 0, 0)
 	c.Prefetch("missing", 0, 1)
-	waitFor(t, "the failed prefetch", func() bool {
+	waitFor(t, "the last prefetches", func() bool {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		return len(c.flights) == 0
 	})
+	got, err = c.ReadAt(t.Context(), "a", 18*testBlock, 2*testBlock)
+	if err != nil || !bytes.Equal(got, data[18*testBlock:]) {
+		t.Fatalf("reading the end of the object: %v", err)
+	}
+}
+
+// TestDiskRangeRead checks that a read of a block on disk reads only the
+// chunks it needs, checks them, and leaves the block on the disk.
+func TestDiskRangeRead(t *testing.T) {
+	const block = 5*diskChunk + 100
+	data := testData(3*block, 9)
+	c, store := newTestCache(t, map[string][]byte{"a": data}, func(o *Options) {
+		o.BlockSize = block
+		o.MemoryBytes = block
+		o.DiskBytes = 8 * block
+		o.Dir = t.TempDir()
+	})
+	ctx := t.Context()
+	for n := range int64(2) {
+		if _, err := c.ReadAt(ctx, "a", n*block, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	onDisk := func(n int64) bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		_, ok := c.disk[blockID{"a", n}]
+		return ok
+	}
+	waitFor(t, "block 0 to reach the disk", func() bool { return onDisk(0) })
+	before := store.Count(objstore.OpGetRange)
+	for _, r := range [][2]int64{{0, 1}, {0, block}, {diskChunk, diskChunk}, {diskChunk - 1, 2}, {3*diskChunk + 7, 2*diskChunk + 93}, {block - 1, 1}} {
+		got, err := c.ReadAt(ctx, "a", r[0], r[1])
+		if err != nil || !bytes.Equal(got, data[r[0]:r[0]+r[1]]) {
+			t.Errorf("ReadAt(%d, %d) from the disk: wrong bytes or %v", r[0], r[1], err)
+		}
+	}
+	if n := store.Count(objstore.OpGetRange) - before; n != 0 {
+		t.Errorf("reads from the disk took %d requests", n)
+	}
+	c.mu.Lock()
+	_, inMemory := c.mem[blockID{"a", 0}]
+	c.mu.Unlock()
+	if inMemory {
+		t.Error("a read from the disk took the block into memory")
+	}
+
+	// Damage in one chunk: a read of another chunk does not see it, a
+	// read of that chunk fetches the block again.
+	path := c.path(blockID{"a", 0})
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b[2*diskChunk+5] ^= 0xff
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ReadAt(ctx, "a", 0, diskChunk); err != nil {
+		t.Fatal(err)
+	}
+	if n := store.Count(objstore.OpGetRange) - before; n != 0 {
+		t.Errorf("a read beside the damage took %d requests", n)
+	}
+	got, err := c.ReadAt(ctx, "a", 2*diskChunk, 10)
+	if err != nil || !bytes.Equal(got, data[2*diskChunk:2*diskChunk+10]) {
+		t.Fatalf("ReadAt of a damaged chunk: wrong bytes or %v", err)
+	}
+	if n := store.Count(objstore.OpGetRange) - before; n != 1 {
+		t.Errorf("a read of a damaged chunk took %d requests, want 1", n)
+	}
 }
 
 func TestConcurrentReads(t *testing.T) {

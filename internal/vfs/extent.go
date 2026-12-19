@@ -115,6 +115,10 @@ type byteRange struct {
 func cutExtents(extents []*extent, cuts []byteRange) []*extent {
 	var kept []*extent
 	for _, e := range extents {
+		// The cuts before this extent are before all that follow.
+		for len(cuts) > 0 && cuts[0].End <= e.Offset {
+			cuts = cuts[1:]
+		}
 		pos := e.Offset
 		for _, c := range cuts {
 			if c.End <= pos {
