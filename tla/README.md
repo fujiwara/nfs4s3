@@ -77,7 +77,7 @@ Flushes upload a segment and commit its record and an extent of a file; a segmen
 
 The properties:
 
-- `NoDangling`: the segment that an extent points to exists.
+- `NoDangling`: the segment that an extent points to exists, for the extents the server sees and for those that are in S3, which the next server sees after a restart.
 - `Recorded`: it has a record, so the garbage collection knows it.
 
 | Configuration | Garbage collection | Result |
@@ -86,12 +86,15 @@ The properties:
 | `Gc.grace.cfg` | as it was until this model: asks which segments are in flight before it reads the records; with the grace time | holds |
 | `Gc.early.fails.cfg` | the same without the grace time (`--gc-grace 0`) | violated |
 | `Gc.fails.cfg` | without flights | violated |
+| `Gc.applied.fails.cfg` | deletes on what it read, without waiting until that is in S3; with the grace time | violated |
 
 `Gc.early.fails.cfg` is a mistake the model found in the code. A segment that is created after the run asked for the flights, and recorded by the commit of its first flush before the run reads the records, is unknown to the answer and yet among the records. If the file of that flush is removed, the segment has no reference, and the run deletes it while a second flush is about to commit an extent that points into it. The grace time covered it: it takes two runs to delete a segment, and by the second the segment is known to be in flight or has all its references. The grace time is there for readers, and nothing was meant to depend on it. The run now asks after it read the records; `TestGCLeavesNewFlightsAlone` is the case.
 
+`Gc.applied.fails.cfg` is a second mistake the model found, once it told what is applied to the local database from what is in S3. Who changes the metadata waits for the upload under a lock; the run takes no such lock and reads what is applied. A file is removed, the run sees its segment without references, in two runs, and deletes the object; the server goes away before the removal has arrived, and the next one restores a file that points to the object that is gone. The run now waits, before it deletes an object, until what it read is in S3 (`WaitDurable`). It did so only with `--async`. `TestGCWaitsForWhatItRead` is this sequence up to the deletion.
+
 Time is not in the model: neither the readers that the grace time is for, nor the age below which an object without a record is kept.
 
-The configurations are small so that the check takes seconds. `Gc.cfg` and `Gc.grace.cfg` were also checked once with three flushes (20 and 65 million states).
+The configurations are small so that the check takes a minute. `Gc.cfg` and `Gc.grace.cfg` were also checked once with three flushes (20 and 65 million states).
 
 ## What the models are not
 

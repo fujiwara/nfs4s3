@@ -674,10 +674,9 @@ func (s *Store) CommitLazy(ctx context.Context, batch *metastore.Batch) error {
 
 // Sync waits until what is committed locally is in the object store.
 func (s *Store) Sync(ctx context.Context) error {
-	if s.lazy <= 0 {
-		// Every batch was persisted before its commit returned.
-		return s.request(ctx, nil)
-	}
+	// Also without lazy commits: a batch is applied, and visible to
+	// readers, before its upload has arrived. The request goes through
+	// the loops behind every group that was taken up before it.
 	return s.request(ctx, &commitRequest{})
 }
 
