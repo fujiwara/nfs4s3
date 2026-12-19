@@ -1,0 +1,17 @@
+# Many files of 4 KiB, each written whole. BENCH_DIR is a list of
+# directories, one per job.
+[global]
+directory=${BENCH_DIR}
+refill_buffers
+group_reporting
+# The whole wait of a request: over FUSE and 9p it is in the submission.
+lat_percentiles=1
+create_on_open=1
+
+[small-files]
+rw=write
+bs=4k
+filesize=4k
+nrfiles=${NRFILES}
+numjobs=${JOBS}
+openfiles=16

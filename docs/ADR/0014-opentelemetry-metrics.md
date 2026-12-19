@@ -46,6 +46,12 @@ A server that stops exports once more, with a limit of five seconds, so that the
 
 The SDK keeps its retries: they are cheaper than a retry further up, where a failed upload sends the client its whole WRITE again, and the work in the background (flushes, garbage collection, the metadata, a restore at the start) has no client to try again for it. A conditional write whose outcome is unknown is the exception (ADR 0009).
 
+### 8. The duration of a request is kept by size
+
+`nfs4s3.s3.request.duration` has, beside `op`, the attribute `size` for uploads and downloads: the bound the object or the range is under, one of `64KiB`, `1MiB`, `16MiB` and `more`. A `put` of a few kilobytes of metadata and one of a segment take different times, and in one histogram neither could be read; the latency of S3 that a local test imitates is set from these (`S3FAULT_ARGS`).
+
+The size is that of the body as its reader tells it. The body is not wrapped to count the bytes, since the uploader of the SDK looks at what the body can do. A body that does not tell has no `size`; all that the server uploads tell it. For downloads the duration is still the time until the response began, so it says little about how long the bytes took.
+
 ## Consequences
 
 - Without a collector there is nothing to look at: no endpoint shows the current values.

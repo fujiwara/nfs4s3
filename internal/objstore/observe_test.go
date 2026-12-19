@@ -5,22 +5,22 @@ import (
 	"io"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/fujiwara/nfs4s3/internal/objstore"
 )
 
 func TestObserved(t *testing.T) {
 	type seen struct {
-		op  objstore.Op
-		err error
+		op   objstore.Op
+		size int64
+		err  error
 	}
 	var got []seen
-	store := objstore.NewObserved(objstore.NewMemory(), func(op objstore.Op, d time.Duration, err error) {
-		if d < 0 {
-			t.Errorf("%s took %s", op, d)
+	store := objstore.NewObserved(objstore.NewMemory(), func(r objstore.Request) {
+		if r.Duration < 0 {
+			t.Errorf("%s took %s", r.Op, r.Duration)
 		}
-		got = append(got, seen{op, err})
+		got = append(got, seen{r.Op, r.Size, r.Err})
 	})
 	// The wrapper is a store like any other.
 	testStore(t, store)
@@ -30,7 +30,8 @@ func TestObserved(t *testing.T) {
 	if _, err := store.Put(ctx, "k", strings.NewReader("value"), objstore.PutOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	_, err := store.Put(ctx, "k", strings.NewReader("value"), objstore.PutOptions{IfNoneMatch: true})
+	// A body that says nothing about its size.
+	_, err := store.Put(ctx, "k", io.MultiReader(strings.NewReader("value")), objstore.PutOptions{IfNoneMatch: true})
 	if !errors.Is(err, objstore.ErrPreconditionFailed) {
 		t.Fatal(err)
 	}
@@ -59,14 +60,17 @@ func TestObserved(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []seen{
-		{objstore.OpPut, nil}, {objstore.OpPut, objstore.ErrPreconditionFailed},
-		{objstore.OpGet, nil}, {objstore.OpGetRange, nil},
-		{objstore.OpHead, objstore.ErrNotFound}, {objstore.OpList, nil}, {objstore.OpDelete, nil},
+		{objstore.OpPut, 5, nil}, {objstore.OpPut, -1, objstore.ErrPreconditionFailed},
+		{objstore.OpGet, 5, nil}, {objstore.OpGetRange, 2, nil},
+		{objstore.OpHead, -1, objstore.ErrNotFound}, {objstore.OpList, -1, nil}, {objstore.OpDelete, -1, nil},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("observed %d requests, want %d: %v", len(got), len(want), got)
 	}
 	for i, w := range want {
+		if got[i].size != w.size {
+			t.Errorf("request %d: %s of %d bytes, want %d", i, got[i].op, got[i].size, w.size)
+		}
 		if got[i].op != w.op || !errors.Is(got[i].err, w.err) || (w.err == nil) != (got[i].err == nil) {
 			t.Errorf("request %d: %s %v, want %s %v", i, got[i].op, got[i].err, w.op, w.err)
 		}

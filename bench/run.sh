@@ -1,0 +1,143 @@
+#!/bin/bash
+# Runs the benchmark of docs/bench-plan.md on the instances that Terraform
+# made in bench/terraform, and brings the results to bench/results/<run>.
+#
+#   bench/run.sh smoke       every step at a small size, to see that it works
+#   bench/run.sh full        the run of the plan
+#   bench/run.sh variations  the settings of nfs4s3 that the plan varies
+#
+# It needs the aws CLI with credentials for the account (AWS_PROFILE), jq, go
+# and the state of Terraform. The instances are reached through Systems
+# Manager. It creates nothing in AWS and removes nothing: `terraform apply`
+# before and `terraform destroy` after are for the caller.
+#
+#   TARGETS="nfs4s3 zerofs-nfs"   only these targets, see remote/targets.sh
+#   DRY_RUN=1                     print what would run on which instance
+#
+# A target that fails is reported at the end, and the others still run.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+profile=${1:-}
+if [ ! -f "bench/profiles/$profile.env" ]; then
+    echo "usage: $0 PROFILE, one of: $(ls bench/profiles | sed 's/\.env$//' | tr '\n' ' ')" >&2
+    exit 2
+fi
+only=${TARGETS:-}
+. "bench/profiles/$profile.env"
+targets=${only:-$TARGETS}
+run_id=$(date -u +%Y%m%d-%H%M%S)-$profile
+dry=${DRY_RUN:-}
+
+if [ -n "$dry" ]; then
+    region=REGION bucket=BUCKET server=SERVER client=CLIENT server_ip=SERVER_IP efs_dns=EFS_DNS
+else
+    tf() { terraform -chdir=bench/terraform output -raw "$1"; }
+    region=$(tf region) bucket=$(tf bucket) server=$(tf server_instance_id) client=$(tf client_instance_id)
+    server_ip=$(tf server_private_ip)
+    efs_dns=$(terraform -chdir=bench/terraform output -json efs_dns_name | jq -r '. // ""')
+fi
+if [ -z "$efs_dns" ] && [[ " $targets " == *" efs "* ]]; then
+    echo "no EFS file system (enable_efs=false): leaving the target efs out"
+    targets=$(echo " $targets " | sed 's/ efs / /')
+fi
+
+# remote INSTANCE SECONDS COMMAND runs a command as root on an instance and
+# waits for it. The end of what it printed is shown.
+remote() {
+    local instance=$1 seconds=$2 command="export PATH=\$PATH:/snap/bin; $3"
+    if [ -n "$dry" ]; then
+        echo "  [$instance] $3"
+        return 0
+    fi
+    local id status
+    id=$(aws ssm send-command --region "$region" --instance-ids "$instance" \
+        --document-name AWS-RunShellScript --comment "nfs4s3 bench $run_id" \
+        --parameters "$(jq -n --arg c "$command" --arg t "$seconds" '{commands: [$c], executionTimeout: [$t]}')" \
+        --query Command.CommandId --output text)
+    while :; do
+        sleep 5
+        status=$(aws ssm get-command-invocation --region "$region" --command-id "$id" --instance-id "$instance" \
+            --query Status --output text 2>/dev/null || echo Pending)
+        case $status in
+        Pending | InProgress | Delayed) ;;
+        *) break ;;
+        esac
+    done
+    aws ssm get-command-invocation --region "$region" --command-id "$id" --instance-id "$instance" \
+        --query '[StandardOutputContent, StandardErrorContent]' --output text | tail -n 25 | sed 's/^/    /'
+    test "$status" = Success
+}
+
+echo "run $run_id: $targets"
+# The jobs that run for a fixed time, which is most of a run. Those that are
+# bounded by size (sequential, small files, the tree) come on top.
+count() { echo "$1" | wc -w; }
+timed_jobs=$((REPEAT * ($(count "$FSYNC_JOBS") + 1) + 2 * REPEAT * $(count "$RAND_BS") * $(count "$RAND_DEPTHS")))
+echo "at least $((timed_jobs * (RUNTIME + RAMP) / 60)) minutes of timed jobs per target, $(($(count "$targets") * timed_jobs * (RUNTIME + RAMP) / 60)) in all"
+began=$(date +%s)
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+cp -r bench/remote bench/fio "$stage/"
+cp "bench/profiles/$profile.env" "$stage/profile.env"
+cat >"$stage/env" <<ENV
+RUN_ID=$run_id
+BUCKET=$bucket
+REGION=$region
+SERVER_IP=$server_ip
+EFS_DNS=$efs_dns
+ZEROFS_VERSION=${ZEROFS_VERSION:-v2.3.7}
+MOUNTPOINT_VERSION=${MOUNTPOINT_VERSION:-latest}
+CACHE_MEMORY_GB=${CACHE_MEMORY_GB:-1}
+CACHE_DISK_GB=${CACHE_DISK_GB:-10}
+ENV
+if [ -z "$dry" ]; then
+    GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o "$stage/nfs4s3" ./cmd/nfs4s3
+    aws s3 sync --only-show-errors --region "$region" "$stage" "s3://$bucket/tools/$run_id/"
+fi
+
+# Copied and not synced: sync keeps a file of the same size, such as the env
+# of an earlier run, whose run id then stays.
+fetch="mkdir -p /opt/bench && aws s3 cp --recursive --only-show-errors s3://$bucket/tools/$run_id/ /opt/bench/ && bash /opt/bench/remote/install.sh"
+echo "preparing the server"
+remote "$server" 900 "$fetch server"
+echo "preparing the client"
+remote "$client" 900 "$fetch client"
+
+# How long one phase of one target may take: all of its jobs, with room.
+phase_seconds=$((REPEAT * 40 * (RUNTIME + RAMP + 60) + 3600))
+failed=()
+for target in $targets; do
+    echo "=== $target ($(date -u +%H:%M:%S))"
+    target_began=$(date +%s)
+    ok=yes
+    remote "$server" 900 "/opt/bench/remote/server.sh start $target" || ok=no
+    if [ $ok = yes ]; then
+        remote "$client" "$phase_seconds" "/opt/bench/remote/client.sh $target write" || ok=no
+        # Reading goes on after a failed write, on what there is.
+        if remote "$server" 1800 "/opt/bench/remote/server.sh restart $target"; then
+            remote "$client" "$phase_seconds" "/opt/bench/remote/client.sh $target read" || ok=no
+        else
+            ok=no
+        fi
+    fi
+    remote "$server" 3600 "/opt/bench/remote/server.sh stop $target" || ok=no
+    test $ok = yes || failed+=("$target")
+    echo "    $target took $(($(date +%s) - target_began)) s"
+done
+remote "$server" 600 "/opt/bench/remote/server.sh finish" || true
+
+results=bench/results/$run_id
+if [ -z "$dry" ]; then
+    mkdir -p "$results"
+    aws s3 sync --only-show-errors --region "$region" "s3://$bucket/results/$run_id/" "$results/"
+    cp "$stage/env" "$results/env"
+    cp "$stage/profile.env" "$results/profile.env"
+    terraform -chdir=bench/terraform output -raw ami_id >"$results/ami_id"
+    python3 bench/summarize.py "$results" >"$results/summary.md"
+    echo "results: $results/summary.md"
+fi
+echo "the run took $((($(date +%s) - began) / 60)) minutes"
+if [ ${#failed[@]} != 0 ]; then
+    echo "failed: ${failed[*]}"
+    exit 1
+fi

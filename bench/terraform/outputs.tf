@@ -28,3 +28,11 @@ output "efs_dns_name" {
   description = "What the client mounts EFS from."
   value       = var.enable_efs ? aws_efs_file_system.this[0].dns_name : null
 }
+
+output "region" {
+  value = var.region
+}
+
+output "dashboard_url" {
+  value = "https://${var.region}.console.aws.amazon.com/cloudwatch/home?region=${var.region}#dashboards/dashboard/${aws_cloudwatch_dashboard.this.dashboard_name}"
+}

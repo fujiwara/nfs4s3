@@ -3,6 +3,9 @@
 # of the comparison at /mnt/gp3.
 set -euo pipefail
 
+# A run that was forgotten does not cost for ever.
+shutdown -h +${max_minutes}
+
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y fio nfs-common git unzip

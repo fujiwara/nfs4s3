@@ -134,7 +134,7 @@ func newMetrics(provider metric.MeterProvider) (*metrics, error) {
 	m.s3Requests = counter("nfs4s3.s3.requests",
 		"Requests to the object store as the server makes them, by operation and result. Retries inside the SDK are not counted, and a multipart upload counts as one put.", "{request}")
 	m.s3Duration = duration("nfs4s3.s3.request.duration",
-		"Time of a request to the object store. For downloads, the time until the response began.")
+		"Time of a request to the object store, by operation and, for uploads and downloads, by size: the bound the object or the range is under (64KiB, 1MiB, 16MiB, more). For downloads, the time until the response began.")
 	m.s3Attempts = counter("nfs4s3.s3.attempts",
 		"HTTP requests to S3: every attempt of the SDK, by operation of the S3 API, by HTTP status (error without a response) and by whether it is a retry. A status of 503 or 429 is throttling.", "{request}")
 	m.s3Attempt = duration("nfs4s3.s3.attempt.duration",
@@ -163,9 +163,26 @@ func (m *metrics) observeLockWait(lock string, d time.Duration) {
 	m.lockWait.Record(background, d.Seconds(), metric.WithAttributes(attribute.String("lock", lock)))
 }
 
-func (m *metrics) observeS3(op objstore.Op, d time.Duration, err error) {
-	result := "ok"
+// sizeClass names the size of what a request wrote or asked for, by the
+// bound it is under. The time of a request depends on it, and the classes
+// keep apart the small objects of the metadata from the segments.
+func sizeClass(size int64) string {
 	switch {
+	case size < 0:
+		return ""
+	case size <= 64<<10:
+		return "64KiB"
+	case size <= 1<<20:
+		return "1MiB"
+	case size <= 16<<20:
+		return "16MiB"
+	}
+	return "more"
+}
+
+func (m *metrics) observeS3(r objstore.Request) {
+	result := "ok"
+	switch err := r.Err; {
 	case err == nil:
 	case errors.Is(err, objstore.ErrNotFound):
 		result = "not_found"
@@ -176,9 +193,13 @@ func (m *metrics) observeS3(op objstore.Op, d time.Duration, err error) {
 	default:
 		result = "error"
 	}
-	opAttr := attribute.String("op", op.String())
+	opAttr := attribute.String("op", r.Op.String())
 	m.s3Requests.Add(background, 1, metric.WithAttributes(opAttr, attribute.String("result", result)))
-	m.s3Duration.Record(background, d.Seconds(), metric.WithAttributes(opAttr))
+	attrs := []attribute.KeyValue{opAttr}
+	if class := sizeClass(r.Size); class != "" {
+		attrs = append(attrs, attribute.String("size", class))
+	}
+	m.s3Duration.Record(background, r.Duration.Seconds(), metric.WithAttributes(attrs...))
 }
 
 // observeAttempt counts one HTTP request of the S3 client.

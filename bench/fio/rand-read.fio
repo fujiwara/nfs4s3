@@ -1,0 +1,20 @@
+# Random reads of one file of seq-write.fio, past the client's page cache.
+# With TIME_BASED=0 the job ends after MAX_IOS reads, if that comes first.
+[global]
+directory=${BENCH_DIR}
+group_reporting
+# The whole wait of a request: over FUSE and 9p it is in the submission.
+lat_percentiles=1
+
+[rand-read]
+rw=randread
+bs=${BS}
+direct=1
+ioengine=libaio
+iodepth=${DEPTH}
+filename=${FILE}
+size=${SIZE}
+time_based=${TIME_BASED}
+runtime=${RUNTIME}
+ramp_time=${RAMP}
+number_ios=${MAX_IOS}

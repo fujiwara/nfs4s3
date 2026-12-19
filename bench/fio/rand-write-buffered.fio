@@ -1,0 +1,17 @@
+# Random writes that are synced once, at the end.
+[global]
+directory=${BENCH_DIR}
+refill_buffers
+group_reporting
+# The whole wait of a request: over FUSE and 9p it is in the submission.
+lat_percentiles=1
+
+[rand-write-buffered]
+rw=randwrite
+bs=4k
+size=${SIZE}
+end_fsync=1
+time_based=${TIME_BASED}
+runtime=${RUNTIME}
+ramp_time=${RAMP}
+number_ios=${MAX_IOS}

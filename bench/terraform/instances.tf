@@ -1,5 +1,5 @@
 data "aws_ssm_parameter" "ubuntu" {
-  name = "/aws/service/canonical/ubuntu/server/24.04/stable/current/arm64/hvm/ebs-gp3/ami-id"
+  name = "/aws/service/canonical/ubuntu/server/26.04/stable/current/arm64/hvm/ebs-gp3/ami-id"
 }
 
 locals {
@@ -75,7 +75,11 @@ resource "aws_instance" "server" {
     region          = var.region
     otelcol_version = var.otelcol_version
     otelcol_config  = base64encode(file("${path.module}/otelcol.yaml"))
+    max_minutes     = var.max_hours * 60
   })
+
+  # See max_hours: the instance stops itself, and is not billed from then.
+  instance_initiated_shutdown_behavior = "stop"
 
   metadata_options {
     http_tokens = "required"
@@ -95,7 +99,9 @@ resource "aws_instance" "client" {
   subnet_id              = aws_subnet.this.id
   vpc_security_group_ids = [aws_security_group.client.id]
   iam_instance_profile   = aws_iam_instance_profile.instance.name
-  user_data              = file("${path.module}/client.sh")
+  user_data              = templatefile("${path.module}/client.sh", { max_minutes = var.max_hours * 60 })
+
+  instance_initiated_shutdown_behavior = "stop"
 
   metadata_options {
     http_tokens = "required"

@@ -1,0 +1,17 @@
+# Sequential write of new files, synced at the end. The files are not laid
+# out first, which Mountpoint could not do.
+[global]
+directory=${BENCH_DIR}
+refill_buffers
+group_reporting
+# The whole wait of a request: over FUSE and 9p it is in the submission.
+lat_percentiles=1
+create_on_open=1
+
+[seq-write]
+rw=write
+bs=1M
+size=${SIZE}
+numjobs=${JOBS}
+filename_format=${TAG}.$jobnum
+end_fsync=1
