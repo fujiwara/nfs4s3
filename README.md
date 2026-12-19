@@ -138,7 +138,7 @@ Logs are written to the standard error output, one JSON object a line (`log/slog
 | `--cache-disk` | `1GiB` | Disk space below `--dir` for the data that falls out of the memory cache. `0` disables it |
 | `--segment-size` | `32MiB` | Size at which a segment, the object that file data is uploaded in, is closed |
 | `--inline-threshold` | `4KiB` | Writes up to this size are stored with the metadata instead of in a segment |
-| `--read-ahead` | `8MiB` | How far ahead of a sequential read data is fetched from S3. `0` disables it |
+| `--read-ahead` | `32MiB` | How far ahead of a sequential read data is fetched from S3. `0` disables it |
 
 Sizes take the units `KiB`, `MiB`, `GiB` and `TiB`.
 

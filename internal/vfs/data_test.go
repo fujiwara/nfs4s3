@@ -653,7 +653,11 @@ func TestCachedReads(t *testing.T) {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	waitAhead("the read-ahead", func() bool { return env.gets()-gets >= 4+8 })
+	waitAhead("the read-ahead", func() bool { return cache.Stats().Misses-before.Misses >= 4+8 })
+	// The blocks ahead came several with one request.
+	if n := env.gets() - gets; n >= 4+8 {
+		t.Errorf("%d requests for the 4 blocks read and the 8 ahead", n)
+	}
 	time.Sleep(20 * time.Millisecond)
 	hits := cache.Stats().MemoryHits
 	for i := 4; i < 10; i++ {

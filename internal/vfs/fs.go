@@ -101,7 +101,7 @@ type Options struct {
 	Cache *blockcache.Cache
 
 	// ReadAhead is how far ahead of a sequential read segments are loaded
-	// into the cache. Default 8 MiB; negative disables. It has no effect
+	// into the cache. Default 32 MiB; negative disables. It has no effect
 	// without a cache.
 	ReadAhead int64
 
@@ -151,7 +151,7 @@ func (o *Options) setDefaults() error {
 		o.Uploaders = 4
 	}
 	if o.ReadAhead == 0 {
-		o.ReadAhead = 8 << 20
+		o.ReadAhead = 32 << 20
 	}
 	if o.BufferLimit < 0 || o.Uploaders < 0 || o.GroupCommitWindow < 0 {
 		return errors.New("vfs: negative option")
@@ -562,8 +562,16 @@ func (fs *FS) allocIno(ctx context.Context) (uint64, error) {
 // scan calls fn for the entries with the prefix from start on, page by page,
 // until fn returns false.
 func (fs *FS) scan(ctx context.Context, prefix, start []byte, fn func(kv metastore.KV) (bool, error)) error {
+	return fs.scanPaged(ctx, prefix, start, fs.scanPageSize, fn)
+}
+
+// scanPaged is scan with a first page of the given size, for a caller that
+// expects to stop after a few keys: the store reads a whole page whatever
+// fn makes of it. The pages grow from there.
+func (fs *FS) scanPaged(ctx context.Context, prefix, start []byte, page int, fn func(kv metastore.KV) (bool, error)) error {
 	for {
-		kvs, err := fs.meta.Scan(ctx, prefix, start, fs.scanPageSize)
+		page = min(page, fs.scanPageSize)
+		kvs, err := fs.meta.Scan(ctx, prefix, start, page)
 		if err != nil {
 			return err
 		}
@@ -573,10 +581,11 @@ func (fs *FS) scan(ctx context.Context, prefix, start []byte, fn func(kv metasto
 				return err
 			}
 		}
-		if len(kvs) < fs.scanPageSize {
+		if len(kvs) < page {
 			return nil
 		}
 		start = append(slices.Clone(kvs[len(kvs)-1].Key), 0)
+		page *= 4
 	}
 }
 
