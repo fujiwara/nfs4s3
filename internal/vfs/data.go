@@ -612,11 +612,13 @@ func (fs *FS) commitFlush(ctx, commitCtx context.Context, ino uint64, cuts []byt
 		if err := fs.lazy.CommitLazy(commitCtx, &b); err != nil {
 			return false, false, err
 		}
+		fs.noteInline(ino, added)
 		return true, true, nil
 	}
 	if err := fs.meta.Commit(commitCtx, &b); err != nil {
 		return false, false, err
 	}
+	fs.noteInline(ino, added)
 	return true, false, nil
 }
 

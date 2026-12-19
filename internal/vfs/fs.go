@@ -74,6 +74,11 @@ type Options struct {
 	// the metadata store instead of a segment. Default 4 KiB.
 	InlineThreshold int
 
+	// InlineLimit is how much data of one file may gather in the metadata
+	// store before it is moved to a segment in the background. Default
+	// 1 MiB; negative never moves it.
+	InlineLimit int64
+
 	// SegmentTargetSize is the size at which a flush starts a new segment.
 	// Default 32 MiB.
 	SegmentTargetSize int64
@@ -140,6 +145,9 @@ func (o *Options) setDefaults() error {
 	}
 	if o.InlineThreshold < 0 || o.InlineThreshold > MaxExtentSize {
 		return fmt.Errorf("vfs: invalid inline threshold %d", o.InlineThreshold)
+	}
+	if o.InlineLimit == 0 {
+		o.InlineLimit = 1 << 20
 	}
 	if o.SegmentTargetSize == 0 {
 		o.SegmentTargetSize = 32 << 20
@@ -293,6 +301,11 @@ type FS struct {
 	ra      map[uint64]*readState
 	raSlots chan struct{}
 
+	// What files have gathered inline, to be moved to segments.
+	inlMu        sync.Mutex
+	inl          map[uint64]*inlineState
+	outlineSlots chan struct{}
+
 	// flights tells the GC which segments it must leave alone.
 	flights *flights
 	// gcMu serializes the runs of the GC and guards gcDead: when each
@@ -353,11 +366,13 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 		bufs:     make(map[uint64]*fileBuf),
 		holds:    make(map[uint64]int),
 		inoBatch: inoBatch, scanPageSize: scanPageSize,
-		flushNow: make(chan struct{}, 1),
-		ra:       make(map[uint64]*readState),
-		raSlots:  make(chan struct{}, readAheadSlots),
-		lazy:     lazy,
-		flights:  newFlights(),
+		flushNow:     make(chan struct{}, 1),
+		ra:           make(map[uint64]*readState),
+		raSlots:      make(chan struct{}, readAheadSlots),
+		inl:          make(map[uint64]*inlineState),
+		outlineSlots: make(chan struct{}, outlineSlots),
+		lazy:         lazy,
+		flights:      newFlights(),
 	}
 	fs.packer = newPacker(fs, opts.Uploaders, opts.GroupCommitWindow)
 	fs.bg, fs.stop = context.WithCancel(context.Background())
