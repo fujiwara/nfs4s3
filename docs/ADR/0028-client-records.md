@@ -26,6 +26,7 @@ The first form of that rule recorded a client at `RECLAIM_COMPLETE` only. The mo
 
 - The three sequences are tests (`internal/nfs4/records_test.go`); each fails on the server as it was: the second client is answered while the upload is held back, and in the third the client that lost the file reclaims it after the restart.
 - The model: 6,392 states.
+- `make test-pynfs` (181 pass, none fails that did not before) and `make test-linux-client`, which restarts the server under a mounted client and has it reclaim, pass with the change.
 
 ## Consequences
 
@@ -33,4 +34,4 @@ The first form of that rule recorded a client at `RECLAIM_COMPLETE` only. The mo
 - A client that never sends `RECLAIM_COMPLETE` is never recorded. It never gets an open or a lock either.
 - Not solved: a deletion that fails for good (the store is closed or fenced). The request is answered then. A server that is fenced also grants locks that the one that took over knows nothing of; that is outside this decision.
 - Not in the model: time. That a client stops using what it holds when its own lease is over is assumed.
-- Not verified: `make test-pynfs` and the Linux client were run after the change, see the pull request; no other client was tried.
+- Not verified: any client but those of the tests.
