@@ -204,7 +204,7 @@ A tree of 4,463 files, 16 at a time, one run each. *Merge* is the merging of sma
 ### What to look into next, after this run
 
 - **The start with a large database.** 62 s with 1.7 GB: the restore, and then a snapshot of all of it for the new generation. A lower `--inline-threshold` keeps the database small (3.3 s); whether that becomes the default is not decided.
-- **The commit loop holds up changes that do not wait for it.** With 20 commits a second instead of 8, a `SETATTR` with `--async all` took 5 ms instead of 0.7. The merge no longer causes that many, but any writer that syncs does.
+- **The commit loop holds up changes that do not wait for it.** With 20 commits a second instead of 8, a `SETATTR` with `--async all` took 5 ms instead of 0.7. The merge no longer causes that many, but any writer that syncs does. Since changed, and measured locally only: [ADR 0030](ADR/0030-apply-during-uploads.md).
 - **A random read from S3 fetches 1 MiB for 4 KiB**, 90 ms.
 - `--commit-pipeline 8` still gives 259 IOPS where the ceiling is far higher (item 5 below).
 - `variations` has still not run.

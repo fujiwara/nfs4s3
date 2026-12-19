@@ -250,3 +250,75 @@ func TestSyncBehindAnUploadThatWasGivenUp(t *testing.T) {
 		})
 	}
 }
+
+// TestLazyCommitDuringAnUpload checks that an upload holds up nobody who
+// does not wait for it: a lazy commit is applied and answered while the
+// upload of another commit is under way.
+func TestLazyCommitDuringAnUpload(t *testing.T) {
+	gated := &gateStore{Store: objstore.NewMemory()}
+	s := openStore(t, gated, withPipeline(1), withLazy(time.Hour))
+	// Before the store is closed, also when the test fails.
+	t.Cleanup(gated.release)
+	gated.hold()
+	committed := commitAsync(t, s, "waits")
+	gate := gated.waitGates(t, 1)[0]
+
+	answered := make(chan error, 1)
+	go func() {
+		var b metastore.Batch
+		b.Put([]byte("lazy"), []byte("v"))
+		answered <- s.CommitLazy(context.Background(), &b)
+	}()
+	select {
+	case err := <-answered:
+		if err != nil {
+			t.Fatalf("CommitLazy: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Error("a lazy commit waits for the upload of another commit")
+	}
+	if !pending(committed) {
+		t.Error("the commit was answered before its upload arrived")
+	}
+	gate.pass <- nil
+	if err := <-committed; err != nil {
+		t.Fatal(err)
+	}
+	if !has(t, s, "lazy") {
+		t.Error("the lazy commit cannot be read")
+	}
+}
+
+// TestCommitDuringAnUpload is tla/Lazy.joins.fails.cfg: a commit that is
+// applied while an upload is under way is not in that upload, and must not
+// be answered with it.
+func TestCommitDuringAnUpload(t *testing.T) {
+	gated := &gateStore{Store: objstore.NewMemory()}
+	s := openStore(t, gated, withPipeline(1))
+	t.Cleanup(gated.release)
+	gated.hold()
+	first := commitAsync(t, s, "first")
+	gates := gated.waitGates(t, 1)
+	second := commitAsync(t, s, "second")
+	waitFor(t, "the second commit to be applied", func() bool { return has(t, s, "second") })
+
+	gates[0].pass <- nil
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if !pending(second) {
+		t.Fatal("a commit was answered with an upload that began before it was applied")
+	}
+	gates = gated.waitGates(t, 2)
+	gates[1].pass <- nil
+	if err := <-second; err != nil {
+		t.Fatal(err)
+	}
+
+	// What a new writer finds is what was uploaded.
+	gated.release()
+	next := openStore(t, gated)
+	if !has(t, next, "first") || !has(t, next, "second") {
+		t.Error("the next writer does not see commits that were answered")
+	}
+}

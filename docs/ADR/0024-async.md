@@ -52,7 +52,7 @@ Same set-up as above, one run each, the two async modes side by side on one mach
 - With `--async`, a crash loses changes that clients were told had happened: with `namespace` up to the interval of creations, removals and renames; with `all` also data that was `fsync`ed. The file system is as it was at some earlier moment.
 - A client that holds a file across a crash that took its creation back gets `ESTALE`, and its reclaim of the open fails.
 - The comment on `vfs.FS` said that readers never see a state that could be lost. With `--async` they do.
-- Lazy commits are applied by the loop that also syncs, so with `--commit-pipeline 1` one that arrives during an upload waits for it: about one upload per interval.
+- Lazy commits are applied by the loop that also syncs, so with `--commit-pipeline 1` one that arrives during an upload waits for it: about one upload per interval. Changed in [ADR 0030](0030-apply-during-uploads.md): the loop applies them while an upload is under way.
 - Not done: a write delegation would let the Linux client close a file without waiting, which would give `namespace` most of the speed of `all` for creations without breaking `fsync`. It needs callbacks and recalls.
 - Not verified: neither mode has run on a real S3.
 

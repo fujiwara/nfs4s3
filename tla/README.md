@@ -106,7 +106,7 @@ The configurations are small so that the check takes a minute. `Gc.cfg` and `Gc.
 
 ### Lazy
 
-The commit loop of the metadata store takes requests in groups: batches that wait for S3, batches that are answered when they are applied locally (`--async`), and `Sync`, which asks that everything applied before it be in S3. A group in which nobody waits is not uploaded, and the loop counts its batches; a group with nothing to upload, by that count, is answered without an upload. An upload is tried until it succeeds, and given up only when the store is closed.
+The commit loop of the metadata store takes requests: batches that wait for S3, batches that are answered when they are applied locally (`--async`), and `Sync`, which asks that everything applied before it be in S3. One upload is under way at a time, and the loop goes on taking and applying requests meanwhile. Those that wait form the next group, whose upload begins when the one under way has returned; it takes with it what was applied until then. A group in which nobody waits is not uploaded until a timer says so, and the loop counts its batches; a group with nothing to upload, by that count, is answered without an upload. An upload is tried until it succeeds, and given up only when the store is closed.
 
 The properties:
 
@@ -115,10 +115,13 @@ The properties:
 
 | Configuration | Loop | Result |
 |---|---|---|
-| `Lazy.cfg` | refuses every request after an upload was given up | holds |
-| `Lazy.fails.cfg` | goes on, as it was | violated |
+| `Lazy.cfg` | refuses every request after an upload was given up; answers a request with an upload that began after it was applied | holds |
+| `Lazy.fails.cfg` | goes on after an upload was given up, as it was | violated |
+| `Lazy.joins.fails.cfg` | answers a request that it took during an upload with that upload | violated |
 
 `Lazy.fails.cfg`: a group is applied, its upload is given up because the store is closed, and its callers get the error. The count knows nothing of its batches, so a `Sync` that was waiting behind it is answered at once. That takes a `Sync` under way while the store is closed, which the server does not do; the garbage collection relies on `Sync` since it waits for what it read, so the loop is held to it. `TestSyncBehindAnUploadThatWasGivenUp` is this sequence.
+
+`Lazy.joins.fails.cfg`: an upload begins, a commit is applied, the upload arrives, and the commit is answered: it is not in S3. The loop could not do that while it took no request during an upload; the model had it before the loop was changed to do so ([ADR 0030](../docs/ADR/0030-apply-during-uploads.md)). `TestCommitDuringAnUpload` is this sequence.
 
 ### Pending
 
