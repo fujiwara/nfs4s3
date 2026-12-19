@@ -18,6 +18,7 @@ $ tla/check.sh Replay     # those of one module
 | [`Replay.tla`](Replay.tla) | A call that is not idempotent (remove, rename, link, mkdir), sent again by its client after the server restarted | see below |
 | [`Takeover.tla`](Takeover.tla) | Becoming the writer of the metadata store: the head object, generations, commits of a writer that was replaced, writes of the head whose outcome is not told | see below |
 | [`Gc.tla`](Gc.tla) | The garbage collection of segments against flushes and restarts | see below |
+| [`Pending.tla`](Pending.tla) | What the metadata store reports about the commit in progress, which the health check reads | see below |
 
 ### Replay
 
@@ -96,3 +97,27 @@ The configurations are small so that the check takes seconds. `Gc.cfg` and `Gc.g
 ## What the models are not
 
 They are models of the design, written by hand, and nothing holds the code to them. Tests state the same behavior of the code: `TestRepeatAfterRestart` in `internal/nfs4` (a call sent again after a restart is answered and not executed again) and `TestDrain` in `internal/rpc` (calls in progress are answered when the server stops). For the store, the tests of `internal/metastore/sqlitestore` around fencing and the head; for the garbage collection, `TestGCLeavesFlightsAlone` and `TestGCLeavesNewFlightsAlone` in `internal/vfs`.
+
+### Pending
+
+The store reports since when a commit has been waiting for S3, and `/healthz` calls the server stuck when that is too long ago. Two loops touch the value: the commit loop, which notes a group of commits and uploads it, and the settle loop, which answers the groups in order when they have arrived. A group is its number, which stands for the time it began.
+
+The properties:
+
+- `Shown`: while a group waits for S3, the store says that something waits.
+- `NotLate`: what it reports began no later than any group that waits, so a wait never looks shorter than it is.
+- `AnsweredIsGone`: a caller that was answered does not find its own commit in progress.
+- `Quiet`: when all is done, nothing is reported.
+
+| Configuration | The value is | Result |
+|---|---|---|
+| `Pending.cfg` | the first of a list of the groups that were noted and are not over: the store as it is | holds |
+| `Pending.fails.cfg` | one variable that both loops set, cleared after the callers of a group were answered: the store as it was | violated |
+| `Pending.before.fails.cfg` | the same variable, cleared before the callers are answered | violated |
+
+The violations that TLC finds:
+
+- `Pending.fails.cfg`, `AnsweredIsGone`: a commit is answered, and its caller reads that a commit is pending. A test did exactly this and failed now and then.
+- `Pending.before.fails.cfg`, `Shown`: the settle loop ends group 1 while the commit loop uploads group 2. No group is queued, so the value is cleared: nothing is reported while group 2 waits, and if its upload never ends the health check never says so. `TestPendingSinceWhileTheNextGroupUploads` is this sequence. The same variable also breaks `NotLate` and `AnsweredIsGone`.
+
+The model was written after the first of these was found by a test, to see what else one variable shared by two loops gets wrong.
