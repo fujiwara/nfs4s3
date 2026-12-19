@@ -217,3 +217,36 @@ func TestSyncWaitsForACommitOnItsWay(t *testing.T) {
 		})
 	}
 }
+
+// TestSyncBehindAnUploadThatWasGivenUp is tla/Lazy.fails.cfg: the store is
+// closed while a commit cannot be uploaded, and a Sync waits behind it.
+func TestSyncBehindAnUploadThatWasGivenUp(t *testing.T) {
+	for _, lazy := range []time.Duration{0, time.Hour} {
+		t.Run(fmt.Sprint("lazy ", lazy), func(t *testing.T) {
+			inject := objstore.NewInject(objstore.NewMemory())
+			s := openStore(t, inject, withLazy(lazy))
+			down := errors.New("the object store is down")
+			inject.SetHook(func(op objstore.Op, key string) error {
+				if op == objstore.OpPut {
+					return down
+				}
+				return nil
+			})
+			committed := commitAsync(t, s, "k")
+			waitFor(t, "the upload to be tried again", func() bool { return s.Stats().SyncRetries > 0 })
+			synced := make(chan error, 1)
+			go func() { synced <- s.Sync(context.Background()) }()
+			// The Sync is queued behind the commit.
+			time.Sleep(50 * time.Millisecond)
+			closed := make(chan error, 1)
+			go func() { closed <- s.Close(context.Background()) }()
+			if err := <-committed; !errors.Is(err, metastore.ErrClosed) {
+				t.Errorf("Commit = %v, want %v", err, metastore.ErrClosed)
+			}
+			if err := <-synced; err == nil {
+				t.Error("Sync succeeded behind a commit that is not in S3")
+			}
+			<-closed
+		})
+	}
+}

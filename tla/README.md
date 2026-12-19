@@ -18,6 +18,7 @@ $ tla/check.sh Replay     # those of one module
 | [`Replay.tla`](Replay.tla) | A call that is not idempotent (remove, rename, link, mkdir), sent again by its client after the server restarted | see below |
 | [`Takeover.tla`](Takeover.tla) | Becoming the writer of the metadata store: the head object, generations, commits of a writer that was replaced, writes of the head whose outcome is not told | see below |
 | [`Gc.tla`](Gc.tla) | The garbage collection of segments against flushes and restarts | see below |
+| [`Lazy.tla`](Lazy.tla) | Which requests the commit loop of the metadata store answers, and what is in S3 by then | see below |
 
 ### Replay
 
@@ -95,6 +96,22 @@ The properties:
 Time is not in the model: neither the readers that the grace time is for, nor the age below which an object without a record is kept.
 
 The configurations are small so that the check takes a minute. `Gc.cfg` and `Gc.grace.cfg` were also checked once with three flushes (20 and 65 million states).
+
+### Lazy
+
+The commit loop of the metadata store takes requests in groups: batches that wait for S3, batches that are answered when they are applied locally (`--async`), and `Sync`, which asks that everything applied before it be in S3. A group in which nobody waits is not uploaded, and the loop counts its batches; a group with nothing to upload, by that count, is answered without an upload. An upload is tried until it succeeds, and given up only when the store is closed.
+
+The properties:
+
+- `SyncDurable`: who was told that its batch, or everything before its `Sync`, is in S3 was told the truth.
+- `ClosedDurable`: a store that ended without giving up an upload left nothing behind.
+
+| Configuration | Loop | Result |
+|---|---|---|
+| `Lazy.cfg` | refuses every request after an upload was given up | holds |
+| `Lazy.fails.cfg` | goes on, as it was | violated |
+
+`Lazy.fails.cfg`: a group is applied, its upload is given up because the store is closed, and its callers get the error. The count knows nothing of its batches, so a `Sync` that was waiting behind it is answered at once. That takes a `Sync` under way while the store is closed, which the server does not do; the garbage collection relies on `Sync` since it waits for what it read, so the loop is held to it. `TestSyncBehindAnUploadThatWasGivenUp` is this sequence.
 
 ## What the models are not
 

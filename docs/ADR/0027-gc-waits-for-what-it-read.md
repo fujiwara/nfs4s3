@@ -20,10 +20,13 @@ With the default `--gc-grace 1h` the upload must fail for an hour while deletion
 
 **The run waits in every mode.** Before it deletes the object of a segment it calls `Sync` of the metadata store, which now waits also on a store without lazy commits: the request goes through the commit loop and the settle loop behind every group that was taken up before it. `metastore.Syncer` is the interface; a store whose changes are in S3 when a reader sees them does not have it.
 
+**`Sync` is modelled on its own**, since the deletion of objects now rests on it: `tla/Lazy.tla`. It found a `Sync` that is answered while a group before it is applied and not in S3: the upload of that group was given up because the store was being closed, and the loop went on with the next group. The loop now refuses every request after it has given up an upload. The server closes the store after everything that calls `Sync` has ended, so this could not happen there.
+
 ## Measured
 
 - `TestGCWaitsForWhatItRead`: with the upload of a removal held back, the run as it was deleted the segment; it now waits and deletes it when the upload has arrived.
 - `TestSyncWaitsForACommitOnItsWay`: `Sync` as it was returned at once.
+- `TestSyncBehindAnUploadThatWasGivenUp`: failed without the refusal.
 - The model: `Gc.cfg` 1.2 million states, `Gc.grace.cfg` 4.1 million, a minute together.
 
 ## Consequences

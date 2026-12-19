@@ -725,6 +725,11 @@ func (s *Store) commitLoop() {
 		unsynced int
 		timer    *time.Timer
 		due      <-chan time.Time
+		// failed is why an upload was given up. Its batches are
+		// applied and not in S3, and neither is anything after
+		// them: no later request is answered as done. See
+		// tla/Lazy.tla.
+		failed error
 	)
 	for {
 		g := &group{}
@@ -754,6 +759,15 @@ func (s *Store) commitLoop() {
 			default:
 				break drain
 			}
+		}
+		if failed != nil {
+			for _, r := range g.requests {
+				r.err <- failed
+			}
+			if !open {
+				return
+			}
+			continue
 		}
 		// The requests that wait for the object store stay in the group.
 		var waiting, lazy []*commitRequest
@@ -790,6 +804,7 @@ func (s *Store) commitLoop() {
 			if g.batches == 0 {
 				g.idle = true
 			} else if err := s.syncUntilDone(context.Background(), &g.uploads); err != nil {
+				failed = err
 				s.answer(g, err)
 				break
 			}
