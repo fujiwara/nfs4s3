@@ -306,6 +306,8 @@ func (m *metrics) watch(fs *vfs.FS, srv *nfs4.Server, meta *sqlitestore.Store, c
 	counter("nfs4s3.gc.deleted.strays", "Objects deleted that the metadata did not know.", "{object}", func(s *state) uint64 { return s.fs.DeletedStrays })
 	counter("nfs4s3.gc.repacked.segments", "Sparse segments rewritten.", "{segment}", func(s *state) uint64 { return s.fs.RepackedSegments })
 	counter("nfs4s3.gc.repacked.size", "Bytes copied into new segments.", "By", func(s *state) uint64 { return s.fs.RepackedBytes })
+	counter("nfs4s3.gc.merged.segments", "Small segments copied together into larger ones.", "{segment}", func(s *state) uint64 { return s.fs.MergedSegments })
+	counter("nfs4s3.gc.merged.size", "Bytes of small segments copied into larger ones.", "By", func(s *state) uint64 { return s.fs.MergedBytes })
 
 	// What the last run of the garbage collection saw. These are as old
 	// as that run.

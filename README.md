@@ -70,6 +70,7 @@ Data in S3 is never overwritten. A file that is overwritten, truncated or remove
 
 - A segment that nothing refers to is deleted, after it has been so for `--gc-grace` (default 1h).
 - A segment of which less than `--repack-threshold` (default 0.5) is still in use is rewritten: what is in use is copied into a new segment, and the old one becomes unreferenced.
+- Segments with less than `--gc-merge-below` (default 1MiB) in use are copied together into segments of the usual size, once there is that much to copy. Files that are written one at a time get a segment each, and without this a read of each that is not cached takes a request to S3.
 - An object that the metadata does not know, which a server leaves behind when it stops right after an upload, is deleted when it is older than `--gc-stray-age` (default 24h).
 
 `nfs4s3 gc` does the same once, without serving and without the waiting times. It opens the file system as `serve` does, so a server that serves it stops. To have a running server collect now, send `POST /gc` to its admin endpoint.
@@ -108,7 +109,7 @@ The metrics, all prefixed `nfs4s3.`:
 | `meta.commit.pending` | How long the change in progress has been waiting for S3, in seconds. While it grows, nothing can change the file system |
 | `write_buffer.size`, `write_buffer.limit`, `write.refused` | Written data not uploaded yet, and writes that clients had to repeat because the buffer was full |
 | `cache.blocks{source}` | Blocks read from the cache in memory, from the cache on disk, and from S3 |
-| `gc.runs`, `gc.failures`, `gc.last_run`, `gc.deleted.segments`, `gc.deleted.size`, `gc.deleted.strays`, `gc.repacked.segments`, `gc.repacked.size` | What the garbage collection did |
+| `gc.runs`, `gc.failures`, `gc.last_run`, `gc.deleted.segments`, `gc.deleted.size`, `gc.deleted.strays`, `gc.repacked.segments`, `gc.repacked.size`, `gc.merged.segments`, `gc.merged.size` | What the garbage collection did |
 | `segments`, `segments.size`, `segments.live_size`, `segments.waiting`, `segments.by_live_ratio{ratio}`, `extents`, `file.extents.max` | What the last run of the garbage collection saw: how much is stored, how much of it is in use, and how fragmented the worst file is |
 
 Durations are histograms in seconds, sizes are in bytes, and counters are cumulative. The metrics that Litestream (`litestream_`) and the Go runtime (`go_`, `process_`) keep for Prometheus are sent along, under their Prometheus names.
@@ -137,11 +138,22 @@ Logs are written to the standard error output, one JSON object a line (`log/slog
 | `--cache-memory` | `256MiB` | Memory for the cache of file data read from S3. `0` disables the cache |
 | `--cache-disk` | `1GiB` | Disk space below `--dir` for the data that falls out of the memory cache. `0` disables it |
 | `--segment-size` | `32MiB` | Size at which a segment, the object that file data is uploaded in, is closed |
-| `--inline-threshold` | `4KiB` | Writes up to this size are stored with the metadata instead of in a segment |
+| `--inline-threshold` | `4KiB` | Writes up to this size are stored with the metadata instead of in a segment. See [the size of the metadata](#the-size-of-the-metadata) |
 | `--inline-limit` | `1MiB` | How much data of one file may gather with the metadata before it is moved to a segment in the background. `0` never moves it |
 | `--read-ahead` | `32MiB` | How far ahead of a sequential read data is fetched from S3. `0` disables it |
 
 Sizes take the units `KiB`, `MiB`, `GiB` and `TiB`.
+
+#### The size of the metadata
+
+The metadata is one database, which the server restores from S3 when it starts: its size is what a start costs. It takes about 200 to 300 bytes per file, so 200 to 300 MB for a million files, plus what is stored inline.
+
+A write up to `--inline-threshold` is stored in the database, which saves a request to S3 when it is synced. Values of 1 to 4 KiB take a page of 4 KiB each there. In a tree of many small files (a tenth to a third of the files of a system or a source tree are that size) the database is then about 1.8 KB per file; with `--inline-threshold 900` it is 0.5 KB.
+
+- Few, large files: leave the default.
+- Many small files: `--inline-threshold 900`. With `--async all` nothing measured got slower. Without `--async`, a writer that syncs every small write does about half as many a second (10 against 18, with 40 ms per request to S3).
+
+The threshold can be changed at any start and holds for what is written from then on. The measurements are in [docs/sizing.md](docs/sizing.md).
 
 ### Acknowledging before S3 has it
 

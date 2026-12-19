@@ -44,6 +44,16 @@
 (* brings back an extent that points to the object it deleted.  nfs4s3     *)
 (* waited only with --async, where the wait was known to be needed.        *)
 (*                                                                         *)
+(* Some of the flushes are moves (Moves): the repacking of a segment, the  *)
+(* merging of small segments and the move of inline data to a segment.  A  *)
+(* move reads what a file holds, without a lock that lasts, copies it into *)
+(* a new segment as a flush does, and points the file there.  The file may *)
+(* have been written or removed meanwhile, so the commit of a move, under  *)
+(* the lock of the file, changes nothing unless the file still holds       *)
+(* exactly what the move read (CheckMove).  What a file holds is the flush *)
+(* that wrote it (src), which stands for the place in the segment: two     *)
+(* flushes of a file can share a segment.                                  *)
+(*                                                                         *)
 (* Not in the model: time, and so the readers, and the age below which a   *)
 (* stray is kept, which guards against the uploads of a server that was    *)
 (* taken over and still runs.                                              *)
@@ -59,9 +69,13 @@ CONSTANTS Files,
           SettleLate,    \* ask which segments are in flight after reading the records
           Grace,         \* delete only what an earlier run saw without references
           WaitDurable,   \* delete an object only when what the run read is in S3
+          Moves,         \* the flushes that move what a file holds and write nothing new
+          CheckMove,     \* a move commits only when the file holds what it read
           None
 
 VARIABLES extent,     \* per file, the segment its data is in: metadata, as applied
+          src,        \* per file, the flush whose data it holds: metadata, as applied
+          latest,     \* per file, the flush that wrote it last, or None when it was removed since
           records,    \* the segments that have a record: metadata, as applied
           durable,    \* the metadata that is in S3: extent, records and the number of its changes
           changes,    \* how many changes of the metadata were applied
@@ -76,15 +90,17 @@ VARIABLES extent,     \* per file, the segment its data is in: metadata, as appl
           runs,
           restarts
 
-vars == <<extent, records, durable, changes, objects, created, uploaded, flush, born, next, gc, seenDead, runs, restarts>>
+vars == <<extent, src, latest, records, durable, changes, objects, created, uploaded, flush, born, next, gc, seenDead, runs, restarts>>
 
 Idle == [pc |-> "idle", unsettled |-> {}, judged |-> {}, dead |-> {}, listed |-> {}, stray |-> None, read |-> 0]
-NewFlush == [pc |-> "new", file |-> None, seg |-> None, seq |-> 0]
+NewFlush == [pc |-> "new", file |-> None, seg |-> None, seq |-> 0, from |-> None, data |-> None]
 
 Init ==
     /\ extent = [f \in Files |-> None]
+    /\ src = [f \in Files |-> None]
+    /\ latest = [f \in Files |-> None]
     /\ records = {}
-    /\ durable = [extent |-> [f \in Files |-> None], records |-> {}, changes |-> 0]
+    /\ durable = [extent |-> [f \in Files |-> None], src |-> [f \in Files |-> None], records |-> {}, changes |-> 0]
     /\ changes = 0
     /\ objects = {}
     /\ created = {}
@@ -106,11 +122,15 @@ InFlight(s) == UseFlights /\ born[s] # None /\ \E q \in Active : q < born[s]
 (***************************************************************************)
 (* Flushes                                                                 *)
 (***************************************************************************)
+\* A write has its own data.  A move reads what the file holds.
 Begin(x, f) ==
     /\ flush[x].pc = "new"
-    /\ flush' = [flush EXCEPT ![x] = [pc |-> "begun", file |-> f, seg |-> None, seq |-> next]]
+    /\ x \in Moves => extent[f] # None
+    /\ flush' = [flush EXCEPT ![x] = [pc |-> "begun", file |-> f, seg |-> None, seq |-> next,
+                                      from |-> IF x \in Moves THEN extent[f] ELSE None,
+                                      data |-> IF x \in Moves THEN src[f] ELSE x]]
     /\ next' = next + 1
-    /\ UNCHANGED <<extent, records, durable, changes, objects, created, uploaded, born, gc, runs, restarts, seenDead>>
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, born, gc, runs, restarts, seenDead>>
 
 \* The packer puts the data of the flushes that wait into a new segment.
 Pack(s, xs) ==
@@ -120,21 +140,28 @@ Pack(s, xs) ==
     /\ created' = created \cup {s}
     /\ born' = [born EXCEPT ![s] = next]
     /\ flush' = [x \in Flushes |-> IF x \in xs THEN [flush[x] EXCEPT !.pc = "packed", !.seg = s] ELSE flush[x]]
-    /\ UNCHANGED <<extent, records, durable, changes, objects, uploaded, next, gc, seenDead, runs, restarts>>
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, uploaded, next, gc, seenDead, runs, restarts>>
 
 Upload(s) ==
     /\ s \in created \ uploaded
     /\ \E x \in Flushes : flush[x].pc = "packed" /\ flush[x].seg = s
     /\ uploaded' = uploaded \cup {s}
     /\ objects' = objects \cup {s}
-    /\ UNCHANGED <<extent, records, durable, changes, created, flush, born, next, gc, seenDead, runs, restarts>>
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, created, flush, born, next, gc, seenDead, runs, restarts>>
 
 \* The commit of a flush: the record of the segment and the extent.
 Commit(x) ==
     /\ flush[x].pc = "packed"
     /\ flush[x].seg \in uploaded
-    /\ records' = records \cup {flush[x].seg}
-    /\ extent' = [extent EXCEPT ![flush[x].file] = flush[x].seg]
+    /\ LET f == flush[x].file
+           \* The file holds what the move read.
+           same == extent[f] = flush[x].from /\ src[f] = flush[x].data
+       IN /\ records' = records \cup {flush[x].seg}
+          /\ IF x \in Moves /\ CheckMove /\ ~same
+               THEN UNCHANGED <<extent, src>>
+               ELSE /\ extent' = [extent EXCEPT ![f] = flush[x].seg]
+                    /\ src' = [src EXCEPT ![f] = flush[x].data]
+          /\ latest' = IF x \in Moves THEN latest ELSE [latest EXCEPT ![f] = x]
     /\ flush' = [flush EXCEPT ![x].pc = "committed"]
     /\ changes' = changes + 1
     /\ UNCHANGED <<durable, objects, created, uploaded, born, next, gc, seenDead, runs, restarts>>
@@ -143,12 +170,14 @@ Commit(x) ==
 End(x) ==
     /\ flush[x].pc \in {"begun", "packed", "committed"}
     /\ flush' = [flush EXCEPT ![x].pc = "done"]
-    /\ UNCHANGED <<extent, records, durable, changes, objects, created, uploaded, born, next, gc, seenDead, runs, restarts>>
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, born, next, gc, seenDead, runs, restarts>>
 
 \* A file is removed or truncated.
 Drop(f) ==
     /\ extent[f] # None
     /\ extent' = [extent EXCEPT ![f] = None]
+    /\ src' = [src EXCEPT ![f] = None]
+    /\ latest' = [latest EXCEPT ![f] = None]
     /\ changes' = changes + 1
     /\ UNCHANGED <<records, durable, objects, created, uploaded, flush, born, next, gc, seenDead, runs, restarts>>
 
@@ -161,17 +190,17 @@ GcStart ==
     /\ runs' = runs + 1
     /\ gc' = [Idle EXCEPT !.pc = "records",
                           !.unsettled = IF SettleLate THEN {} ELSE {s \in Segments : InFlight(s)}]
-    /\ UNCHANGED <<extent, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, restarts>>
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, restarts>>
 
 GcRecords ==
     /\ gc.pc = "records"
     /\ gc' = [gc EXCEPT !.pc = IF SettleLate THEN "settle" ELSE "extents", !.judged = records \ gc.unsettled]
-    /\ UNCHANGED <<extent, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
 
 GcSettle ==
     /\ gc.pc = "settle"
     /\ gc' = [gc EXCEPT !.pc = "extents", !.judged = {s \in gc.judged : ~InFlight(s)}]
-    /\ UNCHANGED <<extent, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
 
 GcExtents ==
     /\ gc.pc = "extents"
@@ -179,7 +208,7 @@ GcExtents ==
        IN /\ gc' = [gc EXCEPT !.pc = "delete", !.dead = IF Grace THEN dead \cap seenDead ELSE dead,
                              !.read = changes]
           /\ seenDead' = dead
-    /\ UNCHANGED <<extent, records, durable, changes, objects, created, uploaded, flush, born, next, runs, restarts>>
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, flush, born, next, runs, restarts>>
 
 \* The object first, then the record.
 GcDeleteObject(s) ==
@@ -188,20 +217,20 @@ GcDeleteObject(s) ==
     /\ WaitDurable => durable.changes >= gc.read
     /\ objects' = objects \ {s}
     /\ gc' = [gc EXCEPT !.pc = "delete-record", !.stray = s]
-    /\ UNCHANGED <<extent, records, durable, changes, created, uploaded, flush, born, next, seenDead, runs, restarts>>
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, created, uploaded, flush, born, next, seenDead, runs, restarts>>
 
 GcDeleteRecord ==
     /\ gc.pc = "delete-record"
     /\ records' = records \ {gc.stray}
     /\ changes' = changes + 1
     /\ gc' = [gc EXCEPT !.pc = "delete", !.dead = @ \ {gc.stray}, !.stray = None]
-    /\ UNCHANGED <<extent, durable, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
+    /\ UNCHANGED <<extent, src, latest, durable, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
 
 GcList ==
     /\ gc.pc = "delete"
     /\ gc.dead = {}
     /\ gc' = [gc EXCEPT !.pc = "strays", !.listed = objects]
-    /\ UNCHANGED <<extent, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
 
 \* Of each object: is it in flight, then has it a record, then delete it.
 GcStrayFlight(s) ==
@@ -210,25 +239,25 @@ GcStrayFlight(s) ==
     /\ gc' = [gc EXCEPT !.listed = @ \ {s},
                         !.pc = IF InFlight(s) THEN "strays" ELSE "stray-record",
                         !.stray = IF InFlight(s) THEN None ELSE s]
-    /\ UNCHANGED <<extent, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
 
 GcStrayRecord ==
     /\ gc.pc = "stray-record"
     /\ gc' = [gc EXCEPT !.pc = IF gc.stray \in records THEN "strays" ELSE "stray-delete",
                         !.stray = IF gc.stray \in records THEN None ELSE @]
-    /\ UNCHANGED <<extent, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
 
 GcStrayDelete ==
     /\ gc.pc = "stray-delete"
     /\ objects' = objects \ {gc.stray}
     /\ gc' = [gc EXCEPT !.pc = "strays", !.stray = None]
-    /\ UNCHANGED <<extent, records, durable, changes, created, uploaded, flush, born, next, seenDead, runs, restarts>>
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, created, uploaded, flush, born, next, seenDead, runs, restarts>>
 
 GcEnd ==
     /\ gc.pc = "strays"
     /\ gc.listed = {}
     /\ gc' = Idle
-    /\ UNCHANGED <<extent, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
 
 \* The server goes away at any step.  What is in memory is gone, and the
 \* flushes with it.
@@ -241,6 +270,8 @@ Restart ==
     /\ gc' = Idle
     /\ seenDead' = {}
     /\ extent' = durable.extent
+    /\ src' = durable.src
+    /\ latest' = durable.src
     /\ records' = durable.records
     /\ changes' = durable.changes
     /\ UNCHANGED <<durable, objects, created, uploaded, runs>>
@@ -248,8 +279,8 @@ Restart ==
 \* What is applied reaches S3.
 Sync ==
     /\ durable.changes # changes
-    /\ durable' = [extent |-> extent, records |-> records, changes |-> changes]
-    /\ UNCHANGED <<extent, records, changes, objects, created, uploaded, flush, born, next, gc, seenDead, runs, restarts>>
+    /\ durable' = [extent |-> extent, src |-> src, records |-> records, changes |-> changes]
+    /\ UNCHANGED <<extent, src, latest, records, changes, objects, created, uploaded, flush, born, next, gc, seenDead, runs, restarts>>
 
 Next ==
     \/ Sync
@@ -279,6 +310,10 @@ TypeOK ==
 NoDangling ==
     /\ \A f \in Files : extent[f] # None => extent[f] \in objects
     /\ \A f \in Files : durable.extent[f] # None => durable.extent[f] \in objects
+
+\* A file holds what was written to it last, and nothing when it was
+\* removed: a move changes where the data is, not the data.
+Current == \A f \in Files : src[f] = latest[f] /\ (extent[f] = None <=> src[f] = None)
 
 \* A segment that an extent points to has its record: the garbage
 \* collection finds every segment that is in use.

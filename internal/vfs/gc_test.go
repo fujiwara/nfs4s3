@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fujiwara/nfs4s3/internal/blockcache"
 	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/objstore"
 	"github.com/fujiwara/nfs4s3/internal/segment"
@@ -832,4 +833,149 @@ func TestGCWaitsForWhatItRead(t *testing.T) {
 		t.Errorf("the GC deleted %d segments after the removal arrived, want 1", n)
 	}
 	env.checkInvariants()
+}
+
+// TestGCMergesSmallSegments checks that files that were written one by one,
+// which leaves a segment each, end up together in one: a read of each
+// would otherwise take a request to the object store.
+func TestGCMergesSmallSegments(t *testing.T) {
+	env := newEnv(t)
+	const files, size = 30, 5000
+	inos := make([]uint64, files)
+	for i := range inos {
+		inos[i] = env.create(alice, RootIno, fmt.Sprint("f", i), 0o644).Ino
+		env.write(alice, inos[i], 0, pattern(size, byte(i)))
+		env.commit(inos[i])
+	}
+	merge := GCOptions{MergeBelow: 100_000}
+
+	s := env.gc(merge)
+	if s.Segments != files || s.SmallSegments != files || s.MergedSegments != files || s.MergedBytes != files*size {
+		t.Fatalf("first run: %+v", s)
+	}
+	// The segments that were left go, and the one that was made stays:
+	// it is not small.
+	if s = env.gc(merge); s.DeletedSegments != files || s.MergedSegments != 0 {
+		t.Fatalf("second run: %+v", s)
+	}
+	if s = env.gc(merge); s.Segments != 1 || s.SmallSegments != 0 || s.LiveBytes != files*size {
+		t.Fatalf("third run: %+v", s)
+	}
+	env.checkInvariants()
+
+	// A server that starts now reads all the files with few requests.
+	cache, err := blockcache.New(env.objs, blockcache.Options{MemoryBytes: 16 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(cache.Close)
+	env.opts.Cache = cache
+	env.crash()
+	var gets atomic.Int64
+	env.objs.SetHook(func(op objstore.Op, key string) error {
+		if (op == objstore.OpGet || op == objstore.OpGetRange) && strings.Contains(key, "/seg/") {
+			gets.Add(1)
+		}
+		return nil
+	})
+	for i, ino := range inos {
+		wantContent(t, env.readAll(alice, ino), pattern(size, byte(i)))
+	}
+	env.objs.SetHook(nil)
+	if n := gets.Load(); n > 2 {
+		t.Errorf("reading %d small files took %d requests", files, n)
+	}
+}
+
+// TestGCMergeNeedsEnough checks that small segments are left alone when
+// together they would make a small segment again, unless they are sparse.
+func TestGCMergeNeedsEnough(t *testing.T) {
+	// Files that are flushed together share a segment.
+	env := newEnv(t, func(o *Options) {
+		o.GroupCommitWindow = 100 * time.Millisecond
+		o.Uploaders = 1
+	})
+	ctx := t.Context()
+	for i := range 3 {
+		f := env.create(alice, RootIno, fmt.Sprint("f", i), 0o644)
+		env.write(alice, f.Ino, 0, pattern(5000, byte(i)))
+		env.commit(f.Ino)
+	}
+	opts := GCOptions{MergeBelow: 100_000, RepackThreshold: 0.5}
+	if s := env.gc(opts); s.SmallSegments != 3 || s.MergedSegments != 0 || s.RepackedSegments != 0 {
+		t.Fatalf("three small segments: %+v", s)
+	}
+
+	// One segment with a little that is still in use and much that is
+	// not: its space is freed.
+	kept := env.create(alice, RootIno, "kept", 0o644)
+	ballast := env.create(alice, RootIno, "ballast", 0o644)
+	env.write(alice, kept.Ino, 0, pattern(6000, 7))
+	env.write(alice, ballast.Ino, 0, pattern(300_000, 8))
+	if err := env.fs.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := tRemove(env.fs, ctx, alice, RootIno, "ballast"); err != nil {
+		t.Fatal(err)
+	}
+	s := env.gc(opts)
+	if s.MergedSegments != 1 || s.MergedBytes != 6000 {
+		t.Fatalf("a sparse small segment: %+v", s)
+	}
+	env.gc(opts)
+	if s = env.gc(opts); s.SegmentBytes != 3*5000+6000 {
+		t.Errorf("after the merge: %+v", s)
+	}
+	wantContent(t, env.readAll(alice, kept.Ino), pattern(6000, 7))
+	env.checkInvariants()
+}
+
+// TestGCMergeRace checks the merge against files that change while their
+// data is copied: tla/Gc.tla, Gc.move.fails.cfg.
+func TestGCMergeRace(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	names := []string{"kept", "removed", "rewritten", "more"}
+	inos := make(map[string]uint64)
+	for i, name := range names {
+		inos[name] = env.create(alice, RootIno, name, 0o644).Ino
+		env.write(alice, inos[name], 0, pattern(10_000, byte(i)))
+		env.commit(inos[name])
+	}
+	// The upload of the copies is where the files change.
+	var once sync.Once
+	env.objs.SetHook(func(op objstore.Op, key string) error {
+		if op != objstore.OpPut {
+			return nil
+		}
+		once.Do(func() {
+			if err := tRemove(env.fs, ctx, alice, RootIno, "removed"); err != nil {
+				t.Error(err)
+			}
+			// As small as to be stored inline, without an upload.
+			if err := env.fs.Write(ctx, alice, inos["rewritten"], 100, []byte("changed"), true); err != nil {
+				t.Error(err)
+			}
+		})
+		return nil
+	})
+	s := env.gc(GCOptions{MergeBelow: 30_000})
+	env.objs.SetHook(nil)
+	if s.MergedSegments != 4 || s.MergedBytes != 20_000 || s.SkippedBytes != 20_000 {
+		t.Errorf("merge: %+v", s)
+	}
+	wantContent(t, env.readAll(alice, inos["kept"]), pattern(10_000, 0))
+	wantContent(t, env.readAll(alice, inos["more"]), pattern(10_000, 3))
+	want := pattern(10_000, 2)
+	copy(want[100:], "changed")
+	wantContent(t, env.readAll(alice, inos["rewritten"]), want)
+	if _, err := env.fs.Lookup(ctx, alice, RootIno, "removed"); !errors.Is(err, ErrNotExist) {
+		t.Errorf("the removed file: %v", err)
+	}
+	env.gc(GCOptions{MergeBelow: 30_000})
+	env.gc(GCOptions{MergeBelow: 30_000})
+	env.checkStore(false)
+	env.crash()
+	wantContent(t, env.readAll(alice, inos["rewritten"]), want)
+	wantContent(t, env.readAll(alice, inos["kept"]), pattern(10_000, 0))
 }

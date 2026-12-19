@@ -72,6 +72,7 @@ type ServeCmd struct {
 	GCGrace         time.Duration `name:"gc-grace" help:"How long a segment that nothing refers to is kept before it is deleted." default:"1h" env:"NFS4S3_GC_GRACE"`
 	GCStrayAge      time.Duration `name:"gc-stray-age" help:"How old an object that the metadata does not know must be before it is deleted." default:"24h" env:"NFS4S3_GC_STRAY_AGE"`
 	RepackThreshold float64       `help:"Segments of which less than this share is still in use are rewritten. 0 disables rewriting." default:"0.5" env:"NFS4S3_REPACK_THRESHOLD"`
+	GCMergeBelow    Size          `name:"gc-merge-below" help:"Segments with less data in use than this are copied together into larger ones, so that files written one by one do not take a request to S3 each to read. 0 disables it." default:"1MiB" env:"NFS4S3_GC_MERGE_BELOW"`
 
 	AdminListen     string        `help:"Address for the HTTP endpoint with /healthz and POST /gc. Not served when empty. It has no authentication: keep it off public networks." env:"NFS4S3_ADMIN_LISTEN"`
 	ShutdownTimeout time.Duration `help:"How long requests in progress get to finish and to be answered when the server is stopped. Their clients would send them again to the next server, which fails for a rename, a remove or a link that was done. 0 closes the connections at once." default:"10s" env:"NFS4S3_SHUTDOWN_TIMEOUT"`
@@ -93,6 +94,7 @@ type ServeCmd struct {
 type GCCmd struct {
 	RepackThreshold float64       `help:"Segments of which less than this share is still in use are rewritten. 0 disables rewriting." default:"0.5"`
 	StrayAge        time.Duration `help:"How old an object that the metadata does not know must be before it is deleted." default:"0s"`
+	MergeBelow      Size          `help:"Segments with less data in use than this are copied together into larger ones. 0 disables it." default:"1MiB"`
 
 	// out receives the summary. Default: standard output.
 	out io.Writer
@@ -337,7 +339,7 @@ func (cli *CLI) gc(ctx context.Context, logger *slog.Logger) (err error) {
 	defer func() {
 		err = errors.Join(err, fs.Close(shutdown))
 	}()
-	opts := vfs.GCOptions{RepackThreshold: cli.GC.RepackThreshold, StrayAge: cli.GC.StrayAge}
+	opts := vfs.GCOptions{RepackThreshold: cli.GC.RepackThreshold, StrayAge: cli.GC.StrayAge, MergeBelow: int64(cli.GC.MergeBelow)}
 	// A run leaves the segments it repacked for the next one to delete.
 	for range 5 {
 		stats, err := fs.GC(ctx, opts)
@@ -345,7 +347,7 @@ func (cli *CLI) gc(ctx context.Context, logger *slog.Logger) (err error) {
 			return err
 		}
 		fmt.Fprintln(out, stats)
-		if stats.DeletedSegments == 0 && stats.DeletedStrays == 0 && stats.RepackedSegments == 0 {
+		if stats.DeletedSegments == 0 && stats.DeletedStrays == 0 && stats.RepackedSegments == 0 && stats.MergedSegments == 0 {
 			break
 		}
 	}
@@ -474,6 +476,7 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 		StrayAge:        cli.Serve.GCStrayAge,
 		RepackThreshold: cli.Serve.RepackThreshold,
 		RepackLimit:     vfs.DefaultGCOptions().RepackLimit,
+		MergeBelow:      int64(cli.Serve.GCMergeBelow),
 	}
 	var observeWait func(string, time.Duration)
 	if m != nil {

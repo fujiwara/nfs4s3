@@ -82,6 +82,7 @@ The properties:
 
 - `NoDangling`: the segment that an extent points to exists, for the extents the server sees and for those that are in S3, which the next server sees after a restart.
 - `Recorded`: it has a record, so the garbage collection knows it.
+- `Current`: a file holds what was written to it last, and nothing when it was removed. A move changes where the data is, not the data.
 
 | Configuration | Garbage collection | Result |
 |---|---|---|
@@ -90,14 +91,18 @@ The properties:
 | `Gc.early.fails.cfg` | the same without the grace time (`--gc-grace 0`) | violated |
 | `Gc.fails.cfg` | without flights | violated |
 | `Gc.applied.fails.cfg` | deletes on what it read, without waiting until that is in S3; with the grace time | violated |
+| `Gc.move.cfg` | as it is, and one of the flushes is a move | holds |
+| `Gc.move.fails.cfg` | a move that commits without looking at the file again | violated |
 
 `Gc.early.fails.cfg` is a mistake the model found in the code. A segment that is created after the run asked for the flights, and recorded by the commit of its first flush before the run reads the records, is unknown to the answer and yet among the records. If the file of that flush is removed, the segment has no reference, and the run deletes it while a second flush is about to commit an extent that points into it. The grace time covered it: it takes two runs to delete a segment, and by the second the segment is known to be in flight or has all its references. The grace time is there for readers, and nothing was meant to depend on it. The run now asks after it read the records; `TestGCLeavesNewFlightsAlone` is the case.
 
 `Gc.applied.fails.cfg` is a second mistake the model found, once it told what is applied to the local database from what is in S3. Who changes the metadata waits for the upload under a lock; the run takes no such lock and reads what is applied. A file is removed, the run sees its segment without references, in two runs, and deletes the object; the server goes away before the removal has arrived, and the next one restores a file that points to the object that is gone. The run now waits, before it deletes an object, until what it read is in S3 (`WaitDurable`). It did so only with `--async`. `TestGCWaitsForWhatItRead` is this sequence up to the deletion.
 
+Three parts of the server move data that a file holds into a new segment: the repacking of sparse segments, the merging of small ones, and the move of inline data. In the model they are flushes that write nothing new (`Moves`). A move reads what the file holds without a lock that lasts, uploads its copy as a flush does, and commits under the lock of the file only if the file still holds exactly what it read. In `Gc.move.fails.cfg` it commits without looking: the file was removed in between, and has its data again. What a file holds is told by the flush that wrote it, not by the segment: two flushes of a file can share a segment. `TestGCRepackRace`, `TestGCMergeRace` and `TestInlineMoveMeetsChanges` are this in the code.
+
 Time is not in the model: neither the readers that the grace time is for, nor the age below which an object without a record is kept.
 
-The configurations are small so that the check takes a minute. `Gc.cfg` and `Gc.grace.cfg` were also checked once with three flushes (20 and 65 million states).
+The configurations are small so that the check takes a minute. `Gc.cfg` and `Gc.grace.cfg` were also checked once with three flushes (20 and 65 million states), before the model told what is applied from what is in S3, and `Gc.move.cfg` once with two writes and a move and one run (9 million states).
 
 ### Lazy
 
