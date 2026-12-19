@@ -1179,9 +1179,10 @@ func TestInlineMoveMeetsChanges(t *testing.T) {
 		for i := range 3 {
 			put(ino, i*10000, 1000, byte(1+i))
 		}
+		// One file after the other: moves that begin together can
+		// share a segment, and so an upload.
+		<-held
 	}
-	<-held
-	<-held
 	mu.Lock()
 	pass = true
 	mu.Unlock()
