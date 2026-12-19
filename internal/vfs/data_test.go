@@ -1103,7 +1103,9 @@ func TestInlineDataMovesToSegments(t *testing.T) {
 	for i := range 3 {
 		put(50000+i*700, 700, byte(2+i))
 	}
-	put(10000, 900, 5)
+	// 3,900 bytes so far: the next write passes the limit, and not this
+	// one, or the move could begin without it.
+	put(10000, 800, 5)
 	if n := env.inlineBytes(f.Ino); n == 0 {
 		t.Fatal("nothing is inline before the limit is passed")
 	}
