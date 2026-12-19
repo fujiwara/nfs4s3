@@ -19,7 +19,6 @@ $ tla/check.sh Replay     # those of one module
 | [`Takeover.tla`](Takeover.tla) | Becoming the writer of the metadata store: the head object, generations, commits of a writer that was replaced, writes of the head whose outcome is not told | see below |
 | [`Gc.tla`](Gc.tla) | The garbage collection of segments against flushes and restarts | see below |
 | [`Lazy.tla`](Lazy.tla) | Which requests the commit loop of the metadata store answers, and what is in S3 by then | see below |
-||||||| b0eb5e1
 | [`Pending.tla`](Pending.tla) | What the metadata store reports about the commit in progress, which the health check reads | see below |
 
 ### Replay
