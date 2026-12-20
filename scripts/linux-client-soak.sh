@@ -7,15 +7,8 @@ set -euo pipefail
 echo NFS4S3-TEST-BEGIN
 uname -r
 
-export DEBIAN_FRONTEND=noninteractive
-# A mirror that is being updated fails for a moment.
-for try in 1 2 3 4 5; do
-    if apt-get update -qq && apt-get install -y -qq nfs-common python3 curl >/dev/null; then
-        break
-    fi
-    test $try != 5
-    sleep 20
-done
+. /root/lib.sh
+packages nfs python3 curl
 
 mnt=/mnt/nfs
 mkdir -p $mnt

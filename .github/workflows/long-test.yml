@@ -1,5 +1,6 @@
-# The tests that take long or need a virtual machine: a Linux client on a
-# mount, pjdfstest, pynfs, and the soak test. They run once a week on main,
+# The tests that take long or need a virtual machine: clients of several
+# Linux distributions and of FreeBSD on a mount, pjdfstest, Connectathon,
+# xfstests, pynfs, and the soak test. They run once a week on main,
 # and when started by hand.
 name: long test
 on:
@@ -26,13 +27,49 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Linux client
+          - name: Linux client (Ubuntu 24.04)
+            id: ubuntu-24.04
             target: test-linux-client
+            client: ubuntu-24.04
             timeout: 30
+          - name: Linux client (Ubuntu 26.04)
+            id: ubuntu-26.04
+            target: test-linux-client
+            client: ubuntu-26.04
+            timeout: 30
+          - name: Linux client (AlmaLinux 9)
+            id: alma-9
+            target: test-linux-client
+            client: alma-9
+            timeout: 30
+          - name: Linux client (AlmaLinux 10)
+            id: alma-10
+            target: test-linux-client
+            client: alma-10
+            timeout: 30
+          - name: Linux client (Amazon Linux 2023)
+            id: al2023
+            target: test-linux-client
+            client: al2023
+            timeout: 30
+          - name: FreeBSD client
+            id: freebsd
+            target: test-freebsd-client
+            timeout: 40
           - name: pjdfstest
+            id: pjdfstest
             target: test-pjdfstest
             timeout: 75
+          - name: Connectathon
+            id: cthon
+            target: test-cthon
+            timeout: 45
+          - name: xfstests
+            id: xfstests
+            target: test-xfstests
+            timeout: 180
           - name: soak
+            id: soak
             target: test-soak
             timeout: 120
     name: ${{ matrix.name }}
@@ -40,6 +77,7 @@ jobs:
     timeout-minutes: ${{ matrix.timeout }}
     env:
       TARGET: ${{ matrix.target }}
+      CLIENT: ${{ matrix.client || 'ubuntu-24.04' }}
       SOAK_SECONDS: ${{ inputs.soak_seconds || 600 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,7 +104,7 @@ jobs:
         if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: logs-${{ matrix.target }}
+          name: logs-${{ matrix.id }}
           path: .cache/linux-client/last-*
           if-no-files-found: ignore
 

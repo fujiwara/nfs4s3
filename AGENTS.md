@@ -26,7 +26,7 @@
 
 - `make test` before every commit. It needs docker for the S3 server; without docker those tests are skipped, not passed.
 - A test for a guarantee must fail when the code that gives the guarantee is removed. Check that once.
-- The tests with a client (`make test-linux-client`, `test-pjdfstest`, `test-pynfs`, `test-soak`) need KVM and take long. Run the ones a change touches; all of them run weekly in the `long test` workflow.
+- The tests with a client (`make test-linux-client`, `test-freebsd-client`, `test-pjdfstest`, `test-cthon`, `test-xfstests`, `test-pynfs`, `test-soak`) need KVM and take long. Run the ones a change touches; all of them run weekly in the `long test` workflow.
 - To see the latency of a real S3 locally, put the proxy in front: `S3FAULT_ARGS="-delay-reply 50ms"`.
 
 ## Do not
