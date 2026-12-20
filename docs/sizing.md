@@ -2,7 +2,7 @@
 
 The metadata is one SQLite database. The server restores all of it from S3 when it starts, so its size is what a start costs: 102 MB took 4 s with 40 ms per request to S3. This says how large it gets and what `--inline-threshold` has to do with it.
 
-Everything here was measured on one machine, with the S3 server of the tests and, where a client is involved, 40 ms added to every request to S3. Nothing was measured on a real S3. The benchmarks ran once each: differences of a tenth are noise.
+Everything but the section [On EC2](#on-ec2) was measured on one machine, with the S3 server of the tests and, where a client is involved, 40 ms added to every request to S3. The benchmarks ran once each: differences of a tenth are noise.
 
 ## Per file
 
@@ -100,7 +100,7 @@ With `--async all`, after random writes of 4 KiB to a file of 256 MiB for nine m
 | Writes of 4 KiB with `fsync`, 1 / 16 jobs, per second | 2,250 / 4,371 | 2,852 / 10,361 |
 | Writes of 4 KiB, buffered, per second | 63,417 | 54,911 |
 
-Every such write is inline with the default, thousands a second. The data is moved to segments once a file has gathered 1 MiB of it (`--inline-limit`), but the file of the database keeps the size it reached, and a start restores all of it and uploads all of it again.
+Every such write is inline with the default, thousands a second. The data is moved to segments once a file has gathered 1 MiB of it (`--inline-limit`), but the file of the database keeps the size it reached, and a start restores all of it. In these runs a start also uploaded all of it again before it served; since [ADR 0032](ADR/0032-chain-of-generations.md) it does that in the background, and a [standby](../README.md#a-standby) saves the restore.
 
 Without `--async`, a tree of 4,463 files: writes of 4 KiB with `fsync` and one job are 24 a second with the default and 13 with 900 B, 162 and 160 with 16 jobs; reading the tree after a restart takes 1.8 and 1.7 s; the start after the writes 1.5 and 1.0 s.
 

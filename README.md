@@ -1,12 +1,12 @@
 # nfs4s3
 
-An NFSv4.1 server that keeps everything in Amazon S3. A single Go process serves one file system; metadata goes to an ordered key-value store persisted to S3, and file data goes to immutable segments in S3. The local disk holds only caches and temporary files, so the machine is disposable.
+An NFSv4.1 server that keeps everything in S3: Amazon S3, or a compatible store with conditional writes. A single Go process serves one file system; metadata is a SQLite database replicated to S3, and file data goes to immutable segments in S3. The local disk holds only caches and temporary files, so the machine is disposable.
 
-The design is described in [docs/design.md](docs/design.md) (in Japanese).
+The design is described in [docs/design.md](docs/design.md), and the decisions behind it in [docs/ADR/](docs/ADR/).
 
 ## Status
 
-Work in progress. All milestones of the design are implemented: M0 (storage foundation), M1 (VFS), M2 (minimal NFSv4.1), M3 (open state, share reservations and leases), M4 (byte-range locks, grace period and reclaim), M5 (durability, group commit, cache, read-ahead and backpressure) and M6 (consistency check, garbage collection, metrics, long-running test). The server can be mounted, clients keep their open files and locks across a restart of the server, it rides out failures of S3, and it deletes what is no longer needed. What it has not seen is time and a real S3: the long-running tests are minutes long and run against an S3 server in a container. Its performance on a real S3 has not been measured. Do not store data on it that you cannot lose.
+Work in progress. The server can be mounted, clients keep their open files and locks across a restart of the server, it rides out failures of S3, and it deletes what is no longer needed. What it has not seen is time: the long-running tests are minutes long and run against an S3 server in a container, and on Amazon S3 it has run for the hours of a benchmark ([docs/bench-results.md](docs/bench-results.md)). Do not store data on it that you cannot lose.
 
 | Package | Contents |
 | --- | --- |
@@ -21,9 +21,9 @@ Work in progress. All milestones of the design are implemented: M0 (storage foun
 | `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles, the consistency check, and the garbage collection |
 | `internal/xdr` | XDR encoder and decoder |
 | `internal/rpc` | ONC RPC server over TCP with AUTH_SYS |
-| `internal/nfs4` | NFSv4.1 server: COMPOUND, sessions with a reply cache, attributes, and the operations without locks |
+| `internal/nfs4` | NFSv4.1 server: COMPOUND, sessions with a reply cache, attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
 
-The server uses the SQLite metadata store. The SlateDB one is kept as an alternative and is not tested in CI; see [ADR 0001](docs/ADR/0001-m0-storage-foundation.md) and [ADR 0002](docs/ADR/0002-sqlite-fencing-and-compaction.md). The decisions of the VFS are in [ADR 0003](docs/ADR/0003-m1-vfs.md), those of the NFS server in [ADR 0004](docs/ADR/0004-m2-nfs41-protocol.md), [ADR 0005](docs/ADR/0005-m3-open-state-and-leases.md) and [ADR 0006](docs/ADR/0006-m4-locks-grace-and-reclaim.md), and those of the data path in [ADR 0007](docs/ADR/0007-m5-data-path.md).
+The server uses the SQLite metadata store. The SlateDB one is kept as an alternative and is not built or tested by default. What the system is and how its parts fit is in [docs/design.md](docs/design.md); why each thing was decided, and what was measured, in the ADRs of [docs/ADR/](docs/ADR/).
 
 ## Usage
 
@@ -131,7 +131,7 @@ Logs are written to the standard error output, one JSON object a line (`log/slog
 
 ### A standby
 
-One server serves a file system at a time. A second one that is started on it takes it over, and the first stops: that is how a server is replaced, and nothing that was acknowledged is lost by it. But a start restores the whole metadata database from S3, which takes as long as the database is large: 44 s for 1.7 GB on EC2, before anything else.
+One server serves a file system at a time. A second one that is started on it takes it over, and the first stops: that is how a server is replaced, and nothing that was acknowledged is lost by it. But a start restores the whole metadata database from S3, which takes as long as the database is large: 44 s for 1.7 GB on EC2.
 
 A server started with `--standby` does that part in advance. It does not serve and does not touch the file system: it restores the database and then applies what the serving server adds, every `--standby-interval` (default 5s). When it is told to take over it applies what is left, a few requests, and goes on as any server that starts.
 
@@ -229,7 +229,7 @@ The tests with a real client start their own S3 server in a container. With `S3_
 
 Failures are also injected below the AWS SDK, into the HTTP requests of the S3 client ([`github.com/fujiwara/s3fault`](https://github.com/fujiwara/s3fault)), to check what the SDK's retries absorb and what they must not do, and through a proxy in front of the S3 server, to check what the commands as a whole make of an S3 that fails; see [ADR 0009](docs/ADR/0009-s3-transport-faults.md).
 
-What happens to a request that a client sends again after a restart is also a model in TLA+, which TLC checks over every order of the steps; see [tla/](tla/README.md).
+What depends on an order between concurrent actors or across a crash is also a model in TLA+, which TLC checks over every order of the steps: becoming the writer of the metadata, how commits reach S3, the garbage collection, the records of clients, and a request that a client sends again after a restart; see [tla/](tla/README.md).
 
 It also runs scripted scenarios with a crash, and with a failure of S3, at every request the scenario makes (`TestExplore` in `internal/vfs`; see [ADR 0008](docs/ADR/0008-crash-point-exploration.md)). A failure names its point, which can be run alone:
 
@@ -243,7 +243,7 @@ Tests that need S3 run against an S3 compatible server:
 - Otherwise they run [versitygw](https://github.com/versity/versitygw) in a container, which needs `docker`.
 - With neither, they are skipped.
 
-Decisions are recorded in [docs/ADR](docs/ADR). Open items are listed in [docs/known-issues.md](docs/known-issues.md).
+The design is in [docs/design.md](docs/design.md) and is kept up to date with the code; decisions are recorded in [docs/ADR](docs/ADR). Open items are listed in [docs/known-issues.md](docs/known-issues.md).
 
 ## LICENSE
 

@@ -1,6 +1,6 @@
 # Plan: a benchmark on EC2
 
-Status: planned, not run.
+Status: run on 2026-12-18 and after; the results are in [bench-results.md](bench-results.md), and how to run it in [bench/README.md](../bench/README.md). This is the plan as it was written before the first run.
 
 ## What it is for
 
