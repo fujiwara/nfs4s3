@@ -22,7 +22,8 @@ $ bench/run.sh full                 # the run of the plan
 $ bench/run.sh sync                 # what waits for S3: nfs4s3 by default, its write settings, ZeroFS with sync_writes
 $ bench/run.sh variations           # nconnect and --read-ahead, at the sizes of full
 $ bench/run.sh small                # small files read after a restart: the merging of small segments, --inline-threshold
-$ bench/run.sh writes               # the random writes of full and the start after them, with two inline thresholds
+$ bench/run.sh writes               # the random writes of full and the start after them, with two inline thresholds;
+                                    # then the server is killed and started, and a standby takes over (TAKEOVER=3)
 $ bench/run.sh tree                 # the Linux tree unpacked and read, with little else
 $ terraform -chdir=bench/terraform destroy
 ```
@@ -44,6 +45,7 @@ For each target, one after the other:
 1. The server starts the program of the target on a new file system (`nfs4s3`, ZeroFS; nothing for EFS, Mountpoint and the local volume).
 2. The client mounts it and runs what writes: sequential writes, random writes with and without `fsync`, small files, a source tree.
 3. The server is stopped and started with empty local directories, and the time of the start is noted.
+   - With `TAKEOVER=N` in the profile, `nfs4s3` is then killed and started again N times, and N times a standby is started, given time to follow, and told to take over from the server, which is killed. The times until the port answers are noted; nothing is mounted meanwhile.
 4. The client mounts again and reads what was written, in phases: a sequential read with each number of jobs, random reads of each size and depth, and all random reads once more. Before every phase the server is started again with empty local directories, so that a phase finds nothing of what another read.
    - *Cold* is the first pass of a sequential read, and the one random read job of a phase. A long random read job is cold only at its beginning: what it reads stays with the server.
    - *Warm* is the sequential read again, and the random reads after the whole file was read once.

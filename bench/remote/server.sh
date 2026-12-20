@@ -5,6 +5,10 @@
 #   server.sh restart TARGET [again]
 #                              stopped and started with nothing kept locally;
 #                              with "again" the time of the start is not noted
+#   server.sh takeover TARGET N
+#                              the server is killed N times and started
+#                              again, and N times a standby takes over; the
+#                              times are noted in takeover.tsv
 #   server.sh stop TARGET      stopped, checked, and its logs uploaded
 #   server.sh finish           the metrics the collector wrote are uploaded
 #
@@ -32,18 +36,96 @@ nfs4s3() {
     ./nfs4s3 --bucket "$BUCKET" --region "$REGION" --fs-id "$fs_id" --dir /data/nfs4s3 "$@"
 }
 
+# wait_for_port PORT [UNIT] waits until the port answers, as long as the
+# unit runs.
 wait_for_port() {
     # A start restores the metadata from S3: a minute for 2 GB.
     for _ in $(seq 3000); do
         if (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; then
             return 0
         fi
-        if ! systemctl is-active --quiet $unit; then
+        if ! systemctl is-active --quiet "${2:-$unit}"; then
             return 1
         fi
         sleep 0.1
     done
     return 1
+}
+
+# run_nfs4s3 UNIT DIR [ARGUMENT...] starts nfs4s3 as a unit on an empty local
+# directory, with more arguments of serve.
+run_nfs4s3() {
+    local name=$1 dir=$2
+    shift 2
+    rm -rf "$dir"
+    # shellcheck disable=SC2086
+    systemd-run --quiet --unit="$name" --collect -p TimeoutStopSec=600 -p LimitNOFILE=65536 \
+        -E OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 -E OTEL_METRIC_EXPORT_INTERVAL=10000 \
+        "$PWD/nfs4s3" --bucket "$BUCKET" --region "$REGION" --fs-id "$fs_id" --dir "$dir" \
+        serve --listen 0.0.0.0:2049 --no-root-squash \
+        --cache-memory "${CACHE_MEMORY_GB}GiB" --cache-disk "${CACHE_DISK_GB}GiB" $server_args "$@"
+}
+
+since() { echo "$(date +%s.%N) $1" | awk '{ printf "%.3f", $1 - $2 }'; }
+
+# kill_unit UNIT kills the server as a crash does, and waits until it is gone.
+kill_unit() {
+    systemctl kill --signal=KILL "$1"
+    while systemctl is-active --quiet "$1"; do
+        sleep 0.02
+    done
+    systemctl reset-failed "$1" 2>/dev/null || true
+}
+
+# takeover N: with what the writes left in the metadata, the server is killed
+# and started again N times, and then N times a standby that follows it takes
+# over. At the end the unit of the target serves, started anew.
+takeover() {
+    local n=$1 i start serving=$unit other=bench-standby swap port=2049 admin
+    dir_of() { if [ "$1" = $unit ]; then echo /data/nfs4s3; else echo /data/nfs4s3-standby; fi; }
+    # The server that a standby became keeps its admin address.
+    admin_of() { if [ "$1" = $unit ]; then echo 127.0.0.1:9092; else echo 127.0.0.1:9091; fi; }
+    note() { printf '%s\t%s\n' "$1" "$2" | tee -a "$out/takeover.tsv"; }
+    # What the writes left behind goes to S3 first: with --async, a kill
+    # may lose what a stop does not.
+    systemctl stop $unit
+    run_nfs4s3 $unit /data/nfs4s3
+    wait_for_port $port
+    for i in $(seq "$n"); do
+        kill_unit $unit
+        start=$(date +%s.%N)
+        run_nfs4s3 $unit /data/nfs4s3
+        wait_for_port $port
+        note "start after a kill" "$(since "$start")"
+        sleep 10
+    done
+    for i in $(seq "$n"); do
+        start=$(date +%s.%N)
+        admin=$(admin_of $other)
+        run_nfs4s3 $other "$(dir_of $other)" --standby --admin-listen "$admin"
+        until curl -fsS "http://$admin/healthz" 2>/dev/null | grep -q 'restored=true'; do
+            systemctl is-active --quiet $other
+            sleep 0.2
+        done
+        note "standby has its copy" "$(since "$start")"
+        # More than its interval, so that it has followed once.
+        sleep 12
+        curl -fsS "http://$admin/healthz" >>"$out/takeover.log" || true
+        kill_unit $serving
+        start=$(date +%s.%N)
+        systemctl kill --signal=USR1 $other
+        wait_for_port $port $other
+        note "standby takes over" "$(since "$start")"
+        sleep 10
+        swap=$serving serving=$other other=$swap
+    done
+    journalctl --unit=bench-standby --no-pager --since "$(cat "$out/since")" >"$out/standby.log" || true
+    if [ $serving != $unit ]; then
+        kill_unit $serving
+        run_nfs4s3 $unit /data/nfs4s3
+        wait_for_port $port
+    fi
+    rm -rf /data/nfs4s3-standby
 }
 
 # start_server WHY starts the program of the target on empty local
@@ -53,14 +135,8 @@ start_server() {
     case $kind in
     none) return 0 ;;
     nfs4s3)
-        rm -rf /data/nfs4s3
         start=$(date +%s.%N)
-        # shellcheck disable=SC2086
-        systemd-run --quiet --unit=$unit --collect -p TimeoutStopSec=600 -p LimitNOFILE=65536 \
-            -E OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 -E OTEL_METRIC_EXPORT_INTERVAL=10000 \
-            "$PWD/nfs4s3" --bucket "$BUCKET" --region "$REGION" --fs-id "$fs_id" --dir /data/nfs4s3 \
-            serve --listen 0.0.0.0:2049 --no-root-squash \
-            --cache-memory "${CACHE_MEMORY_GB}GiB" --cache-disk "${CACHE_DISK_GB}GiB" $server_args
+        run_nfs4s3 $unit /data/nfs4s3
         ;;
     zerofs)
         rm -rf /data/zerofs
@@ -97,13 +173,17 @@ TOML
         return 1
     fi
     if [ -n "$1" ]; then
-        printf '%s\t%s\n' "$1" "$(echo "$(date +%s.%N) $start" | awk '{ printf "%.3f", $1 - $2 }')" >>"$out/startup.tsv"
+        printf '%s\t%s\n' "$1" "$(since "$start")" >>"$out/startup.tsv"
     fi
 }
 
 stop_server() {
     if [ "$kind" != none ] && systemctl is-active --quiet $unit; then
         systemctl stop $unit
+    fi
+    # What a takeover that failed may have left.
+    if systemctl is-active --quiet bench-standby; then
+        systemctl stop bench-standby
     fi
 }
 
@@ -123,6 +203,10 @@ restart)
         start_server "after the writes"
     fi
     ;;
+takeover)
+    test "$kind" = nfs4s3
+    takeover "${again:-3}"
+    ;;
 stop)
     status=0
     stop_server
@@ -138,7 +222,7 @@ stop)
     exit $status
     ;;
 *)
-    echo "usage: $0 start|restart|stop TARGET, or $0 finish" >&2
+    echo "usage: $0 start|restart|takeover|stop TARGET, or $0 finish" >&2
     exit 2
     ;;
 esac

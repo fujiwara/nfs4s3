@@ -131,7 +131,7 @@ Logs are written to the standard error output, one JSON object a line (`log/slog
 
 ### A standby
 
-One server serves a file system at a time. A second one that is started on it takes it over, and the first stops: that is how a server is replaced, and nothing that was acknowledged is lost by it. But a start restores the whole metadata database from S3, which takes as long as the database is large: 44 s for 1.7 GB on EC2.
+One server serves a file system at a time. A second one that is started on it takes it over, and the first stops: that is how a server is replaced, and nothing that was acknowledged is lost by it. But a start restores the whole metadata database from S3, which takes as long as the database is large: 27 to 38 s for 1.3 GB on EC2.
 
 A server started with `--standby` does that part in advance. It does not serve and does not touch the file system: it restores the database and then applies what the serving server adds, every `--standby-interval` (default 5s). When it is told to take over it applies what is left, a few requests, and goes on as any server that starts.
 
@@ -143,7 +143,7 @@ $ curl -X POST http://127.0.0.1:9090/promote    # or: kill -USR1 <pid>
 - **It takes over only when told to.** It does not watch whether the other server is alive. Whatever decides that, and moves the address that clients mount to the new server, is outside of `nfs4s3`.
 - The server it replaces may still be running: it can no longer acknowledge a change from the moment the standby takes over, and it stops.
 - When the serving server is replaced by another process (a restart, or another standby that took over), the standby keeps its copy and follows the new one.
-- What remains of the start does not grow with the database: under a second in the server, and the grace period of the clients as after any restart (they took 3 to 4 s to go on, measured locally). The new server uploads a snapshot of the database in the background after it has begun to serve. The cache of file data starts empty.
+- What remains of the start does not grow with the database: half a second on EC2 with 63 MB and with 1.3 GB, and then the grace period of the clients as after any restart (they took 3 to 4 s to go on, measured locally). The new server uploads a snapshot of the database in the background after it has begun to serve. The cache of file data starts empty.
 - It needs a `--dir` of its own with room for the database, and makes one `LIST` request per interval.
 
 ### Tuning
@@ -173,7 +173,7 @@ A write up to `--inline-threshold` is stored in the database, which saves a requ
 
 - Few, large files: leave the default.
 - Many small files: `--inline-threshold 900`. Without `--async`, a writer that syncs every small write alone does about half as many a second (13 against 24 on EC2); 16 such writers do as many as before.
-- With `--async all` and many small writes that are synced: `--inline-threshold 900`. With the default they all go into the database, which reached 1.3 GB in nine minutes on EC2, and the server then took 51 s to start; with 900 bytes it was 64 MB and 3 s.
+- With `--async all` and many small writes that are synced: `--inline-threshold 900`. With the default they all go into the database, which reached 1.3 GB in nine minutes on EC2, and the server then took 28 to 38 s to start; with 900 bytes it was 63 MB and 1.6 s. A [standby](#a-standby) took over in half a second in both cases.
 
 The threshold can be changed at any start and holds for what is written from then on. The measurements are in [docs/sizing.md](docs/sizing.md).
 

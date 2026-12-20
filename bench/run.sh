@@ -132,6 +132,11 @@ for target in $targets; do
         # Reading goes on after a failed write, on what there is. Every
         # read phase starts on a server that has kept nothing, so that what
         # one phase read is not in the caches of the next.
+        # With TAKEOVER=N the server is killed and started again N times,
+        # and N times a standby takes over, on what the writes left.
+        if [ -n "${TAKEOVER:-}" ] && [[ $target == nfs4s3* ]]; then
+            remote "$server" 3600 "/opt/bench/remote/server.sh takeover $target $TAKEOVER" || ok=no
+        fi
         again=
         for phase in $read_phases; do
             last=

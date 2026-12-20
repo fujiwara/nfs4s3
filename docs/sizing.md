@@ -1,6 +1,6 @@
 # The metadata database: its size, and what is stored in it
 
-The metadata is one SQLite database. The server restores all of it from S3 when it starts, so its size is what a start costs: 102 MB took 4 s with 40 ms per request to S3. This says how large it gets and what `--inline-threshold` has to do with it.
+The metadata is one SQLite database. The server restores all of it from S3 when it starts, so its size is what a start costs: 1.3 GB took 27 to 38 s on EC2. (A [standby](../README.md#a-standby) has restored it in advance.) This says how large it gets and what `--inline-threshold` has to do with it.
 
 Everything but the section [On EC2](#on-ec2) was measured on one machine, with the S3 server of the tests and, where a client is involved, 40 ms added to every request to S3. The benchmarks ran once each: differences of a tenth are noise.
 
@@ -89,7 +89,7 @@ These runs were made before the garbage collection merged small segments ([ADR 0
 
 ## On EC2
 
-On 2026-12-19, in one zone of a region, where a request to S3 takes 25 to 40 ms ([bench-results.md](bench-results.md#nfs4s3-again-2026-12-19)).
+On 2026-12-19 and 2026-12-20, in one zone of a region, where a request to S3 takes 25 to 40 ms ([bench-results.md](bench-results.md#nfs4s3-again-2026-12-20)).
 
 With `--async all`, after random writes of 4 KiB to a file of 256 MiB for nine minutes:
 
@@ -97,10 +97,12 @@ With `--async all`, after random writes of 4 KiB to a file of 256 MiB for nine m
 |---|---:|---:|
 | Database | 1.33 GB | 64 MB |
 | Start of the server after that, s | 51.4 | 3.3 |
+| The same on 2026-12-20, s | 28 to 38 | 1.6 |
+| A standby takes over, s | 0.5 | 0.5 |
 | Writes of 4 KiB with `fsync`, 1 / 16 jobs, per second | 2,250 / 4,371 | 2,852 / 10,361 |
 | Writes of 4 KiB, buffered, per second | 63,417 | 54,911 |
 
-Every such write is inline with the default, thousands a second. The data is moved to segments once a file has gathered 1 MiB of it (`--inline-limit`), but the file of the database keeps the size it reached, and a start restores all of it. In these runs a start also uploaded all of it again before it served; since [ADR 0032](ADR/0032-chain-of-generations.md) it does that in the background, and a [standby](../README.md#a-standby) saves the restore.
+Every such write is inline with the default, thousands a second. The data is moved to segments once a file has gathered 1 MiB of it (`--inline-limit`), but the file of the database keeps the size it reached, and a start restores all of it. On the first day a start also uploaded all of it again before it served; since [ADR 0032](ADR/0032-chain-of-generations.md) it does that in the background, which is the difference between the days, and a [standby](../README.md#a-standby) saves the restore.
 
 Without `--async`, a tree of 4,463 files: writes of 4 KiB with `fsync` and one job are 24 a second with the default and 13 with 900 B, 162 and 160 with 16 jobs; reading the tree after a restart takes 1.8 and 1.7 s; the start after the writes 1.5 and 1.0 s.
 
@@ -108,7 +110,7 @@ Without `--async`, a tree of 4,463 files: writes of 4 KiB with `fsync` and one j
 
 - Few, large files (logs, media, backups, images of disks and databases): leave it. The database is a few hundred bytes per file.
 - Many small files (source trees, packages, mail in directories): `--inline-threshold 900` makes the database about a quarter. Without `--async`, a writer that syncs small writes alone does about half as many a second; 16 of them do as many as before.
-- Many small writes that are synced, with `--async all` (a database, a log that is flushed often): `--inline-threshold 900`. With the default the database grows by what is written, to gigabytes, and a start takes a minute. It cost a tenth of the buffered writes.
+- Many small writes that are synced, with `--async all` (a database, a log that is flushed often): `--inline-threshold 900`. With the default the database grows by what is written, to gigabytes, and a start without a standby takes half a minute per gigabyte. It cost a tenth of the buffered writes.
 
 It can be changed at any start. It decides where a write goes when it is flushed, and a read finds data wherever it is, so a file system can hold both. What is inline already stays there until the file is written again, and the file of the database keeps its size: the gain is for what is written from then on.
 
