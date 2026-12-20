@@ -1,6 +1,6 @@
 # Known issues and open items
 
-Things noticed during implementation that are not fixed yet. Each entry names the milestone of the [design](design.md) that should settle it. Remove an entry when it is resolved.
+Things that are not fixed yet, and limits of the [design](design.md). Remove an entry when it is resolved.
 
 ## VFS
 
@@ -63,10 +63,6 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 - **Only the start of a response has a timeout** (30 s). A server that stops in the middle of a response body holds a read until its caller gives up; the block cache does after a minute, other readers have no limit of their own.
 - **A start leaves an empty object behind** in the directory of the generation it restored: the seal that stops the writer it replaced (ADR 0022). Nothing removes them.
 - **A server older than ADR 0022 must not take over from a newer one** while that one may still run: it does not seal, and the newer one no longer looks at the head when it commits.
-- **The seal has not run against a real S3**, only versitygw.
-- **Little has run against a real S3**: the long-running test with the Linux client, for ten minutes (ADR 0015). No benchmark, no other test; a benchmark is planned in [bench-plan.md](bench-plan.md).
+- **A takeover from a server that still runs has not happened on a real S3**, only on versitygw. The starts of the benchmarks sealed directories whose writers had stopped.
+- **Little has run against a real S3**: the long-running test with the Linux client, for ten minutes (ADR 0015), and the benchmarks of [bench-results.md](bench-results.md). No test with failures.
 - **Failures below the SDK are tested against versitygw only.** How a real S3 answers a repeated `CompleteMultipartUpload` or a throttled request may differ.
-
-## CI
-
-- The workflows have never run: nothing has been pushed yet.

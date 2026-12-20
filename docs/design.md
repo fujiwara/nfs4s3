@@ -1,526 +1,528 @@
-# nfs4s3 設計書（単一ノード版）
+# nfs4s3 design
 
-Dec 16, 2026 @fujiwara
+This document describes the current design of nfs4s3. The decisions and their reasons are in [docs/ADR](ADR/); this document is updated with every ADR. The milestones M0 to M6 that the earlier ADRs name are those of the first design, which is in the history of this file.
 
-## 概要
+## Overview
 
-S3を唯一の永続ストアとするNFSv4.1サーバーを、Goで単一ノードとして実装する。メタデータは順序付きKVのインターフェースの裏に置いてSlateDBかSQLite＋LitestreamでS3に永続化し、ファイルデータは書き換えないセグメントとしてS3に置く。ローカルディスクにはキャッシュと一時ファイルだけを置き、マシンは使い捨てにできる。
+nfs4s3 is an NFSv4.1 server, written in Go, that runs as a single process and keeps a file system in an S3 bucket. S3 is the only durable store. Metadata is an ordered key-value store, held in a SQLite database that is replicated to S3; file data is in immutable segments in S3. The local disk holds a working copy of the metadata and caches, all of which are rebuilt from S3, so the machine is disposable.
 
-### スコープ
+### What it promises
 
-- NFSv4.1。Linuxクライアントは4.2から交渉を始め、4.1に落ちる想定
-- 読み書きとPOSIXの意味論
-- バイトレンジロック（LOCK、LOCKT、LOCKU）
-- 1プロセスで1つのファイルシステム。複数のファイルシステムは、プロセスを分けて動かす
-- 認証はAUTH\_SYSとAUTH\_NONE
+- By default, a change that was acknowledged is in S3: a change of the namespace or of attributes, a synchronous write, and a `COMMIT`. A server that is killed loses none of them. Weakening this is an option that is off by default (`--async`, [ADR 0024](ADR/0024-async.md)).
+- Only one server serves a file system. A server that starts on a file system takes it over, and the server it replaces can acknowledge nothing from then on.
+- A failing S3 shows to applications as a slow file system, not as I/O errors.
+- Clients keep their open files and locks across a restart of the server.
+- A request that is not idempotent and is sent again after a restart is carried out once.
 
-### 当面のスコープ外
+### Scope
 
-- 複数ノード構成（HA、ゲートウェイとメタデータの分離）
-- NFSv3、NFSv4.0
-- delegation、pNFS
-- Kerberos、RPC-with-TLS（ただし通信層は差し替えられるようにしておく）
-- NFSv4 ACL（モードビットだけを扱う）
+- NFSv4.1 only. Linux clients mount with `vers=4.1`.
+- Reads, writes and POSIX semantics with mode bits.
+- Share reservations and byte-range locks.
+- One file system per process. Several file systems are several processes, each with its own key prefix.
+- `AUTH_SYS` and `AUTH_NONE`.
 
-### 前提
+### Not in scope
 
-- バケットはS3の汎用バケットとし、条件付き書き込み（`If-None-Match`、`If-Match`）を使う。
-- 書き込みバッファとメタデータのWALはS3にだけ置く。COMMIT、`FILE_SYNC` のWRITE、メタデータの変更は、S3に永続化してから応答する。
-- メタデータストアは、SlateDB（公式のGoバインディング、UniFFI経由、cgo）とSQLite＋Litestream（Goライブラリとして組み込み、SyncAndWaitで同期）のどちらでも実装できるようにし、試作で決める。
+- More than one serving node. A standby prepares to take over and serves nothing.
+- NFSv3, NFSv4.0, NFSv4.2.
+- Delegations, pNFS, named attributes.
+- Kerberos, RPC over TLS.
+- NFSv4 ACLs.
 
-## 全体アーキテクチャ
+### What it needs from S3
 
-サーバーは1つのGoプロセスで、クライアントの要求は通信層からObjectStore抽象まで、上から順に流れる。
+- Conditional writes: `If-None-Match` and `If-Match` on `PutObject`, and on the completion of a multipart upload.
+- Nothing that only AWS has. The server must run on S3-compatible storage; S3 Express One Zone and directory buckets are not used.
 
-```mermaid
-flowchart TB
-    client["NFSクライアント（Linux、NFSv4.1）"]
-    subgraph server["サーバープロセス（Go、単一ノード）"]
-        transport["通信層：TCP / ONC RPC / XDR<br>AUTH_SYS、レコードマーキング、リクエストの並列処理"]
-        protocol["NFSv4.1プロトコル層<br>COMPOUNDの実行、セッション、スロットとリプライキャッシュ"]
-        state["状態管理<br>クライアント・リース<br>stateid・バイトレンジロック"]
-        vfs["VFS<br>POSIX意味論・権限チェック<br>ファイルハンドル・inode管理"]
-        meta["メタデータストア<br>KVインターフェース<br>SlateDB または SQLite＋Litestream"]
-        data["データパス<br>書き込みバッファ（UNSTABLE）<br>セグメント化・読み込みキャッシュ"]
-        objstore["ObjectStore抽象<br>S3クライアント、条件付き書き込み、リトライ"]
-    end
-    disk["ローカルディスク<br>読み込みキャッシュ<br>バッファのスピル<br>一時ファイル<br>失っても再構築できる"]
-    s3[("S3バケット（唯一の永続ストア）<br>meta/：メタデータストア（SlateDBのSST、またはLitestreamのLTX）<br>seg/：書き換えないデータセグメント（GCで削除のみ）")]
+## Architecture
 
-    client --> transport --> protocol
-    protocol --> state
-    protocol --> vfs
-    state --> meta
-    vfs --> meta
-    vfs --> data
-    data --> meta
-    data --> objstore
-    meta --> s3
-    objstore --> s3
-    data -.-> disk
+```
+  NFS clients (Linux, NFSv4.1)
+        |
++-------|----------------------------------------------------------+
+|  Transport: TCP, ONC RPC, XDR, AUTH_SYS                          |
+|       |                                                          |
+|  NFSv4.1: COMPOUND, sessions, reply cache                        |
+|       |                    |                                     |
+|  Client state              |                                     |
+|  (clients, leases,         |                                     |
+|   opens, locks, grace)     |                                     |
+|       |                    |                                     |
+|  VFS: POSIX semantics, permissions, file handles, inodes,        |
+|       garbage collection, consistency check                      |
+|       |                              |                           |
+|  Metadata store                 Data path                        |
+|  (ordered key-value,            (write buffer, segments,         |
+|   SQLite + Litestream)           block cache, read-ahead)        |
+|       |                              |                           |
+|  Object store: one S3 client, conditional writes                 |
++-------|-------------------|----------|---------------------------+
+        |                   |          |
+   S3 bucket           local disk (working copy of the metadata,
+   <fs-id>/meta/       cache of file data; emptied at every start)
+   <fs-id>/seg/
 ```
 
-*永続化するのはS3だけ、ローカルディスクはキャッシュ（サーバー内の7つの層と、クライアント・ローカルディスク・S3との関係）*
+- The NFS layer calls only the VFS, which is a POSIX file system that knows nothing of NFS. The semantics are tested without NFS.
+- The client state (clients, sessions, opens, locks) is in memory. What must survive a restart goes to the metadata store through the VFS.
+- Metadata and file data go to S3 through the same object store layer and the same S3 client ([ADR 0001](ADR/0001-m0-storage-foundation.md)). Failures are injected at that layer and below it in tests.
+- The data path uploads a segment first and commits the metadata that refers to it afterwards. This order holds everywhere data is written or moved.
 
-状態管理とVFSはどちらもメタデータストアに書く。メタデータストアは、実装が持つS3クライアント（SlateDBはRust側、LitestreamはGo側）で meta/ に直接書き、ObjectStore抽象は通らない。データパスはセグメントをS3に上げてから、エクステントをメタデータストアにコミットする。ローカルディスクに置くのはキャッシュと一時ファイルだけである。
+## What is stored in S3
 
-## S3上のストレージレイアウト
+A file system is everything under the key prefix `<fs-id>/` of the bucket.
 
-1つのファイルシステムは、バケット内の1つのプレフィックス `<fs-id>/` にすべて収める。書き換えるのはSlateDBの領域だけで、データセグメントは作成後に削除しかしない。
+| Key | Content | Written |
+| --- | --- | --- |
+| `<fs-id>/meta/writer` | The head: which generation is the writer, and where the replica of the metadata is | Replaced with conditional writes, only at a takeover and when a chain is cut |
+| `<fs-id>/meta/gen/<generation>/` | The replica directory of one generation: the files of Litestream (snapshots and files of transactions in levels) | Only by the writer of that generation; one empty file by the process that seals it |
+| `<fs-id>/seg/<shard>/<segment-id>` | A data segment | Once, with `If-None-Match`; never overwritten; deleted by the garbage collection |
 
-| プレフィックス | 中身 | 書き手 | 更新の仕方 |
+There is no other object. The identity of the file system (its numeric ID and the key of the file handles) is in the metadata, under the same fencing as everything else ([ADR 0004](ADR/0004-m2-nfs41-protocol.md)).
+
+### Segments
+
+- A segment ID is 128 bits, 48 bits of time followed by random bits, so IDs sort by time and are unique without coordination. The shard is one byte of a hash of the ID.
+- A segment holds records, each the data of one range of one file, with a checksum per record, and an index at its end. The metadata keeps the location and the checksum of each record, so a read is one range request. The index exists for the consistency check.
+- A segment is closed at `--segment-size` (32 MiB). Records of several files share a segment.
+- Segments are neither compressed nor encrypted. The format has a version.
+
+### The replica of the metadata
+
+- The head names a generation, a random ID of its writer, the replica directory of the writer, and a chain: the directories before it, each with the last transaction that is read from it. The replica is what the chain holds, each directory up to that transaction, and then the directory of the writer ([ADR 0032](ADR/0032-chain-of-generations.md)).
+- Only one writer ever writes into a replica directory ([ADR 0002](ADR/0002-sqlite-fencing-and-compaction.md)). What a replaced writer still uploads, compacts or deletes stays in its own directory.
+- Every commit is one file of the lowest level, which holds one transaction and is named after its number. It is created with `If-None-Match`.
+- Litestream compacts the files in the background (levels of 30 seconds, 5 minutes and 1 hour; the lowest level is kept for 1 minute) and writes a snapshot every 24 hours.
+- A seal is an empty file with the name of the next transaction, left in a directory by the process that took over from it. Seals are never removed ([ADR 0022](ADR/0022-seal.md)).
+
+### The bucket
+
+A server that is killed during a multipart upload leaves its parts in the bucket. A lifecycle rule that aborts incomplete multipart uploads removes them; the server does not.
+
+## Metadata
+
+### The store
+
+The metadata store is an ordered key-value store with a small contract ([ADR 0001](ADR/0001-m0-storage-foundation.md)):
+
+- reads of one key and scans in the byte order of the keys;
+- a commit of a batch of changes to any keys, which is atomic and returns when the batch is in S3;
+- an error that says the store was taken over, after which it stays unusable and the process ends.
+
+Nothing above the store depends on more than this: no transactions with conflict detection, no SQL beyond one table of keys and values.
+
+The store is SQLite, replicated by Litestream, which is embedded as a library. The build is pure Go. A store on SlateDB exists behind a build tag; it is not built or tested by default.
+
+- SQLite has one table of keys and values. All writes go through one loop, the commit loop.
+- A commit is applied to the local database first and uploaded then. A reader sees it when it is applied. The VFS keeps this from mattering: whoever makes a change holds the locks of the inodes it changes until the upload has arrived ([ADR 0003](ADR/0003-m1-vfs.md), [ADR 0007](ADR/0007-m5-data-path.md)).
+- The local database is thrown away at every start and restored from S3, so SQLite does not `fsync` ([ADR 0030](ADR/0030-apply-during-uploads.md)).
+- The size of the database is what a start without a standby costs. See [sizing.md](sizing.md).
+
+### Keys
+
+Keys are binary: one byte for the kind, then big-endian integers, so that the byte order of the keys is the order the VFS scans in. Values start with a version byte.
+
+| Kind | Key | Value |
+| --- | --- | --- |
+| `I` | inode number | The inode: type, mode, owner, size, link count, times, change attribute, generation, device numbers, target of a symbolic link, parent of a directory, verifier of an exclusive create |
+| `D` | parent inode, hash of the name, name | Inode number and type of the entry |
+| `E` | inode, offset in the file | An extent: where the data is in a segment, or the data itself (inline) |
+| `S` | segment ID | Size and creation time of the segment |
+| `S` | segment ID, an ID per commit | Bytes of the segment that one commit freed |
+| `C` | name | Format version, inode counter, identity of the file system |
+| `O` | inode | Mark of a file that was removed while open |
+| `L` | hash of the client's owner ID | Record of a client that may reclaim after a restart |
+| `R` | ID of a request | Result of an operation that is not idempotent |
+
+### Inodes and directories
+
+- The root directory is inode 1. Inode numbers are reserved 1024 at a time with a commit that waits for S3, and are never reused, so a file handle cannot come to name another file. A crash leaves a gap.
+- One NFS operation changes the metadata in one commit.
+- Directory entries are ordered by a 63-bit hash of the name, and the hash is the `READDIR` cookie. A listing resumes with a scan from the next hash, stays correct while entries come and go, and needs no state. Entries whose hashes collide are never split across two replies ([ADR 0003](ADR/0003-m1-vfs.md)).
+- The change attribute of an inode is larger after every change of content or attributes, and for a directory after every change of its entries. It is tied to the clock, so that values are not reused after a crash that lost buffered writes.
+- A read does not update the access time.
+
+### Extents
+
+- An extent maps a range of a file to a record of a segment, or to a part of one: an overwrite or a truncation cuts extents and rewrites no data. An extent is at most 4 MiB long, so the extents of a range are found with one scan.
+- A read of a whole record verifies its checksum. A read of a part of a record does not.
+- A write up to `--inline-threshold` (4 KiB) is stored in the extent itself, in the metadata. It saves a writer that waits for S3 one of two uploads. Once a file has gathered `--inline-limit` (1 MiB) of inline data, the data is moved to a segment in the background ([ADR 0026](ADR/0026-read-path-and-flush-cost.md)).
+- Bytes that a commit frees in a segment are recorded as a key of their own, not as a counter, because operations on different files free bytes of one segment at the same time. The garbage collection does not decide by these records.
+
+## Becoming the writer: takeover and fencing
+
+The correctness of everything else rests on one statement: **what was acknowledged as persisted is in the replica that the next writer reads, and a writer that was replaced acknowledges nothing more.** It is modelled in `tla/Takeover.tla`.
+
+### A start
+
+Every start is a takeover, whether another server runs or not ([ADR 0002](ADR/0002-sqlite-fencing-and-compaction.md), [ADR 0022](ADR/0022-seal.md), [ADR 0032](ADR/0032-chain-of-generations.md)):
+
+1. **Claim.** Replace the head with the next generation, by a conditional write on the head that was read. The head still points to the replica as it was.
+2. **Seal.** List the replica directory the head points to, and create the file of its next transaction, empty, with `If-None-Match`. If the writer created that file meanwhile, list again. Then list once more: the last transaction that can be read is where this directory ends.
+3. **Restore.** Read the database from the chain and the sealed directory, up to that transaction. A standby applies only what it has not got.
+4. **Continue.** The new replica directory continues the one before: transaction numbers go on, and the database is not copied. Only a directory that holds nothing but its first transaction is not continued; the database, as good as empty then, is copied.
+5. **Publish.** Upload the first transaction into the new directory, and replace the head, conditionally on the claim, so that it points to the new directory with the chain: the chain that was there, and the directory that was sealed. If this write is refused, another process has claimed, and this one ends as fenced.
+6. **Cut, in the background.** Once the server serves, it puts a snapshot into its own directory, writes the head without the chain, conditionally, and only then removes the directories of the generations before its own. The seals are left.
+
+### Why it is safe
+
+- A commit is acknowledged when its file, and every file before it, was created by the writer. The seal takes the name of the next file, so a writer whose directory was sealed fails at its next upload and finds itself fenced. Every acknowledged commit therefore lies in front of the seal, and the process that takes over reads up to the seal.
+- A commit needs no request besides its upload. The head is read after an upload only when the upload was not such a file (a snapshot in its place, or nothing to upload).
+- With several uploads on their way (`--commit-pipeline`), files arrive out of order. What is behind a gap was acknowledged to no one: a listing of a replica leaves it out, and the seal goes into the first gap ([ADR 0023](ADR/0023-commit-pipeline.md)).
+- A seal is kept after its directory was removed. A writer that was replaced long ago would otherwise find its next file free.
+- A directory is removed only after the head no longer names it, and the head drops the chain only after the directory of the writer has a snapshot. A writer removes only directories of generations before its own, and a writer that was replaced fails at the conditional write of the head and removes nothing.
+- A process that stops between the claim and the publication leaves the head pointing to the replica as it was. The next start reads it.
+- A write of the head whose outcome is unknown is settled by reading the head: it names its writer by a random ID ([ADR 0019](ADR/0019-head-writes.md)).
+- The S3 client does not send a conditional write a second time when its outcome is unknown, because the second attempt would be refused for the writer's own first one ([ADR 0009](ADR/0009-s3-transport-faults.md)). The caller decides: a file of the replica that is refused is compared with what is there.
+- A writer also reads the head every 10 seconds, so that a replaced writer that commits nothing stops serving reads.
+
+A server that finds itself fenced exits. It has no other state than serving or gone.
+
+Versions of the server that seal and continue directories must not be mixed with older ones on one file system; see [ADR 0022](ADR/0022-seal.md) and [ADR 0032](ADR/0032-chain-of-generations.md).
+
+## How commits reach S3
+
+- **Group commit.** One upload is under way at a time by default. The commit loop goes on applying changes meanwhile; those that wait for S3 form the next group, which is one upload. So changes share uploads in proportion to the load, at no cost in latency otherwise ([ADR 0030](ADR/0030-apply-during-uploads.md)).
+- **A request is answered with an upload that began after it was applied**, never with the one that was under way.
+- **`--commit-pipeline N`** lets up to N uploads be on their way. Groups are answered in the order of their commits, each when its file and all before it have arrived. Many writers that sync wait once instead of twice; fewer changes share an upload, so it costs requests ([ADR 0023](ADR/0023-commit-pipeline.md)).
+- **`--group-commit-window`** makes the loop wait for more changes before it uploads. It trades latency for requests. The default is zero.
+- **A commit waits for S3 without limit.** An upload that fails is tried again, with a wait that doubles up to 5 seconds, until it succeeds, the store is fenced, or the server stops. A commit that was applied is never reported as failed while readers may have seen it ([ADR 0007](ADR/0007-m5-data-path.md)).
+- **Lazy commits** are answered when they are applied. They exist for `--async`. Changes are applied and uploaded in one order, so any later upload carries the lazy commits before it, and what a crash loses is always a tail. A timer uploads what gathered (`--async-interval`, 1 s). A sync returns when everything applied before it is in S3 ([ADR 0024](ADR/0024-async.md)).
+- After an upload was given up, because the store is being closed, every further request is refused ([ADR 0027](ADR/0027-gc-waits-for-what-it-read.md)).
+
+The commit loop is modelled in `tla/Lazy.tla`, and what it reports to the health check in `tla/Pending.tla`.
+
+## Data path
+
+### What waits for S3
+
+In the default mode:
+
+| Operation | Answered when |
+| --- | --- |
+| `WRITE`, unstable | The data is in the write buffer |
+| `WRITE`, `FILE_SYNC` or `DATA_SYNC` | The data and the metadata that refers to it are in S3 |
+| `COMMIT` | All buffered data of the file is in S3 |
+| A change of the namespace or of attributes | Its commit is in S3 |
+| A reclaim or a `RECLAIM_COMPLETE` that makes a client one that may reclaim | The record of the client is in S3 |
+
+The write verifier is random at every start. A client that sees it change sends its uncommitted writes again.
+
+### Writes
+
+1. A write goes into a buffer per file. Buffered writes are visible at once: reads lay the buffer over the extents, and attributes show the buffered size and times. A flush changes nothing a client can observe.
+2. A flush is started by a `COMMIT`, a synchronous write, the background flush (`--flush-interval`, 5 s), or a buffer above half of its limit.
+3. The flush hands its data to a packer, which fills segments with the records of whatever files are waiting and uploads them, four at a time. Data up to the inline threshold goes into the extent instead.
+4. After the upload, the flush replaces the extents and updates the inode in one commit, under the lock of the inode.
+5. A flush that fails leaves its data in the buffer.
+
+- Flushes of one file are serialized with each other and with truncation, so a flush never brings back data beyond a new size.
+- A flush looks only at the extents under its writes ([ADR 0026](ADR/0026-read-path-and-flush-cost.md)).
+- A segment whose upload was not followed by a commit is garbage. A retry uploads a new segment under a new ID.
+- A truncation removes or shortens extents and drops the buffered data beyond the size. The data stays in its segments until the garbage collection.
+
+### Reads
+
+1. What is in the write buffer is returned from it.
+2. The rest is found by a scan of the extents of the range. A range without an extent is a hole and reads as zeros.
+3. Data in segments is read through the block cache.
+
+- A read that finds a segment missing reads the extents again and starts over, twice at most: the garbage collection may have moved the data. Data that is really gone fails the read with an I/O error ([ADR 0011](ADR/0011-garbage-collection.md)).
+- **Block cache.** Segments are cached in blocks of 1 MiB, in memory (`--cache-memory`, 256 MiB) and, for what falls out of memory, on the local disk (`--cache-disk`, 1 GiB). Segments never change, so nothing is invalidated. The disk tier is emptied at every start and checks what it reads ([ADR 0007](ADR/0007-m5-data-path.md)).
+- **Read-ahead.** The server follows the furthest read of a file. A read near it counts as sequential, and the next window (`--read-ahead`, 32 MiB) is fetched in the background, several blocks per request. Read-ahead is a hint: its errors are left to the read that needs the data ([ADR 0026](ADR/0026-read-path-and-flush-cost.md)).
+
+### Backpressure and failures
+
+- The write buffer is bounded by `--buffer-limit` (256 MiB), in memory. Above all of it an unstable write is answered with `NFS4ERR_DELAY`, and the client tries again. Nothing spills to the local disk.
+- An upload or a download of a segment that fails is answered with `NFS4ERR_DELAY`, after the retries of the S3 client. A missing segment or a wrong checksum is `NFS4ERR_IO`.
+- Connections to S3 are bounded (`--s3-max-connections`, 128); requests beyond wait. Nothing holds a connection while it waits for another ([ADR 0025](ADR/0025-restore-requests.md)).
+
+## Acknowledging before S3 has it
+
+`--async` gives up part of the default promise for speed ([ADR 0024](ADR/0024-async.md)).
+
+| | `none` (default) | `namespace` | `all` |
 | --- | --- | --- | --- |
-| `<fs-id>/meta/` | メタデータストアのデータ（SlateDBならWAL、SST、マニフェスト。LitestreamならスナップショットとLTXファイル） | メタデータストアの実装 | 実装が管理する。フェンシングは、SlateDBならエポック、Litestreamなら条件付き書き込みのラッパー |
-| `<fs-id>/seg/<shard>/<segment-id>` | データセグメント | データパス | 不変。GCで削除のみ |
-| `<fs-id>/fsconfig` | fsid、server owner、server scope、HMAC鍵の参照先、作成日時 | 初期化コマンド | 作成時に1回だけ書く（`If-None-Match`） |
+| Create, remove, rename, link, set attributes | in S3 when answered | in S3 within `--async-interval` | in S3 within `--async-interval` |
+| Synchronous writes and `COMMIT` | in S3 when answered | in S3 when answered, with every change made before | in S3 within `--flush-interval` |
+| Unstable writes | in S3 within `--flush-interval` | the same | the same |
 
-### セグメント
+- After a crash the file system is as it was at some earlier moment: changes are lost from one of them on, never one in the middle. Consistency does not depend on the mode.
+- A server that is stopped uploads everything first.
+- Unchanged in every mode: data is uploaded before the metadata that refers to it; inode numbers are reserved with a commit that waits; the records of clients and of repeated requests are committed as in the default mode; the garbage collection waits until what it read is in S3.
+- A client that holds a file open across a crash that took the file back gets `ESTALE`.
 
-- **ID**: 時刻順に並ぶ128ビットのID。shardはIDのハッシュから256通りに振り分け、特定のプレフィックスに負荷が集中しないようにする。
-- **サイズ**: 目標は32MiB（初期値。計測して調整する）。大きいものはマルチパートアップロードで送る。
-- **形式**: ヘッダー（マジック、版、fs-id、segment-id）、レコードの並び（inode、ファイル内オフセット、長さ、チェックサム、データ）、末尾のレコード索引。読み込みはレコード単位のレンジGETで行う。
-- **圧縮と暗号化**: 形式に版を持たせ、後から追加できるようにしておく。初期版では入れない。
+## NFSv4.1
 
-### バケットの設定
+The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](ADR/0004-m2-nfs41-protocol.md)). The XDR code is written by hand, with a limit on every variable-length item, and the decoders are fuzzed.
 
-- 中断されたマルチパートアップロードは、ライフサイクルルールで1日後に破棄する。
-- バージョニングは無効にする。メタデータストアとセグメントはどちらも自前で世代を管理するので不要で、有効だと削除しても容量が残る。
-- HMAC鍵そのものはSecrets Managerなどに置き、`fsconfig` には参照先だけを書く。
+### Transport
 
-## メタデータ設計
+- ONC RPC version 2 over TCP with record marking; program 100003, version 4, procedures `NULL` and `COMPOUND`.
+- `AUTH_SYS` and `AUTH_NONE`. Users are the numeric UID and GID the client sends, so access to the port must be restricted.
+- Requests of a connection run in parallel, up to the number of slots of a session.
+- `READ` and `WRITE` are up to 1 MiB.
 
-メタデータは、順序付きKVストアの薄いインターフェースの裏に置き、SlateDBとSQLite（＋Litestream）のどちらでも実装できるようにする。どちらを採用するかは試作で決める。キーはパスではなくinode番号を軸にし、1回のNFS操作によるメタデータの変更は、必ず1回のコミットにまとめる。
+### COMPOUND and sessions
 
-### インターフェース
+- Minor versions other than 1 get `NFS4ERR_MINOR_VERS_MISMATCH`. An operation that is not implemented ends the request with `NFS4ERR_NOTSUPP`.
+- `SEQUENCE` comes first, except for the operations that set up clients and sessions.
+- A session has 64 slots. A slot keeps its last reply, and a retransmission gets it back without anything being run. The negotiated sizes of requests and replies are enforced.
+- No state protection (`SP4_NONE`). The backchannel is accepted and never used.
+- Client IDs, session IDs and stateids contain the start time of the server, so those of an earlier instance are recognized as stale.
+- The server owner and scope are derived from the ID of the file system: every instance that serves it is the same server to its clients.
+- There is no pseudo file system. `PUTROOTFH` gives the root of the file system.
 
-| 操作 | 約束 |
+### Operations
+
+| Group | Operations |
 | --- | --- |
-| `Get(key)` | コミット済みの値を返す |
-| `MultiGet(keys)` | 複数のキーをまとめて取得する。実装によっては1キーずつより大幅に速い |
-| `Scan(prefix, 開始キー, 件数)` | バイト列の辞書順で返す。スキャン中の書き込みに対して、一貫した見え方は保証しない |
-| `Commit(batch)` | 任意のキーにまたがってアトミック。S3に永続化されるまで返らない。グループコミットは実装側の責任 |
-| `Close()` | 未完了のコミットを済ませて閉じる |
+| Clients and sessions | `EXCHANGE_ID`, `CREATE_SESSION`, `SEQUENCE`, `DESTROY_SESSION`, `DESTROY_CLIENTID`, `BIND_CONN_TO_SESSION`, `RECLAIM_COMPLETE` |
+| File handles and lookup | `PUTROOTFH`, `PUTFH`, `GETFH`, `SAVEFH`, `RESTOREFH`, `LOOKUP`, `LOOKUPP`, `GETATTR`, `ACCESS`, `SECINFO`, `SECINFO_NO_NAME`, `VERIFY`, `NVERIFY` |
+| Namespace | `CREATE`, `REMOVE`, `RENAME`, `LINK`, `READDIR`, `READLINK`, `SETATTR` |
+| Files | `OPEN`, `OPEN_DOWNGRADE`, `CLOSE`, `READ`, `WRITE`, `COMMIT` |
+| State | `TEST_STATEID`, `FREE_STATEID` |
+| Locks | `LOCK`, `LOCKT`, `LOCKU` |
 
-- フェンスされたことを検知したら、どの実装も共通のエラー `ErrFenced` を返す。呼び出し側は受け取ったら即座にプロセスを終了する。
-- 実装固有の機能（衝突検出付きのトランザクション、merge operator、TTL、スナップショットやチェックポイント）は使わない。両方の実装で同じ意味論を保つためで、SQLiteでもSQLのインデックスやJOINは使わない。
-- VFS層は1回の操作の中で `Get` を何度も順番に呼ばない。`MultiGet` を使い、inodeとディレクトリエントリはVFS層のメモリにキャッシュする。`Get` の遅さは実装によって大きく違うため（SlateDBはキャッシュに外れるとS3を読みに行く）。
+### Attributes
 
-### 永続化前の変更を他のクライアントに見せない
+- The mandatory attributes, and the recommended ones a client needs for POSIX semantics and to describe the file system. Attributes that are not supported are left out of a reply.
+- File handles are persistent.
+- `owner` and `owner_group` are numeric strings in both directions.
+- Settable: size, mode, owner, group, access time and modification time.
+- Operations that change a directory return its change attribute before and after, atomically, so that a client keeps its cache of the directory across its own changes.
+- The space and the number of files that are reported as free are fixed values. S3 has no limit.
 
-実装によって、永続化前の変更が他から見えるかどうかが違う。SQLiteはローカルでコミットした時点で見え、SlateDBは読み取りの設定による。この差はVFS層で吸収する。
+### A request that is sent again after a restart
 
-- 初期版: 変更するinode（親ディレクトリを含む）のロックを、`Commit` が返るまで手放さない。
-- この方式では、同じディレクトリへのファイル作成がPUTの遅延ごとに直列化され、グループコミットが効かない。計測で問題になったら、次の方式に移る。コミットに連番を振り、各リクエストは「読んだ値のうち、まだ永続化されていない最大の連番」を記録する。応答はその連番が永続化されるまで遅らせる。
+A session does not outlive the server, and with it the reply cache is lost. For `REMOVE`, `RENAME`, `LINK` and `CREATE` the result is stored in the commit of the change, under the session, slot and position of the request, with a digest of the request ([ADR 0018](ADR/0018-repeated-requests.md)).
 
-### キーの種類
+- The next instance answers a retransmission that matches a stored result with that result, and changes nothing. Every other request for a session it does not know gets `NFS4ERR_BADSESSION`.
+- Only an operation that changed something leaves a result. One that failed may run again.
+- The results end with their session, and those of earlier instances two lease times after a start.
+- The verifier of an exclusive create is stored in the inode, so a repeated create finds its file after any restart ([ADR 0013](ADR/0013-long-running-test.md)).
+- A server that is stopped answers the requests in progress first ([ADR 0016](ADR/0016-stopping-the-server.md)).
 
-| キー | 値 | 主な用途 |
+This is modelled in `tla/Replay.tla`.
+
+## Client state
+
+Opens, locks and sessions are in memory. Only the names of the clients that may reclaim are stored. What a restart loses, the clients take back during the grace period.
+
+### Clients and leases
+
+- A client is its owner ID. The same owner with another verifier is a client that restarted, and its old state is discarded.
+- The lease is `--lease-time` (90 s), renewed by every `SEQUENCE`. A client whose lease ran out loses its sessions, opens and locks at once; the server is not courteous. A client with a request in progress is not expired ([ADR 0005](ADR/0005-m3-open-state-and-leases.md)).
+- A client must send `RECLAIM_COMPLETE` before it is given a new open.
+
+### Opens
+
+- Claims: by name, by file handle, and the reclaim of an open from before a restart. Create modes: unchecked, guarded and exclusive.
+- Share reservations are enforced, also for I/O with the special stateids.
+- `READ`, `WRITE` and a `SETATTR` of the size check the stateid and the share reservations.
+- No delegation is ever granted.
+
+### Byte-range locks
+
+- A lock state belongs to one lock-owner on one file and holds a list of ranges. Locking and unlocking split, merge, upgrade and downgrade as POSIX has it ([ADR 0006](ADR/0006-m4-locks-grace-and-reclaim.md)).
+- Only locks of other lock-owners conflict.
+- Locks are advisory: `READ` and `WRITE` do not look at them.
+- The blocking kinds are answered like the others. The client gets `NFS4ERR_DENIED` and polls.
+
+### The grace period
+
+- A server that starts and finds records of clients is in its grace period for the lease time. It serves reclaims, and answers other opens and locks with `NFS4ERR_GRACE`.
+- A reclaim by a client without a record gets `NFS4ERR_NO_GRACE`.
+- The period ends early when every recorded client has sent `RECLAIM_COMPLETE`. Each reclaim extends it a little, up to twice the lease time.
+- A reclaim is not compared with what the client held: only the name is stored.
+
+### The records of clients
+
+A record stands for "this client may hold something that nobody else was given since" ([ADR 0028](ADR/0028-client-records.md)). Two rules follow, and both are modelled in `tla/Clients.tla`:
+
+- **A client is recorded when it can hold something**: when it has reclaimed an open or a lock, or has sent `RECLAIM_COMPLETE`. Not when it makes its session.
+- **No request that touches the state of clients is answered while a record is to be deleted.** A record is deleted when the lease of its client runs out, when the client is destroyed, and at the end of a grace period for a client that did not come back. Until that deletion is in S3, nobody hears that it was given what the client held.
+
+### Files removed while open
+
+When the last name of an open file is removed, the inode stays with no links, and the same commit marks it. The file is read and written as before. The last close deletes the inode, its extents and the mark in one commit. Marked files that are left after a restart are deleted at the end of the grace period, when clients have had their chance to reclaim their opens ([ADR 0005](ADR/0005-m3-open-state-and-leases.md), [ADR 0006](ADR/0006-m4-locks-grace-and-reclaim.md)).
+
+## VFS
+
+### File handles
+
+A file handle holds a version, the ID of the file system, the inode number, the generation of the inode, and a truncated HMAC-SHA256 over them: 37 bytes. A handle with a wrong MAC is `NFS4ERR_BADHANDLE`; one of a file that is gone is `NFS4ERR_STALE` in the operation that uses it. The key is created by `init` and stored in the metadata; it never changes.
+
+### Semantics
+
+- Regular files, directories, symbolic links, FIFOs, sockets and device files. Hard links, but not to directories.
+- A rename replaces an existing target of a fitting type, within a directory and across directories. A directory cannot be moved below itself.
+- Names are up to 255 bytes.
+- Permissions are checked against the mode bits with the credentials of the request, after root squash: UID 0 and GID 0 become 65534 unless `--no-root-squash` is given.
+- The owner of a file may always read and write it, because NFS clients check permissions at open. Sticky directories, set-group-ID directories, and the rules for changing owner, group, mode and times follow Linux. A write by anyone but root clears the set-ID bits ([ADR 0003](ADR/0003-m1-vfs.md)).
+
+### Locking inside the server
+
+- An operation takes the locks of all inodes it changes, in one total order, and holds them until its commit is in S3. So no other operation acts on a change that a crash can take back. The cost is that changes to one directory go one upload after the other.
+- A rename across directories first takes one lock for the whole file system, which keeps the check against loops and the change of parents apart.
+- Background work that moves data (repacking, merging, the move of inline data) reads without a lock, uploads its copy, and commits under the lock of the file only where the file still holds exactly what it read.
+
+## Garbage collection
+
+Segments are immutable, so overwrites, truncations and removals leave bytes in them that nothing refers to. The server reclaims them in the background, every `--gc-interval` (10 min). The design is in [ADR 0011](ADR/0011-garbage-collection.md), and modelled in `tla/Gc.tla`.
+
+### How it decides
+
+- **It counts the references itself.** Every run scans all extents and sums, per segment, the bytes they refer to. The count can be too high while the file system changes, never too low, and a count that is too high only delays a deletion.
+- **It does not judge a segment that is not settled.** A segment is uploaded before the metadata refers to it, and the flushes that share it commit one by one. The server knows which flushes are under way, and a run leaves alone every segment that one of them can still refer to. It asks for them after it read the records of the segments ([ADR 0020](ADR/0020-more-models.md)).
+- **It waits until what it read is in S3 before it deletes an object.** What makes a segment garbage may be a removal that is applied and still on its way; a crash would bring the file back ([ADR 0027](ADR/0027-gc-waits-for-what-it-read.md)).
+- **It deletes the object first and the records of the segment after.** A stop in between leaves records without an object, which the next run removes.
+
+### What it does
+
+| | When | Default |
 | --- | --- | --- |
-| `I/<ino>` | 種別、mode、uid、gid、size、nlink、atime・mtime・ctime、change、generation、rdev、symlinkのリンク先、ディレクトリなら親のino | GETATTR、権限チェック |
-| `D/<親ino>/<名前ハッシュ64>/<名前>` | 子のino、種別 | LOOKUP、READDIR |
-| `E/<ino>/<ファイル内オフセット>` | 長さ、セグメントID、セグメント内オフセット、チェックサム。小さいデータは値に直接入れる（インライン） | READ |
-| `S/<segment-id>` | 生存バイト数、総バイト数、作成時刻 | セグメントのGC |
-| `C/<名前>` | inode採番などのカウンタ | 採番 |
-| `L/<clientid>` | クライアントのowner ID、最終確認時刻 | 再起動後のreclaimの判定 |
-| `O/<ino>` | open中にunlinkされた印 | open中unlinkの後始末、起動時の回収 |
+| Delete a segment that nothing refers to | It has been seen so for the grace time. The grace time is for reads that found their extents before | `--gc-grace` 1 h |
+| Delete an object that the metadata does not know | No flush under way can refer to it, and it is older than the stray age. The age guards against the upload of a server that was taken over and has not noticed | `--gc-stray-age` 24 h |
+| Repack a sparse segment | Less than the threshold of it is in use: what is in use is copied into a new segment, and the old one loses its references | `--repack-threshold` 0.5 |
+| Merge small segments | Segments with less than this in use are copied together into segments of the usual size, so that files written one by one do not take a request each to read ([ADR 0029](ADR/0029-merge-small-segments.md)) | `--gc-merge-below` 1 MiB |
 
-### 実装ごとの対応
+- Repacking and merging change no time and no change attribute. Clients cannot see them.
+- A run copies at most 1 GiB.
+- When a segment was first seen without references is kept in memory. After a restart the grace time starts again, which is safe because a restart leaves no reads behind.
+- The compaction of the metadata replica is Litestream's.
 
-| 観点 | SlateDB | SQLite＋Litestream |
+## Start, stop and failures
+
+### Start
+
+1. Become the writer of the metadata, as described above. Without a standby this restores the whole database.
+2. Read the identity of the file system, the records of clients, and the stored results of requests. Make a new write verifier.
+3. If there are records of clients, begin the grace period.
+4. Listen for NFS.
+5. At the end of the grace period, delete the records of clients that did not come back, and the files that were removed while open and were not reclaimed.
+6. In the background: cut the chain of the replica, flush, collect garbage.
+
+### Stop
+
+On `SIGTERM` or `SIGINT` the server reads no more requests, finishes those in progress and answers them, for up to `--shutdown-timeout` (10 s), and closes the connections ([ADR 0016](ADR/0016-stopping-the-server.md)). Then it uploads the buffered writes and everything that was acknowledged early, and closes the metadata store.
+
+### Failures
+
+| Event | Lost | What happens |
 | --- | --- | --- |
-| 格納の形 | KVそのまま | `kv(key BLOB PRIMARY KEY, value BLOB) WITHOUT ROWID` の1テーブル |
-| 辞書順スキャン | ネイティブ | BLOBの比較（memcmp順）で同じ順序になる |
-| `Commit` | WriteBatchを、永続化を待つ書き込みで行う | トランザクションをコミットした後、コミット担当のgoroutineが `DB.SyncAndWait` でS3への到達を待つ |
-| グループコミットの単位 | SlateDBがWALをフラッシュする間隔（設定値） | 1回の `SyncAndWait`（その間のコミットが1つのLTXファイルになる） |
-| フェンシング | 組み込み（エポック） | L0のLTXファイルの書き込みに `If-None-Match` を付ける `ReplicaClient` のラッパーを自作し、412を `ErrFenced` にする |
-| 新しいマシンでの起動 | すぐ（必要なSSTだけを読む） | DB全体をS3から復元してから |
-| S3クライアント | Rust側の `object_store`（Go側と二重になる） | Go側のみ |
-| ローカルディスク | キャッシュのみ | SQLiteファイルとLTXの一時置き場（S3から作り直せる） |
-| cgo | 必要（UniFFIのバインディング） | SQLiteドライバーの選択による（要確認） |
+| The process is killed or crashes | Unstable writes that no `COMMIT` covered; opens and locks in memory | The write verifier changes and clients send their writes again. Opens and locks are reclaimed in the grace period. Repeated requests are answered from stored results |
+| The machine is lost | The same; the local disk held only copies | Start on another machine and point the clients' address to it |
+| S3 fails for a moment | Nothing | The S3 client retries; what still fails is retried by the commit, or answered with `NFS4ERR_DELAY` |
+| S3 is away for long | Nothing | Changes of metadata wait, and with them whatever needs their locks. Writes fill the buffer and are then told to wait. `/healthz` reports it |
+| A second server starts | Nothing | It takes over. The first one fails at its next upload, or at its next look at the head, and exits |
+| A stop between the upload of a segment and its commit | Nothing | The segment, or the part of it that was not committed, is garbage |
+| A stop between the claim and the publication of the head | Nothing | The head points to the replica as it was |
 
-SQLite＋Litestreamの場合は、Litestreamの自動同期（`Replica.MonitorEnabled`、`DB.MonitorInterval`）を止め、同期はコミット担当のgoroutineだけが行う。SQLiteへの書き込みも1本の接続に限る。
+## Standby
 
-### エンコード
+A start restores the whole metadata database, which takes as long as the database is large. A server started with `--standby` does that in advance ([ADR 0031](ADR/0031-standby.md)).
 
-- 整数はビッグエンディアンの固定長にし、キーの辞書順と数値順を一致させる。
-- 値には版番号付きのバイナリ形式を使い、将来フィールドを足せるようにする。
+- A standby keeps a copy of the database and does nothing else. It restores from the replica that the head names, and applies what the writer adds, every `--standby-interval` (5 s). It writes nothing to S3 and does not listen for NFS.
+- **It takes over only when told to**, by `SIGUSR1` or `POST /promote`. It does not watch the serving server and does not move the address that clients mount. What decides that is outside of nfs4s3.
+- Taking over is the start of any server, with what is left to apply in place of the restore. The copy is brought up to the end only after the seal: what the writer acknowledged before the seal is then in the listing, and nothing can be added.
+- A standby keeps its copy across a takeover by another process when the new replica directory continues the one it followed and its copy is not beyond the end of that link ([ADR 0032](ADR/0032-chain-of-generations.md)). In every other case, and whenever anything about the copy is not as expected, it restores as a server without a copy does.
+- A takeover by a standby that is up to date does not grow with the database. The clients then go through the grace period as after any restart.
+- A standby needs a local directory of its own with room for the database.
 
-### 採番
+## Local disk
 
-- root ディレクトリのinoは1に固定する。
-- inoは `C/next_ino` から1024個ずつまとめて予約し、採番のたびにコミットが走らないようにする。クラッシュで生じる欠番は許容する。
+The local directory (`--dir`) holds only what can be lost at the cost of speed. Its content is replaced at every start.
 
-### ディレクトリエントリとREADDIRのcookie
-
-- エントリは名前の64ビットハッシュの順に並べる。READDIRのcookieにはそのハッシュ値を使うので、エントリが増減しても続きから正しく読める。
-- cookieの0〜2はNFSv4で予約されているので、ハッシュ値は3以上に写像する。ハッシュが衝突したエントリは同じグループ内で名前順に並べる。
-
-### エクステントとインライン
-
-- 上書きされた範囲は、新しいエクステントで古いものを置き換える。重なった既存のエクステントは分割し、使われなくなったバイト数を `S/` から差し引く。
-- 閾値（初期値4KiB）以下のデータは、エクステントの値に直接入れる。メタデータストアの中で何度も書き直される（SlateDBのコンパクション、SQLiteのページ更新とLTX）ので、閾値は小さく保つ。
-
-### atime
-
-初期版では更新しない（noatime相当）。読み込みのたびにメタデータのコミットが走るのを避けるため。
-
-## データパス
-
-UNSTABLEのWRITEはメモリで受けてすぐ応答し、S3への永続化を待つのはCOMMIT、同期WRITE、メタデータの変更だけにする。永続化の順番は必ず「セグメントのアップロード → メタデータのコミット」とする。
-
-### 応答の条件
-
-| 操作 | 応答してよい時点 |
+| Content | When it is lost |
 | --- | --- |
-| WRITE（UNSTABLE） | メモリの書き込みバッファに入れた時点 |
-| WRITE（FILE\_SYNC、DATA\_SYNC） | そのデータのセグメントとエクステントがS3に永続化された時点 |
-| COMMIT | そのファイルの未永続データがすべて永続化された時点 |
-| メタデータの変更（CREATE、REMOVE、RENAME、SETATTR、LINKなど） | WriteBatchがS3に永続化された時点 |
+| The working copy of the metadata database | The next start restores it, as every start does |
+| The disk tier of the block cache | Reads go to S3 until it is filled again |
+| Temporary files of a restore | Nothing |
 
-write verifierは起動のたびに乱数8バイトで作り直す。これで再起動の前後でverifierが変わり、クライアントは未COMMITのデータを再送する。
+What must not be local is in the metadata: the key of the file handles, the identity that the server owner and scope are derived from, the records of clients, the inode counter. Which process is the writer is in the head.
 
-### 書き込みの流れ
+## Operations
 
-1. WRITEを受けたら、inodeごとのダーティ範囲としてバッファに入れる。同じ範囲への上書きはバッファ内で合成する。
-2. 次のどれかでフラッシュする：COMMIT、同期WRITE、バッファ量が閾値を超えたとき、データが一定時間（初期値5秒）たまったとき。
-3. フラッシュの対象を1つ以上のセグメントに詰める。インライン閾値以下の小さな範囲は、セグメントに入れずエクステントの値に入れる。
-4. セグメントをS3にPUTする。大きいものはマルチパートで並列に送る。
-5. アップロードが成功したら、エクステント、size、mtime、change、`S/` の生存バイト数を1回のCommitでコミットし、永続化を待つ。
-6. 待っていたCOMMITや同期WRITEに応答する。
+### Configuration
 
-### グループコミット
+Every setting is a flag with an environment variable. There is no configuration file ([ADR 0012](ADR/0012-metrics-and-health.md)). Credentials come from the usual AWS configuration. The flags are listed in the [README](../README.md) and by `nfs4s3 --help`; those that shape the design:
 
-メタデータのグループコミットは、メタデータストアの実装が行う。まとめる単位は、SlateDBならWALをフラッシュする間隔、SQLite＋Litestreamなら1回の `SyncAndWait` になる。データパスは、その間に届いたフラッシュを1つのセグメントにまとめてから `Commit` を呼ぶ。窓の長さは、遅延とリクエスト料金のつまみとして設定できるようにする。
-
-### 読み込みの流れ
-
-1. 書き込みバッファにある範囲は、バッファの内容を返す（自分が書いた内容を読めるようにする）。
-2. 残りの範囲は `E/<ino>/` を範囲スキャンしてエクステントを得る。
-3. セグメントはキャッシュ経由でレンジGETする。エクステントのない範囲（穴）はゼロで埋める。
-
-セグメントは書き換えないので、キャッシュの無効化は不要。順次読みを検出したら、次の範囲を先読みする。
-
-### キャッシュ
-
-- メモリのLRUブロックキャッシュ（キーはセグメントIDとブロック番号、ブロックは1MiB）
-- ローカルディスクのキャッシュ（同じキーで、メモリから溢れた分を置く）
-
-### バックプレッシャー
-
-バッファには上限を設ける（メモリ、溢れた分はローカルディスクへスピル）。上限の高水位を超えたら、新しいWRITEに `NFS4ERR_DELAY` を返し、フラッシュを優先する。スピルしたデータもUNSTABLE扱いなので、ディスクが失われても仕様の範囲内で済む。
-
-### truncate
-
-SETATTRでサイズを縮めたら、範囲外のエクステントを削除または短縮し、バッファの該当範囲も捨てる。データ本体には触らず、GCに任せる。
-
-## NFSv4.1プロトコル層
-
-NFSv4.1（RFC 8881）を自作する。Goには成熟したNFSv4サーバーのライブラリがないため、RPCとXDRから実装する。対応するマイナーバージョンは1だけで、0と2には `NFS4ERR_MINOR_VERS_MISMATCH` を返してクライアントを4.1に落とす。
-
-### 通信とRPC
-
-- TCPの2049番で待ち受ける。レコードマーキングを解釈し、接続ごとに読み取り用のgoroutineを1本置く。
-- 受けたリクエストはワーカーに渡して並列に処理し、応答は接続ごとに直列化して書き出す。
-- RPCのプログラム番号100003、バージョン4で、NULLとCOMPOUNDの2つの手続きを受ける。
-- 認証はAUTH\_SYS（uid、gid、補助gid）とAUTH\_NONEを受け、それ以外には認証エラーを返す。
-- maxread・maxwriteは1MiBで公開する（初期値）。
-
-### XDR
-
-RFC 8881とRFC 7862の `.x` 定義からGoのコードを生成する仕組みを用意する（自作のジェネレーターか手書きかはM2の開始時に決める）。デコーダーはfuzzテストの対象にする。
-
-### COMPOUNDの実行
-
-- current filehandleとsaved filehandleを持ち、オペレーションを順に実行する。最初にエラーになったところで打ち切り、そこまでの結果を返す。
-- 先頭は `SEQUENCE` でなければならない。例外は、単独で送られる `EXCHANGE_ID`、`CREATE_SESSION`、`DESTROY_SESSION`、`BIND_CONN_TO_SESSION`、`DESTROY_CLIENTID`。
-
-### セッション
-
-- `CREATE_SESSION` でforeチャネルの上限（最大リクエスト長、最大応答長、最大オペレーション数、スロット数）を取り決める。スロット数は64（初期値）。
-- `SEQUENCE` は、スロットごとのsequenceidを確かめる。再送を検出したら、リプライキャッシュから前回の応答をそのまま返す（exactly-once）。
-- delegationを出さないので、バックチャネルは取り決めには応じるが使わない。
-
-### 対応するオペレーション
-
-| 区分 | オペレーション | 実装する段階 |
+| Setting | Default | |
 | --- | --- | --- |
-| セッションとクライアント | EXCHANGE\_ID、CREATE\_SESSION、SEQUENCE、DESTROY\_SESSION、DESTROY\_CLIENTID、BIND\_CONN\_TO\_SESSION、RECLAIM\_COMPLETE | M2 |
-| ファイルハンドルと参照 | PUTROOTFH、PUTFH、GETFH、SAVEFH、RESTOREFH、LOOKUP、LOOKUPP、GETATTR、ACCESS、SECINFO\_NO\_NAME | M2 |
-| 名前空間 | CREATE、REMOVE、RENAME、LINK、READDIR、READLINK、SETATTR | M2 |
-| 読み書き | OPEN、CLOSE、READ、WRITE、COMMIT | M2（状態はM3で本実装） |
-| 状態 | OPEN\_DOWNGRADE、TEST\_STATEID、FREE\_STATEID | M3 |
-| ロック | LOCK、LOCKT、LOCKU | M4 |
-| 対応しない | delegation関連、pNFS関連、名前付き属性 | `NFS4ERR_NOTSUPP` |
+| `--bucket`, `--fs-id` | required | The bucket, and the key prefix of the file system in it |
+| `--endpoint`, `--path-style` | | An S3-compatible server |
+| `--lease-time` | 90 s | The lease of clients, and the length of the grace period |
+| `--async` | `none` | Which changes are acknowledged before they are in S3 |
+| `--flush-interval` | 5 s | How long unstable writes may stay in memory |
+| `--commit-pipeline`, `--group-commit-window` | 1, 0 | Latency of commits against requests to S3 |
+| `--segment-size` | 32 MiB | Size at which a segment is closed |
+| `--inline-threshold`, `--inline-limit` | 4 KiB, 1 MiB | What is stored with the metadata, and for how long |
+| `--buffer-limit`, `--cache-memory`, `--cache-disk` | 256 MiB, 256 MiB, 1 GiB | Memory and disk for data |
+| `--gc-interval`, `--gc-grace`, `--gc-stray-age` | 10 min, 1 h, 24 h | The garbage collection |
+| `--standby` | off | Follow and wait instead of serving |
 
-### 属性
+The inline threshold decides the size of the metadata database, and with it the time of a start; see [sizing.md](sizing.md).
 
-- 必須の属性（supported\_attrs、type、fh\_expire\_type、change、size、link\_support、symlink\_support、named\_attr、fsid、unique\_handles、lease\_time、rdattr\_error、filehandle、suppattr\_exclcreat）は全部返す。
-- 推奨の属性は、fileid、mode、numlinks、owner、owner\_group、space\_used、time\_access、time\_modify、time\_metadata、mounted\_on\_fileid、maxread、maxwrite、maxfilesize、maxname、files\_avail、space\_availを返す。
-- fh\_expire\_typeは `FH4_PERSISTENT` とする（ハンドルは失効しない）。
-- ownerとowner\_groupは数値の文字列（"1000"）で返し、受け取るときも数値の文字列を受け付ける。
-- changeは、内容か属性が変わるたびに必ず増える64ビットのカウンタにする。Linuxクライアントのキャッシュの整合性はこれに依存する。
+### Commands
 
-### エクスポート
-
-疑似ファイルシステムは作らず、`PUTROOTFH` でファイルシステムのrootのハンドルを返す。
-
-## 状態管理とロック
-
-open・ロック・セッションの状態はメモリだけに持ち、永続化するのは「再起動後にreclaimしてよいクライアントの一覧」だけにする。再起動で消えた状態は、grace periodの間にクライアントが取り戻す。
-
-### クライアントとリース
-
-- `EXCHANGE_ID` で、クライアントのowner IDとverifierからclientidを割り当てる。同じowner IDで別のverifierが来たら、クライアントが再起動したとみなして古い状態を捨てる。
-- `CREATE_SESSION` でクライアントが確定したら、`L/<clientid>` を永続化する。
-- リース時間は90秒（初期値）。`SEQUENCE` が届くたびに更新する。
-- リースが切れたクライアントは、open・ロックを破棄し、`L/` のレコードも消す。
-
-### stateid
-
-- stateidは「seqid（32ビット）＋other（12バイト）」。otherにはサーバー内の表の位置と世代を入れ、偽造や使い回しを検出できるようにする。
-- open-owner、open stateid、lock-owner、lock stateidを管理する。状態が変わるたびにseqidを1つ増やす。
-
-### OPEN
-
-- 対応するclaimの種類は、`CLAIM_NULL`（名前で開く）、`CLAIM_FH`、`CLAIM_PREVIOUS`（reclaim）。delegation関連のclaimには対応しない。
-- 作成の方式は、UNCHECKED、GUARDED、EXCLUSIVE4\_1に対応する。
-- 共有予約（share\_access、share\_deny）を、ファイルごとの既存のopenと照合する。
-- READとWRITEでは、stateidが有効かどうかと共有予約だけを確認する。バイトレンジロックは強制しない（advisory）。
-
-### バイトレンジロック
-
-- inodeごとに、ロックの範囲をオフセット順のリストで持つ。
-- 種類は読み取りロックと書き込みロック。`READW_LT` と `WRITEW_LT` も同じに扱い、競合したら `NFS4ERR_DENIED` を返してクライアントにポーリングさせる。
-- 衝突判定はlock-ownerが異なる場合だけ行う。同じlock-ownerのロック同士は、POSIXと同じく範囲の分割・結合とアップグレード・ダウングレードで処理する。
-- 長さが `NFS4_UINT64_MAX` なら、ファイル末尾までを表す。
-- `LOCKT` は、競合するロックの範囲と持ち主を返す。
-
-### grace period
-
-1. 起動時に `L/` のレコードが1件でもあれば、grace periodに入る。長さはリース時間と同じ90秒。
-2. grace period中は、reclaim（`CLAIM_PREVIOUS` のOPENとreclaimのLOCK）だけを受け付ける。それ以外のOPENとLOCKには `NFS4ERR_GRACE` を返す。
-3. `L/` に記録のないクライアントからのreclaimには、`NFS4ERR_NO_GRACE` を返す。
-4. 記録されたクライアントが全員 `RECLAIM_COMPLETE` を送ってきたら、時間を待たずにgrace periodを終える。
-5. 終わった時点で戻ってこなかったクライアントの `L/` を消す。
-
-### open中にunlinkされたファイル
-
-open stateidが残っているファイルをREMOVEしたら、ディレクトリエントリだけを消してnlinkを0にし、`O/<ino>` を書く。最後のCLOSE（またはリース切れによる破棄）で、inodeとエクステントを削除し、`S/` の生存バイト数を減らす。起動時に残っている `O/` は、grace periodの終了後に回収する。
-
-## VFS層
-
-VFS層はNFSから独立したPOSIXファイルシステムとして作り、NFS層からはこの層のAPIだけを呼ぶ。こうしておけば、意味論のテストをNFSなしのGoのテストで書ける。
-
-### ファイルハンドル
-
-| フィールド | 長さ | 内容 |
-| --- | --- | --- |
-| 版 | 1バイト | ハンドル形式の版 |
-| fsid | 8バイト | ファイルシステムID |
-| ino | 8バイト | inode番号 |
-| generation | 4バイト | inodeの世代 |
-| MAC | 16バイト | 上記に対するHMAC-SHA256の先頭16バイト |
-
-- 合計37バイトで、NFSv4の上限128バイトに収まる。
-- MACが合わなければ `NFS4ERR_BADHANDLE`、inodeが存在しないかgenerationが違えば `NFS4ERR_STALE` を返す。
-
-### POSIXの意味論
-
-- **CREATE**: ディレクトリ、シンボリックリンク、FIFO、ソケット、デバイスファイルを作る。通常のファイルはOPENで作る。
-- **LINK**: ディレクトリへのハードリンクは拒否する。
-- **REMOVE**: 空でないディレクトリには `NFS4ERR_NOTEMPTY` を返す。
-- **RENAME**: 同じディレクトリ内と、ディレクトリをまたぐ場合の両方に対応する。移動先に同名があれば、種類が合う場合だけ上書きする。ディレクトリを自分の配下に移す操作は、親をたどってループを検出し `NFS4ERR_INVAL` を返す。
-- **SETATTR**: mode、uid、gid、size、時刻を変更する。chownはrootだけに許可し、書き込みやchownの際にはsetuidとsetgidのビットを落とす。
-- **ACCESS**: AUTH\_SYSの資格情報とモードビットから判定する。
-- **sticky bit**: sticky bitの付いたディレクトリでは、削除とrenameをファイルの所有者、ディレクトリの所有者、rootだけに許可する。
-- **setgidディレクトリ**: 配下に作ったファイルとディレクトリは、親のgidを引き継ぐ。
-- **名前**: 1要素255バイトまで。`.` と `..`、`/` やNULを含む名前は拒否する。
-
-### root squash
-
-設定で有効にでき、uid 0とgid 0をそれぞれ65534に置き換える。初期値は有効とする。
-
-### change属性
-
-inodeごとに64ビットのカウンタを持ち、内容か属性が変わるたびに増やす。ディレクトリは、エントリが増減したときにも増やす。
-
-### 排他制御
-
-- inodeごとにRWMutexを持つ（ino番号でストライプした固定数のロック）。
-- 2つのinodeにまたがる操作（RENAME、LINK）は、ino番号の小さい順にロックを取る。
-- ディレクトリをまたぐRENAMEは、ファイルシステム全体で1つのrename用ロックを先に取る。ループの検出と、親の付け替えが同時に起きないようにするため（Linuxカーネルと同じ方式）。
-
-### statfs相当の値
-
-S3には容量の上限がないので、space\_availとfiles\_availは設定した固定値を返す。
-
-## 起動・障害・復旧
-
-永続化された状態はすべてS3にあるので、どのマシンで起動しても同じ状態に復旧できる。二重起動しても、メタデータストアのフェンシングで古いプロセスのコミットは失敗する。
-
-### 起動の手順
-
-1. 設定を読み、`fsconfig` とHMAC鍵を取得する。
-2. メタデータストアを開く。SlateDBなら、ここでエポックが上がって古い書き込み役はコミットできなくなり、WALの再生もSlateDBが行う。SQLite＋Litestreamなら、リースを取り、ローカルにDBがなければS3から全体を復元する。以降の書き込みは、条件付き書き込みのラッパーでフェンスされる。
-3. write verifierを乱数で作る。
-4. カウンタ、`O/` の一覧、`L/` の一覧を読む。
-5. `L/` があればgrace periodを開始する。
-6. NFSの待ち受けを開始する。
-7. grace periodが終わったら、古い `L/` と `O/` を片付け、GCを開始する。
-
-### 停止の手順
-
-新しい接続を断り、書き込みバッファをすべてフラッシュしてから、メタデータストアを閉じる。
-
-### 障害とその影響
-
-| 事象 | 失われるもの | 対応 |
-| --- | --- | --- |
-| プロセスのクラッシュ | 未COMMITのUNSTABLEデータ、メモリ上のロックとopen | write verifierが変わり、クライアントが再送する。ロックとopenはgrace periodでreclaimされる |
-| マシンの喪失 | 同上（ローカルディスクはキャッシュなので影響なし） | 別のマシンで起動し、同じエンドポイントに向ける |
-| S3の一時的なエラー | なし | 指数バックオフで再試行する |
-| S3の長時間の障害 | なし（ただしCOMMITとメタデータの変更が止まる） | バッファが埋まったら `NFS4ERR_DELAY` を返す。ヘルスチェックを失敗にする |
-| 二重起動 | なし | 古いプロセスはコミットの失敗でフェンスされたと知り、ただちに終了する |
-| セグメントのPUT後、メタデータのコミット前に落ちた | なし（参照されないセグメントが残る） | GCが回収する |
-
-### フェンシングの前提
-
-設計の正しさは、「古い書き込み役はメタデータストアにコミットできない」ことに依存する。セグメントは古いプロセスでもPUTできてしまうが、メタデータから参照されなければ存在しないのと同じで、GCで消える。そのため、フェンスされたと知った時点でプロセスを終了すれば十分である。
-
-## GCとコンパクション
-
-回収する対象は3つある。参照されなくなったセグメント、一度も参照されなかったセグメント、そして中身がまばらになったセグメントだ。メタデータストア内部の圧縮は、その実装に任せる。
-
-### メタデータのコンパクション
-
-SlateDBなら、同じプロセス内でコンパクターを動かす。SQLite＋Litestreamなら、LitestreamのLTXファイルの段階的な圧縮と、スナップショットの間隔で管理する。どちらの場合も、書き込みの増幅によるリクエスト料金をメトリクスで監視する。
-
-### 参照されなくなったセグメント
-
-- `S/<segment-id>` の生存バイト数は、エクステントを変更するのと同じWriteBatchで更新する（上書き、truncate、削除で減らす）。
-- 生存バイト数が0になり、その状態で一定時間（初期値1時間）が過ぎたら、セグメントを削除してから `S/` を消す。待つのは、進行中の読み込みを守るため。
-
-### 一度も参照されなかったセグメント
-
-PUTの後、メタデータのコミット前に落ちると、`S/` のないセグメントが残る。定期的に `seg/` をLISTし、`S/` がなく作成から一定時間（初期値1日）過ぎたオブジェクトを削除する。時間を置くのは、アップロード直後でコミットを待っているセグメントを消さないため。
-
-### セグメントの詰め直し
-
-1. 生存率（生存バイト数÷総バイト数）が閾値（初期値50%）を下回ったセグメントを選ぶ。
-2. まだ参照されているレコードだけを新しいセグメントにコピーしてPUTする。
-3. 該当するinodeのロックを取り、エクステントがコピー時点から変わっていないことを確かめてから、新しいセグメントを指すようにコミットする。変わっていた範囲は書き換えずに捨てる。
-4. 古いセグメントは生存バイト数が0になり、上の手順で削除される。
-
-### ファイルの断片化
-
-小さな上書きが続いてエクステントが細切れになったファイルは、詰め直しと同じ手順で連続したエクステントに書き直す。初期版では実装せず、エクステント数をメトリクスで観測するだけにする。
-
-## ローカルディスク、設定、運用
-
-ローカルディスクには、失っても影響が性能だけで済むものしか置かない。
-
-### ローカルディスクに置くもの
-
-| 用途 | 失った場合 |
+| Command | |
 | --- | --- |
-| セグメントの読み込みキャッシュ | 起動直後が遅くなるだけ |
-| メタデータストアのローカルファイル（SlateDBのキャッシュ、またはSQLiteファイルとLTXの一時置き場） | 起動直後が遅くなるだけ（SQLiteの場合は、S3から全体を復元してから起動する） |
-| 書き込みバッファのスピル | 未COMMITのデータだけが消える（仕様上許容され、クライアントが再送する） |
-| 一時ファイル（組み立て中のセグメントなど） | 影響なし。起動時に全部消す |
+| `init` | Creates an empty file system: its identity and its root directory |
+| `serve` | Serves the file system. Takes it over from a server that serves it |
+| `fsck` | Checks the consistency of the file system and changes nothing. It reads a snapshot of the metadata without becoming the writer, so a running server is not disturbed. `--verify-data` also downloads every segment and verifies its checksums ([ADR 0010](ADR/0010-fsck.md)) |
+| `gc` | Runs the garbage collection until nothing is left to do, without serving and without the grace time. It takes the file system over, so a running server stops |
 
-### ローカルに置いてはいけないもの
+`fsck` reports as problems the states that cannot arise. What a crash may leave behind (files removed while open, bytes of a segment that nothing accounts for, objects that the metadata does not know) is counted and left to the garbage collection. There is no repair.
 
-- ファイルハンドルのHMAC鍵（変わると、クライアントが持つハンドルがすべて無効になる）
-- NFSv4のserver ownerとserver scope（変わると、クライアントが別のサーバーとみなしてreclaimできない）
-- reclaim用のクライアントレコード、カウンタ、書き込み役のエポック
+### Monitoring
 
-これらは `fsconfig`、メタデータストア、Secrets Managerのどれかに置く。
+- **Health.** With `--admin-listen`, the server answers `GET /healthz`. Healthy means that changes can be persisted: it reports failure when a commit has been waiting for S3 for longer than `--health-stall` (30 s). A failing check makes the server do nothing; what to do is for whoever watches ([ADR 0012](ADR/0012-metrics-and-health.md)).
+- **Admin endpoint.** The same endpoint takes `POST /gc`, which runs the garbage collection now, and `POST /promote`, which tells a standby to take over. It has no authentication and is off by default.
+- **Metrics** are sent with OpenTelemetry, OTLP over HTTP, when the environment names a collector, and not measured otherwise ([ADR 0014](ADR/0014-opentelemetry-metrics.md)). They cover the NFS operations with their latency and status, the state held for clients, the requests to S3 as the server makes them and as S3 bills them, the commits of the metadata, the write buffer, the cache, the garbage collection and what it saw of the segments, and the standby. The list is in the [README](../README.md).
+- **Logs** are structured and go to the standard error output.
 
-### 主な設定項目
+## How correctness is checked
 
-| 項目 | 初期値 |
+Decisions that depend on an order between concurrent actors, or across a crash, are modelled in TLA+ before they are written or changed ([ADR 0017](ADR/0017-tla-models.md)). Each model states what must hold as properties, and keeps the ways that are wrong as configurations that must fail. A sequence that a model finds becomes a test of that sequence. The models are described in [tla/README.md](../tla/README.md).
+
+| Model | Of |
 | --- | --- |
-| バケット、プレフィックス、リージョン、fs-id | 必須 |
-| 待ち受けアドレス | `0.0.0.0:2049` |
-| リース時間 | 90秒 |
-| セグメントの目標サイズ | 32MiB |
-| インライン閾値 | 4KiB |
-| グループコミットの窓（WALのフラッシュ間隔、またはSyncAndWaitの間隔） | 要計測 |
-| 書き込みバッファの上限（メモリ／ディスク） | 要計測 |
-| キャッシュの上限（メモリ／ディスク）と置き場所 | 要計測 |
-| maxread・maxwrite | 1MiB |
-| root squash | 有効 |
-| メタデータストアの実装（SlateDBかSQLite＋Litestream） | M0で決める |
+| `Takeover` | Becoming the writer: the head, the seal, the pipeline, the standby, the chain of generations |
+| `Lazy` | Which requests the commit loop answers, and what is in S3 by then |
+| `Pending` | What the metadata store reports about the commit in progress |
+| `Gc` | The garbage collection against flushes, moves, removals and restarts |
+| `Clients` | The records of clients against expiry, the grace period and restarts |
+| `Replay` | A request that is not idempotent, sent again after a restart |
 
-AWSの認証情報は設定ファイルに書かず、IAMロールから取る。
+The models are written by hand and are not connected to the code. Time is not in them.
 
-### 監視
+| Kind of test | What it checks |
+| --- | --- |
+| Unit and semantics | XDR, RPC, ranges of locks, extents, each VFS operation, each NFS operation and its errors, on stores in memory |
+| Conformance of the metadata store | The contract of the store, fencing included |
+| Fuzzing | The decoders of XDR, of the RPC header and of whole `COMPOUND` requests |
+| Crash points | Scripted scenarios with a crash, and with a failure of S3, at every request that changes a store ([ADR 0008](ADR/0008-crash-point-exploration.md)) |
+| Failures of S3 | Injected at the object store, below the AWS SDK in the HTTP requests, and through a proxy in front of the S3 server ([ADR 0009](ADR/0009-s3-transport-faults.md)) |
+| A killed process | A server process is killed while clients write, and everything they were promised must be there |
+| Takeover | Starts with lost replies, rivals, gaps of the pipeline, standbys and chains |
+| NFSv4.1 conformance | pynfs, including its tests that restart the server, with a list of expected failures |
+| POSIX conformance | pjdfstest on a mount from a Linux client |
+| A real client | A Linux client in a virtual machine: file operations, `git`, locks held across a restart of the server |
+| Long-running | Random operations checked against a model while S3 fails, the garbage collection runs and the server is killed and restarted, with and without a client ([ADR 0013](ADR/0013-long-running-test.md)) |
 
-- NFS: オペレーションごとの件数と遅延、COMMITの遅延、エラーコードの内訳
-- 状態: クライアント数、セッション数、open数、ロック数、grace period中かどうか
-- S3: PUT・GET・LIST・DELETEの件数、遅延、エラー率
-- データパス: バッファの使用量、キャッシュのヒット率、セグメント数と生存率の分布、ファイルあたりのエクステント数
-- メタデータストアの実装が出すメトリクス（SlateDB、Litestream）
+- The S3 server of the tests is versitygw, in a container. Latency and failures of a real S3 are imitated by a proxy in front of it.
+- Every test with a client ends with `fsck --verify-data`, a `gc`, and the check again.
+- A test for a guarantee is checked once to fail when the code that gives the guarantee is removed.
+- Measurements on Amazon S3 are in [bench-results.md](bench-results.md) and in the ADRs.
 
-メトリクスはPrometheus形式で公開し、ログは `log/slog` で構造化して出す。ヘルスチェック用のエンドポイントも用意する。
+## Limits
 
-### 管理コマンド
+What is open, limited or not verified is listed in [known-issues.md](known-issues.md). The limits that follow from the design itself:
 
-- `init`: `fsconfig` とroot inodeを作る
-- `fsck`: エクステントが指すセグメントの存在、nlinkとディレクトリエントリの整合、`S/` の生存バイト数、孤立したinodeを確認する
-- `gc`: GCと詰め直しを手動で実行する
-
-## テスト計画
-
-意味論は下の層から順に固め、最後に実際のLinuxクライアントと障害の注入で確かめる。Go側の単体テストでは、条件付き書き込みに対応したインメモリのオブジェクトストアを使う。メタデータストアを含む結合テストでは、SlateDBのRust側からも見えるように、ローカルで動かすS3互換サーバーを使う。
-
-| 種類 | 対象 | 手段 |
-| --- | --- | --- |
-| 単体 | XDR、ロックマネージャー、エクステントの分割と結合、stateid | `go test`。XDRのデコーダーはfuzzテスト |
-| VFSの意味論 | POSIXの各操作、renameのループ検出、open中のunlink | `go test`（インメモリのオブジェクトストア） |
-| POSIXの適合性 | サーバー全体 | pjdfstestをLinuxクライアントからマウントして実行 |
-| NFSv4.1の適合性 | セッション、状態、ロック | pynfsのNFSv4.1サーバー向けテスト |
-| 実際のクライアント | 複数バージョンのLinuxカーネル | マウント、`git clone`、`tar`、`flock`と`fcntl`のロック、複数クライアントからの同時書き込み |
-| クラッシュ耐性 | 耐久性ポリシー | 書き込み中にプロセスをkillし、再起動後にCOMMIT済みのデータがすべて残っているか確かめる |
-| フェンシング | 二重起動 | 同じファイルシステムを2プロセスで起動し、古い方が終了することを確かめる |
-| grace period | 再起動をまたぐロック | ロックを持ったままサーバーを再起動し、reclaimできることを確かめる |
-| S3の障害 | 再試行とバックプレッシャー | 遅延やエラーを注入できるオブジェクトストアのラッパー。SlateDBのRust側には効かないので、S3互換サーバーの前に障害注入用のプロキシも置く |
-| 性能 | スループット、メタデータ操作の毎秒件数 | fio、小さなファイルを大量に作るベンチマーク |
-| コスト | S3のリクエスト数 | 代表的なワークロードごとにPUT・GET・LISTの件数を数える |
-
-## 実装マイルストーン
-
-下の層から作り、各段階の完了条件を満たしてから次に進む。工数が最も読みにくいのはM3とM4（NFSv4.1の状態管理）なので、M2の終わりで見積もりを見直す。
-
-1. **M0 基盤**: オブジェクトストアの抽象化、メタデータストアのインターフェースと、SlateDB・SQLite＋Litestreamそれぞれの最小実装、セグメントの書き出しと読み込み。
-   - 完了条件: 両方の実装で同じテストが通り、永続化を待つ `Commit`、範囲スキャン、フェンスの検知を確かめたうえで、どちらを採用するか決めている。
-2. **M1 VFS**: inode、ディレクトリエントリ、エクステント、書き込みバッファとフラッシュ、読み込み。
-   - 完了条件: インメモリのオブジェクトストア上で、POSIXの意味論の`go test`が通る。
-3. **M2 最小のNFSv4.1**: RPC、XDR、COMPOUND、セッション、ロックなしの基本オペレーション。
-   - 完了条件: Linuxからマウントし、`ls`、`cp`、`git clone` が動く。
-4. **M3 状態管理**: open stateidと共有予約、CLOSE、リースとその切れ、open中のunlink。
-   - 完了条件: pynfsのセッションとopen関連のテストが通る。
-5. **M4 ロック**: LOCK、LOCKT、LOCKU、grace periodとreclaim、クライアントレコードの永続化。
-   - 完了条件: pynfsのロック関連テストとpjdfstestが通り、再起動をまたいでロックをreclaimできる。
-6. **M5 実際のS3**: 耐久性ポリシー、グループコミット、キャッシュと先読み、バックプレッシャー。
-   - 完了条件: クラッシュ耐性とS3障害注入のテストが通り、性能とリクエスト数の基準値が取れている。
-7. **M6 運用**: GCと詰め直し、fsck、メトリクス、設定、長時間の連続稼働試験。
-   - 完了条件: 連続稼働試験の後でもfsckが不整合を報告しない。
-
-## 未決事項とリスク
-
-最大の未決事項は、メタデータストアをSlateDBとSQLite＋Litestreamのどちらで実装するかで、M0で決める。最大のリスクは、メタデータ操作のたびにS3へのPUTを待つことによる遅延である。
-
-| 項目 | 内容 | 決め方・決める時期 |
-| --- | --- | --- |
-| メタデータストアの実装 | SlateDB（cgoとS3クライアントの二重化）とSQLite＋Litestream（フェンシングの自作、起動時の全体復元）のどちらにするか | M0で両方の最小実装を作って決める |
-| SlateDBのGoバインディング | 永続化を待つ書き込み、WriteBatch、範囲スキャン、フェンシングの検知がAPIで使えるか。cgoとgoroutine、Rust側の非同期ランタイムの相性。WALだけをS3 Express One Zoneに分けられるか | M0で検証 |
-| Litestreamのフェンシング | L0のLTXファイルに `If-None-Match` を付けるラッパーで、二重起動を確実に検知できるか。新しいプロセスの側が衝突に負けたときに、復元からやり直せるか | M0で検証 |
-| SQLiteドライバーとcgo | Litestreamをライブラリとして読み込んだとき、cgoが必須になるか | M0でビルドして確認 |
-| SQLiteの起動時間 | 新しいマシンでDB全体をS3から復元するのにかかる時間 | M5でメタデータ量ごとに計測 |
-| メタデータ操作の遅延 | 小さなファイルを大量に作る処理（`tar x`、`git clone`）が、PUTの遅延で頭打ちになる | M5で計測し、必要ならExpress One Zoneを使う |
-| 永続化前の変更の見え方 | inodeのロックを永続化まで握る方式で、同じディレクトリへの作成が遅くなりすぎないか | M5で計測し、必要ならコミットの連番で応答を遅らせる方式に移る |
-| セグメントサイズ、インライン閾値、グループコミットの窓 | 遅延とリクエスト料金のトレードオフ | M5で計測して決める |
-| XDRの生成方法 | 自作のジェネレーターか手書きか | M2の開始時 |
-| root squashの初期値 | 有効としたが、利用者の想定次第 | 運用開始前 |
-| 複数ノードへの拡張 | 今回は対象外。ただし「データの書き込み」と「メタデータのコミット」は内部APIで分けておく | 単一ノード版の完成後 |
+- One server serves. Failover is a takeover that something outside of nfs4s3 decides.
+- By default every change of the namespace waits for one upload to S3, and changes to one directory go one after the other.
+- A start without a standby restores the whole metadata database.
+- A reclaim is granted to any recorded client, whatever it held before.
+- Only metrics leave the server: no traces.

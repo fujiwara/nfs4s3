@@ -2,11 +2,11 @@
 
 An NFSv4.1 server that keeps everything in Amazon S3. A single Go process serves one file system; metadata goes to an ordered key-value store persisted to S3, and file data goes to immutable segments in S3. The local disk holds only caches and temporary files, so the machine is disposable.
 
-The design is described in [docs/design.md](docs/design.md) (in Japanese).
+The design is described in [docs/design.md](docs/design.md), and the decisions behind it in [docs/ADR/](docs/ADR/).
 
 ## Status
 
-Work in progress. All milestones of the design are implemented: M0 (storage foundation), M1 (VFS), M2 (minimal NFSv4.1), M3 (open state, share reservations and leases), M4 (byte-range locks, grace period and reclaim), M5 (durability, group commit, cache, read-ahead and backpressure) and M6 (consistency check, garbage collection, metrics, long-running test). The server can be mounted, clients keep their open files and locks across a restart of the server, it rides out failures of S3, and it deletes what is no longer needed. What it has not seen is time and a real S3: the long-running tests are minutes long and run against an S3 server in a container. Its performance on a real S3 has not been measured. Do not store data on it that you cannot lose.
+Work in progress. The server can be mounted, clients keep their open files and locks across a restart of the server, it rides out failures of S3, and it deletes what is no longer needed. What it has not seen is time: the long-running tests are minutes long and run against an S3 server in a container, and on Amazon S3 it has run for the hours of a benchmark ([docs/bench-results.md](docs/bench-results.md)). Do not store data on it that you cannot lose.
 
 | Package | Contents |
 | --- | --- |
