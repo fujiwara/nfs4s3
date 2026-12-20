@@ -20,6 +20,9 @@
 /nfs4s3
 /dist/
 
+# The licenses of the dependencies, written by gocredits for a release
+/CREDITS
+
 /.cache/
 
 # Results of benchmark runs; add the ones worth keeping with -f
