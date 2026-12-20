@@ -240,7 +240,16 @@ var _ metastore.Lazy = (*Store)(nil)
 //  3. Replicate it into a new directory that belongs to this writer alone.
 //  4. Point the head at the new directory, again with a conditional write.
 //     This fails with ErrFenced if yet another writer has claimed the store.
-func Open(ctx context.Context, opts Options) (_ *Store, err error) {
+func Open(ctx context.Context, opts Options) (*Store, error) {
+	return open(ctx, opts, nil)
+}
+
+// open is Open, or Follower.Promote when a follower is given.
+func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err error) {
+	if follower != nil {
+		// Whatever comes of it, the copy is no longer followed.
+		defer follower.Close()
+	}
 	if opts.ObjectStore == nil {
 		return nil, errors.New("sqlitestore: object store is required")
 	}
@@ -280,12 +289,14 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 	opts.Logger.Info("claimed the metadata store", "generation", h.Generation, "data", h.Data)
 
 	// The local files are only a cache of the replica. Starting from the
-	// replica every time keeps a stale local copy from being trusted.
-	if err := os.RemoveAll(opts.Dir); err != nil {
-		return nil, fmt.Errorf("sqlitestore: clear %s: %w", opts.Dir, err)
-	}
-	if err := os.MkdirAll(opts.Dir, 0o700); err != nil {
-		return nil, fmt.Errorf("sqlitestore: create %s: %w", opts.Dir, err)
+	// replica every time keeps a stale local copy from being trusted. A
+	// follower has a copy that it applied the replica to itself; it is of
+	// use only if it is of the directory that the head points to.
+	warm := follower != nil && follower.take(h.Data)
+	if !warm {
+		if err := clearDir(opts.Dir); err != nil {
+			return nil, err
+		}
 	}
 	dbPath := filepath.Join(opts.Dir, dbFileName)
 	if h.Data != 0 {
@@ -293,7 +304,22 @@ func Open(ctx context.Context, opts Options) (_ *Store, err error) {
 		// adds nothing to it.
 		from := generationRoot(opts.Prefix, h.Data)
 		err := seal(ctx, s.objectStore, from)
-		if err == nil {
+		if err == nil && warm {
+			start := time.Now()
+			cerr := follower.catchUp(ctx)
+			switch {
+			case cerr == nil:
+				opts.Logger.Info("caught up with the metadata", "seconds", time.Since(start).Seconds())
+			case ctx.Err() != nil:
+				err = cerr
+			default:
+				// The copy cannot be trusted: restore.
+				opts.Logger.Warn("failed to catch up with the metadata, restoring", "error", cerr)
+				warm = false
+				err = clearDir(opts.Dir)
+			}
+		}
+		if err == nil && !warm {
 			start := time.Now()
 			if err = restore(ctx, opts, from, dbPath); err == nil {
 				// The time of a start grows with this.
