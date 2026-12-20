@@ -53,6 +53,7 @@ The Go tests of these sequences (`chain_test.go`), each checked once to fail wit
 - `TestChainOfAReplacedWriter`: the snapshot of a replaced writer arrives; it neither cuts nor removes. Fails when the write of the head is not conditional.
 - `TestChainCompaction`: the last transaction before a takeover fills pages of its own, and the next writer compacts over it. Fails when the file of step 3 holds the first page only.
 - `TestChainFollower`: a follower keeps its copy across a takeover and the cut, reads no snapshot, and takes over with everything.
+- `TestFollowerContinues`: a follower keeps its copy only of the directory of the head, or of one in the chain that does not end before the copy. Fails when it keeps any copy, and when it does not look at the end of the link.
 - `TestRemoveOtherGenerations`: a later directory stays.
 
 ## Measured
