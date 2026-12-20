@@ -172,7 +172,7 @@ func (f *Follower) run(ctx context.Context) {
 					f.mu.Unlock()
 					f.logger.Info("standby: restored, following", "generation", generation, "seconds", time.Since(start).Seconds())
 					return nil
-				})
+				}, nil)
 				if err != nil && fctx.Err() == nil {
 					f.mu.Lock()
 					f.failed = err
@@ -190,11 +190,21 @@ func (f *Follower) run(ctx context.Context) {
 
 // follow restores the database from a directory, unless the copy is there
 // already, and applies what is added to the directory until ctx ends.
-func (f *Follower) follow(ctx context.Context, generation uint64, interval time.Duration, onRestored func() error) error {
+//
+// final, if not nil, is what the directory holds, when it is sealed: the
+// following then asks for no listing, of which it takes a dozen to begin.
+func (f *Follower) follow(ctx context.Context, generation uint64, interval time.Duration, onRestored func() error, final *listing) error {
 	src := litestream.NewDB(f.dbPath)
 	src.Logger = f.logger
 	client := newReplicaClient(f.opts.ObjectStore, generationRoot(f.opts.Prefix, generation), f.logger)
 	client.spill = f.opts.Dir
+	client.final = final
+	// Zero when there is no copy yet.
+	applied, err := litestream.ReadTXIDFile(f.dbPath)
+	if err != nil {
+		return err
+	}
+	client.startReadAhead(ctx, applied)
 	src.Replica = litestream.NewReplicaWithClient(src, client)
 	opt := litestream.NewRestoreOptions()
 	opt.OutputPath = f.dbPath
@@ -238,7 +248,7 @@ func (f *Follower) catchUp(ctx context.Context) error {
 		// applied.
 		fctx, cancel := context.WithCancel(ctx)
 		ended := make(chan error, 1)
-		go func() { ended <- f.follow(fctx, f.generation, catchUpInterval, nil) }()
+		go func() { ended <- f.follow(fctx, f.generation, catchUpInterval, nil, l) }()
 		ticker := time.NewTicker(catchUpInterval)
 		for txid < l.last && err == nil {
 			select {

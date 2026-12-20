@@ -45,6 +45,26 @@ The rest of `Promote` is the snapshot for the new generation. Nothing limits the
 - `TestStandby`: servers that stand by take over by the endpoint and by the signal, the server they replace ends as fenced, and one that is stopped while standing by leaves the file system alone.
 - The model: `Takeover.standby.cfg` 6.8 million states, `Takeover.standby.pipeline.cfg` 0.7 million.
 
+## With a client
+
+Measured on 2026-12-20: a Linux client in a virtual machine, 40 ms per request to S3, a small database. Programs append to an open file with `fsync`, create files, and call `stat`, each 50 times a second. The server is killed and the standby told to take over at the same moment; later the server is killed and started again. One run each.
+
+**The first run showed that the standby applied what it was behind one file after the other**, a request each: 101 commits behind (5 s of them, the interval) took 5.4 s, and the takeover 5.9 s, against 1.5 s for a start that restores. Litestream's follow mode reads a level 0 file when it applies it. A standby also kept up with no more commits a second than a request takes.
+
+The replica client of a follower now reads the next level 0 files ahead, 16 at a time and up to 64 held in memory, and the last step answers the listings from the one that was taken after the seal, which no longer changes: a dozen of them were asked for.
+
+| Standby | Applying what is left | Takeover, until it serves |
+|---|---:|---:|
+| as it was, 101 commits behind | 5.4 s | 5.9 s |
+| reading ahead, 77 behind | 0.93 s | 1.4 s |
+| and without the listings, 32 behind | 0.27 s | 0.76 s |
+| a start that restores (61 KB) | | 1.5 to 1.6 s |
+
+Of the 0.76 s: the claim 0.09 s, the seal and its listing 0.14 s, applying 0.21 s, and 0.32 s for what every start does after its restore. The programs of the client were held up for 3.2 to 3.9 s in every run, with a standby or without: the client takes about 1.5 to 3 s to connect again and reclaim, and the grace period ended 1.5 to 2.3 s after the server began to serve.
+
+- `TestFollowerReadsAhead`: a follower 200 commits behind, 20 ms per request, takes over with 16 requests at a time in half the time of one after the other or less; it fails without the reading ahead.
+- The file system check found no problems after the run.
+
 ## Consequences
 
 - A takeover by a standby that is up to date costs the claim, the seal, a listing, the files of the last interval, and then what every start costs after its restore.
@@ -53,4 +73,4 @@ The rest of `Promote` is the snapshot for the new generation. Nothing limits the
 - `--standby-interval` is a `LIST` of the replica directory each time. A longer one only means more files to apply when taking over.
 - The admin endpoint of a standby is up before the server has the file system; `POST /gc` answers `409` until then. It still has no authentication, and `POST /promote` stops the serving server.
 - The follower relies on Litestream's follow mode: on its file with the last transaction applied (`-txid`) to know where the copy is, and on its rewriting the header of the database to rollback-journal mode, which the store turns back when it opens the file.
-- Not verified: on a real S3 and with a real client across a takeover; a database of gigabytes; a standby that runs for days (the compaction of the writer and the retention of its files against a follower that lags).
+- Not verified: on a real S3; with a client and a database of more than kilobytes, where the restore that the standby saves is what a start takes; a database of gigabytes; a standby that runs for days (the compaction of the writer and the retention of its files against a follower that lags).

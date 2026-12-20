@@ -275,3 +275,50 @@ func TestFollowerHasWhatARestoreHas(t *testing.T) {
 		})
 	}
 }
+
+// TestFollowerReadsAhead checks that a follower that is many commits behind
+// does not take a request after the other for them when it takes over.
+func TestFollowerReadsAhead(t *testing.T) {
+	const (
+		behind = 200
+		delay  = 20 * time.Millisecond
+	)
+	slow := objstore.NewInject(objstore.NewMemory())
+	writer := openStore(t, slow, func(o *Options) {
+		// Keep the level 0 files.
+		o.Compaction.Intervals = []time.Duration{time.Hour}
+	})
+	mustCommit(t, writer, "first")
+	f := startFollower(t, slow)
+	waitFor(t, "the follower to restore", func() bool { return f.Status().Restored })
+	f.Close()
+	for i := range behind {
+		mustCommit(t, writer, fmt.Sprintf("behind/%03d", i))
+	}
+	var underWay, most atomic.Int64
+	slow.SetHook(func(op objstore.Op, key string) error {
+		if op == objstore.OpGet && strings.Contains(key, "/ltx/0/") {
+			n := underWay.Add(1)
+			for {
+				m := most.Load()
+				if n <= m || most.CompareAndSwap(m, n) {
+					break
+				}
+			}
+			time.Sleep(delay)
+			underWay.Add(-1)
+		}
+		return nil
+	})
+	start := time.Now()
+	s := promote(t, f)
+	took := time.Since(start)
+	slow.SetHook(nil)
+	if !has(t, s, fmt.Sprintf("behind/%03d", behind-1)) {
+		t.Fatal("the promoted follower does not have the last commit")
+	}
+	if most.Load() < 4 || took > behind*delay/2 {
+		t.Errorf("taking over %d commits behind took %v with at most %d requests at a time; one after the other takes %v",
+			behind, took, most.Load(), behind*delay)
+	}
+}
