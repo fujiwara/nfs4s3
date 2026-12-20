@@ -32,6 +32,8 @@ Things noticed during implementation that are not fixed yet. Each entry names th
 ## Metadata store (SQLite + Litestream)
 
 - **Request volume of background compaction is not measured.** See [ADR 0002](ADR/0002-sqlite-fencing-and-compaction.md).
+- **A standby shortens a takeover only by the restore.** The snapshot of the whole database that every new generation begins with is still uploaded (about 20 s for 1.7 GB on EC2), and after the serving server was replaced the standby restores from scratch, during which it is of no use. It has not run on a real S3, and the time of a takeover was measured only in the store, locally. See [ADR 0031](ADR/0031-standby.md).
+- **A standby decides nothing.** It takes over when told to (`SIGUSR1`, `POST /promote`), does not watch the serving server, and does not move the address of the service.
 - **Start-up cost grows with the database**: every start restores the whole database and uploads a new snapshot. With 500 MB in the database that took 24 s locally, and 40 s on EC2 after the writes of the benchmark. The server logs the size and the time of the restore.
 - **With `--async all`, small writes that are synced fill the metadata database.** Each write up to `--inline-threshold` is stored there, thousands a second; the data moves to segments later, the file of the database does not shrink. On EC2 it was 1.3 to 1.8 GB after the random writes of the benchmark, and a start took 51 to 66 s: the restore, and a snapshot of all of it for the new generation. `--inline-threshold 900` avoids it (64 MB, 3 s). See [sizing.md](sizing.md).
 - **A random read of data that is not cached fetches a block of 1 MiB**, 90 ms on EC2 for a read of 4 KiB.

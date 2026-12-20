@@ -83,6 +83,9 @@ With `--admin-listen 127.0.0.1:9090`, `serve` answers HTTP on that address:
 | --- | --- |
 | `GET /healthz` | `200` while the server can persist changes; `503` when a change has been waiting for S3 for longer than `--health-stall` (default 30s) |
 | `POST /gc` | Runs the garbage collection now and answers with its summary |
+| `POST /promote` | Tells a [standby](#a-standby) to take over. Answers `202` at once; `/healthz` says `ok` when it serves |
+
+A standby answers `/healthz` with `200` and `standby generation=... restored=... txid=...`.
 
 The endpoint has no authentication. Keep it on an address that only the monitoring can reach.
 
@@ -110,6 +113,7 @@ The metrics, all prefixed `nfs4s3.`:
 | `write_buffer.size`, `write_buffer.limit`, `write.refused` | Written data not uploaded yet, and writes that clients had to repeat because the buffer was full |
 | `cache.blocks{source}` | Blocks read from the cache in memory, from the cache on disk, and from S3 |
 | `gc.runs`, `gc.failures`, `gc.last_run`, `gc.deleted.segments`, `gc.deleted.size`, `gc.deleted.strays`, `gc.repacked.segments`, `gc.repacked.size`, `gc.merged.segments`, `gc.merged.size` | What the garbage collection did |
+| `standby.generation`, `standby.restored`, `standby.txid` | Of a [standby](#a-standby): the generation of the metadata it follows, whether it has a copy of it, and the last transaction it applied |
 | `segments`, `segments.size`, `segments.live_size`, `segments.waiting`, `segments.by_live_ratio{ratio}`, `extents`, `file.extents.max` | What the last run of the garbage collection saw: how much is stored, how much of it is in use, and how fragmented the worst file is |
 
 Durations are histograms in seconds, sizes are in bytes, and counters are cumulative. The metrics that Litestream (`litestream_`) and the Go runtime (`go_`, `process_`) keep for Prometheus are sent along, under their Prometheus names.
@@ -124,6 +128,23 @@ Logs are written to the standard error output, one JSON object a line (`log/slog
 - Other writes are answered when they are in the memory of the server. They are uploaded within `--flush-interval` (default 5s), and a client that has not committed them sends them again after a restart of the server.
 - `--async` trades the first of these for speed; see [Acknowledging before S3 has it](#acknowledging-before-s3-has-it).
 - While S3 fails, the server answers reads and writes that need it with `NFS4ERR_DELAY`, so clients wait and try again, and changes of metadata wait until S3 has them. Applications see a slow file system, not I/O errors.
+
+### A standby
+
+One server serves a file system at a time. A second one that is started on it takes it over, and the first stops: that is how a server is replaced, and nothing that was acknowledged is lost by it. But a start restores the whole metadata database from S3, which takes as long as the database is large: 44 s for 1.7 GB on EC2, before anything else.
+
+A server started with `--standby` does that part in advance. It does not serve and does not touch the file system: it restores the database and then applies what the serving server adds, every `--standby-interval` (default 5s). When it is told to take over it applies what is left, a few requests, and goes on as any server that starts.
+
+```console
+$ nfs4s3 serve --bucket my-bucket --fs-id fs1 --standby --admin-listen 127.0.0.1:9090 &
+$ curl -X POST http://127.0.0.1:9090/promote    # or: kill -USR1 <pid>
+```
+
+- **It takes over only when told to.** It does not watch whether the other server is alive. Whatever decides that, and moves the address that clients mount to the new server, is outside of `nfs4s3`.
+- The server it replaces may still be running: it can no longer acknowledge a change from the moment the standby takes over, and it stops.
+- When the serving server is replaced by another process (a restart, or another standby that took over), the standby restores again, from the new one. Until that is done it is no faster than a server without a copy: if it is told to take over then, it restores.
+- What remains of the start: uploading a snapshot of the database for the new generation (about 20 s for 1.7 GB on EC2, not measured with a standby), and the grace period of the clients as after any restart. The cache of file data starts empty.
+- It needs a `--dir` of its own with room for the database, and makes one `LIST` request per interval.
 
 ### Tuning
 

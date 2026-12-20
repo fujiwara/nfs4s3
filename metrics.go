@@ -347,3 +347,32 @@ func (m *metrics) watch(fs *vfs.FS, srv *nfs4.Server, meta *sqlitestore.Store, c
 	}, instruments...)
 	return err
 }
+
+// watchStandby registers the metrics of a server that stands by, and
+// returns what removes them when it takes over.
+func (m *metrics) watchStandby(f *sqlitestore.Follower) (func(), error) {
+	generation, err1 := m.meter.Int64ObservableGauge("nfs4s3.standby.generation",
+		metric.WithDescription("The generation of the metadata that the standby follows, or 0."), metric.WithUnit("1"))
+	restored, err2 := m.meter.Int64ObservableGauge("nfs4s3.standby.restored",
+		metric.WithDescription("1 when the standby has a copy of the metadata of that generation."), metric.WithUnit("1"))
+	txid, err3 := m.meter.Int64ObservableGauge("nfs4s3.standby.txid",
+		metric.WithDescription("The last transaction of the metadata that the standby applied."), metric.WithUnit("1"))
+	if err := errors.Join(err1, err2, err3); err != nil {
+		return nil, err
+	}
+	reg, err := m.meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		st := f.Status()
+		o.ObserveInt64(generation, int64(st.Generation))
+		if st.Restored {
+			o.ObserveInt64(restored, 1)
+		} else {
+			o.ObserveInt64(restored, 0)
+		}
+		o.ObserveInt64(txid, int64(st.TXID))
+		return nil
+	}, generation, restored, txid)
+	if err != nil {
+		return nil, err
+	}
+	return func() { _ = reg.Unregister() }, nil
+}

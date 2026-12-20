@@ -64,12 +64,18 @@ The properties:
 | `Takeover.dropseal.fails.cfg` | removes the seal with the directory of an earlier generation | violated |
 | `Takeover.pipeline.cfg` | two commits on their way at a time ([ADR 0023](../docs/ADR/0023-commit-pipeline.md)): files arrive in any order, a commit is acknowledged when all files up to its own are there, and the seal goes at the first gap | holds |
 | `Takeover.early.fails.cfg` | the same, with a commit acknowledged as soon as its own file is there | violated |
+| `Takeover.standby.cfg` | processes that follow the directory of the writer before they claim, and apply what they have not got after the seal ([ADR 0031](../docs/ADR/0031-standby.md)) | holds |
+| `Takeover.standby.pipeline.cfg` | the same with two commits on their way at a time | holds |
+| `Takeover.stale.fails.cfg` | a standby that takes its copy as it was when it last looked | violated |
+| `Takeover.any.fails.cfg` | a standby that does not ask whether the head still points to the directory it followed | violated |
 
 The violations:
 
 - Head first: the writer finds the head its own, another process claims and restores, the writer uploads and acknowledges. The next writer has not got the commit.
 - No seal, or a blind one: the file the replaced writer creates next is free, and it acknowledges a commit that the process which took over has not restored.
 - Acknowledged early: a file arrives before the one in front of it, its commit is acknowledged, and the writer stops. The process that takes over reads up to the gap.
+- Stale standby: the standby looks, the writer commits and acknowledges, the standby claims, seals, and replicates what it had. `TestFollowerPromote` has commits that the follower did not see.
+- Standby of another directory: a second process takes over from the writer and commits; the standby, which followed the first directory, claims and applies the numbered files of the second on top of its copy. What the first writer acknowledged after the standby last looked is in the snapshot of the second directory, which the standby does not read. `TestFollowerOfAnotherGeneration` is this sequence.
 - Seal removed: the same, for a writer that was replaced generations ago and whose directory is gone. This one was found by the model before the code was written; the seals are kept.
 
 The model showed that a process can claim two generations: its claim arrives without its knowing, another process claims on top of it, and it claims again. The first is never used, and the properties hold.

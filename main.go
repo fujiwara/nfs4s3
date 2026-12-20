@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -74,13 +75,18 @@ type ServeCmd struct {
 	RepackThreshold float64       `help:"Segments of which less than this share is still in use are rewritten. 0 disables rewriting." default:"0.5" env:"NFS4S3_REPACK_THRESHOLD"`
 	GCMergeBelow    Size          `name:"gc-merge-below" help:"Segments with less data in use than this are copied together into larger ones, so that files written one by one do not take a request to S3 each to read. 0 disables it." default:"1MiB" env:"NFS4S3_GC_MERGE_BELOW"`
 
-	AdminListen     string        `help:"Address for the HTTP endpoint with /healthz and POST /gc. Not served when empty. It has no authentication: keep it off public networks." env:"NFS4S3_ADMIN_LISTEN"`
+	Standby         bool          `help:"Do not serve yet: follow the server that has the file system, keeping a copy of its metadata, and take over when told to, by SIGUSR1 or by POST /promote on the admin endpoint. The server that is replaced stops." env:"NFS4S3_STANDBY"`
+	StandbyInterval time.Duration `help:"How often a standby looks for changes of the metadata." default:"5s" env:"NFS4S3_STANDBY_INTERVAL"`
+
+	AdminListen     string        `help:"Address for the HTTP endpoint with /healthz, POST /gc and POST /promote. Not served when empty. It has no authentication: keep it off public networks." env:"NFS4S3_ADMIN_LISTEN"`
 	ShutdownTimeout time.Duration `help:"How long requests in progress get to finish and to be answered when the server is stopped. Their clients would send them again to the next server, which fails for a rename, a remove or a link that was done. 0 closes the connections at once." default:"10s" env:"NFS4S3_SHUTDOWN_TIMEOUT"`
 	HealthStall     time.Duration `help:"How long a change may wait for S3 before /healthz reports the server as unhealthy." default:"30s" env:"NFS4S3_HEALTH_STALL"`
 	SegmentSize     Size          `help:"Size at which a segment, the unit of upload of file data, is closed." default:"32MiB" env:"NFS4S3_SEGMENT_SIZE"`
 	InlineThreshold Size          `help:"Writes up to this size are stored with the metadata instead of in a segment." default:"4KiB" env:"NFS4S3_INLINE_THRESHOLD"`
 	InlineLimit     Size          `help:"How much data of one file may gather with the metadata before it is moved to a segment. 0 never moves it." default:"1MiB" env:"NFS4S3_INLINE_LIMIT"`
 
+	// onStandby, if set, is called when the server stands by.
+	onStandby func(*sqlitestore.Follower)
 	// onListen, if set, is called with the address the server listens on.
 	// onAdminListen is the same for the admin endpoint.
 	onAdminListen func(net.Addr)
@@ -186,8 +192,23 @@ func (cli *CLI) run(ctx context.Context, command string) error {
 // system. Opening the metadata store takes it over from any other process
 // that has it open.
 func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced func(), m *metrics) (objstore.Store, *sqlitestore.Store, error) {
+	objs, opts, err := cli.storeOptions(ctx, logger, onFenced, m)
+	if err != nil {
+		return nil, nil, err
+	}
+	meta, err := sqlitestore.Open(ctx, opts)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open the metadata store: %w", err)
+	}
+	return objs, meta, nil
+}
+
+// storeOptions opens the bucket and returns it with the options of the
+// metadata store.
+func (cli *CLI) storeOptions(ctx context.Context, logger *slog.Logger, onFenced func(), m *metrics) (objstore.Store, sqlitestore.Options, error) {
+	var none sqlitestore.Options
 	if cli.Serve.GroupCommitWindow < 0 {
-		return nil, nil, errors.New("the group commit window must not be negative")
+		return nil, none, errors.New("the group commit window must not be negative")
 	}
 	var onAttempt func(objstore.Attempt)
 	if m != nil {
@@ -195,7 +216,7 @@ func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced fu
 	}
 	s3, err := cli.openObjects(ctx, onAttempt)
 	if err != nil {
-		return nil, nil, err
+		return nil, none, err
 	}
 	var objs objstore.Store = s3
 	var onCommit func(int, time.Duration)
@@ -205,19 +226,19 @@ func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced fu
 	}
 	dir, err := cli.localDir()
 	if err != nil {
-		return nil, nil, err
+		return nil, none, err
 	}
 	// The metadata store empties its directory, so give it one that
 	// nothing else uses.
 	dir = filepath.Join(dir, "meta")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, nil, err
+		return nil, none, err
 	}
 	var lazy time.Duration
 	if cli.Serve.Async != "" && cli.Serve.Async != "none" {
 		lazy = cli.Serve.AsyncInterval
 	}
-	meta, err := sqlitestore.Open(ctx, sqlitestore.Options{
+	return objs, sqlitestore.Options{
 		ObjectStore: objs,
 		Prefix:      cli.FSID + "/meta",
 		Dir:         dir,
@@ -228,11 +249,66 @@ func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced fu
 		GroupCommitWindow: cli.Serve.GroupCommitWindow,
 		Pipeline:          cli.Serve.CommitPipeline,
 		LazyInterval:      lazy,
-	})
+	}, nil
+}
+
+// errStandbyStopped is why standBy returns when the server is stopped before
+// it was told to take over.
+var errStandbyStopped = errors.New("stopped while standing by")
+
+// standBy follows the server that has the file system until it is told to
+// take over, and then becomes the writer of the metadata store.
+func (cli *CLI) standBy(ctx context.Context, logger *slog.Logger, opts sqlitestore.Options, a *admin, m *metrics) (*sqlitestore.Store, error) {
+	f, err := sqlitestore.Follow(opts, cli.Serve.StandbyInterval)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open the metadata store: %w", err)
+		return nil, err
 	}
-	return objs, meta, nil
+	if m != nil {
+		unwatch, err := m.watchStandby(f)
+		if err != nil {
+			f.Close()
+			return nil, err
+		}
+		defer unwatch()
+	}
+	promote := make(chan struct{}, 1)
+	if a != nil {
+		a.mu.Lock()
+		a.following = f.Status
+		a.promote = func() {
+			select {
+			case promote <- struct{}{}:
+			default:
+			}
+		}
+		a.mu.Unlock()
+	}
+	sig := make(chan os.Signal, 1)
+	if signals := promoteSignals(); len(signals) > 0 {
+		signal.Notify(sig, signals...)
+		defer signal.Stop(sig)
+	}
+	logger.Info("standing by", "interval", cli.Serve.StandbyInterval.String())
+	if cli.Serve.onStandby != nil {
+		cli.Serve.onStandby(f)
+	}
+	select {
+	case <-ctx.Done():
+		f.Close()
+		return nil, errStandbyStopped
+	case <-sig:
+		logger.Info("told to take over by a signal")
+	case <-promote:
+		logger.Info("told to take over by the admin endpoint")
+	}
+	start := time.Now()
+	st := f.Status()
+	meta, err := f.Promote(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("take over the metadata store: %w", err)
+	}
+	logger.Info("took over the metadata store", "seconds", time.Since(start).Seconds(), "followed-generation", st.Generation, "followed-txid", st.TXID)
+	return meta, nil
 }
 
 // openObjects opens the bucket. onAttempt, if not nil, is told about every
@@ -441,7 +517,48 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 		}
 		logger.Info("exporting metrics")
 	}
-	objs, meta, err := cli.openStores(ctx, logger, fenced, m)
+	// The admin endpoint of a standby is there before the file system.
+	var adm *admin
+	listenAdmin := func() (func(), error) {
+		al, lerr := net.Listen("tcp", cli.Serve.AdminListen)
+		if lerr != nil {
+			return nil, lerr
+		}
+		adm = &admin{stall: cli.Serve.HealthStall}
+		adminDone := make(chan error, 1)
+		go func() { adminDone <- adm.serve(ctx, al) }()
+		logger.Info("serving the admin endpoint", "listen", al.Addr().String())
+		if cli.Serve.onAdminListen != nil {
+			cli.Serve.onAdminListen(al.Addr())
+		}
+		return func() {
+			cancel(nil)
+			if aerr := <-adminDone; aerr != nil {
+				err = errors.Join(err, fmt.Errorf("admin endpoint: %w", aerr))
+			}
+		}, nil
+	}
+	objs, storeOpts, err := cli.storeOptions(ctx, logger, fenced, m)
+	if err != nil {
+		return err
+	}
+	var meta *sqlitestore.Store
+	if cli.Serve.Standby {
+		if cli.Serve.AdminListen != "" {
+			stop, err := listenAdmin()
+			if err != nil {
+				return err
+			}
+			defer stop()
+		}
+		meta, err = cli.standBy(ctx, logger, storeOpts, adm, m)
+		if errors.Is(err, errStandbyStopped) {
+			logger.Info("shutting down")
+			return nil
+		}
+	} else if meta, err = sqlitestore.Open(ctx, storeOpts); err != nil {
+		err = fmt.Errorf("open the metadata store: %w", err)
+	}
 	if err != nil {
 		return err
 	}
@@ -539,27 +656,17 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 		}
 	}
 	if cli.Serve.AdminListen != "" {
-		al, err := net.Listen("tcp", cli.Serve.AdminListen)
-		if err != nil {
-			return err
-		}
-		a := &admin{
-			pending: func() time.Time { return meta.Stats().PendingSince },
-			stall:   cli.Serve.HealthStall,
-			gc:      func(ctx context.Context) (vfs.GCStats, error) { return fs.GC(ctx, gcOpts) },
-		}
-		adminDone := make(chan error, 1)
-		go func() { adminDone <- a.serve(ctx, al) }()
-		defer func() {
-			cancel(nil)
-			if aerr := <-adminDone; aerr != nil {
-				err = errors.Join(err, fmt.Errorf("admin endpoint: %w", aerr))
+		if adm == nil {
+			stop, err := listenAdmin()
+			if err != nil {
+				return err
 			}
-		}()
-		logger.Info("serving the admin endpoint", "listen", al.Addr().String())
-		if cli.Serve.onAdminListen != nil {
-			cli.Serve.onAdminListen(al.Addr())
+			defer stop()
 		}
+		adm.setServing(
+			func() time.Time { return meta.Stats().PendingSince },
+			func(ctx context.Context) (vfs.GCStats, error) { return fs.GC(ctx, gcOpts) },
+		)
 	}
 	l, err := net.Listen("tcp", cli.Serve.Listen)
 	if err != nil {
