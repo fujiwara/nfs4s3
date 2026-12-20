@@ -59,8 +59,8 @@ sed -n '/^# NOT RUN$/,/^# EXPECTED FAILURES$/p' /root/guest.sh | sed -n 's/^# \(
 ./check --fs nfs -E /root/exclude.txt ${XFSTESTS_ARGS:--g quick} >/root/check.log 2>&1 || true
 # What did not pass, and the summary.
 grep -v -e '^[a-z]*/[0-9]* *[0-9]*s' -e '^[a-z]*/[0-9]* *$' /root/check.log | grep -v 'not run' | tail -n 200
-echo "--- not run: $(grep -c 'not run' /root/check.log) tests, for these reasons ---"
-grep -o '\[not run\].*' /root/check.log | sed -e 's/^\[not run\] *//' -e 's/[0-9][0-9]*/N/g' | cut -c 1-100 | sort | uniq -c | sort -rn | head -n 40
+echo "--- not run: $(grep -c 'not run' /root/check.log || true) tests, for these reasons ---"
+grep -o '\[not run\].*' /root/check.log | sed -e 's/^\[not run\] *//' -e 's/[0-9][0-9]*/N/g' | cut -c 1-100 | sort | uniq -c | sort -rn | head -n 40 || true
 
 sed -n 's/^Failures: //p' /root/check.log | tr ' ' '\n' | grep . | sort >/root/failed.txt || true
 sed -n '/^# EXPECTED FAILURES$/,$p' /root/guest.sh | sed -n 's/^# \([a-z]*\/[0-9]*\)$/\1/p' | sort >/root/expected.txt
