@@ -20,6 +20,12 @@ checksum:
   name_template: "checksums.txt"
 archives:
   - name_template: "{{ .ProjectName }}_v{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    # CREDITS is written by the release workflow (gocredits) and is not in
+    # the repository.
+    files:
+      - LICENSE
+      - CREDITS
+      - README.md
 snapshot:
   version_template: "{{ .Tag }}-next"
 changelog:

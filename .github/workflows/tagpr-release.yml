@@ -34,6 +34,10 @@ jobs:
         with:
           go-version: "1.27"
         if: ${{ steps.tagpr.outputs.tag != '' || github.event_name == 'workflow_dispatch' }}
+      # The licenses of what the binary is built from, for the archives.
+      - name: Generate CREDITS
+        uses: Songmu/gocredits@b80b6774909e4d94a218a3eb7c6f264d56c9d0fe # v1.1.0
+        if: ${{ steps.tagpr.outputs.tag != '' || github.event_name == 'workflow_dispatch' }}
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:

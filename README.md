@@ -245,6 +245,8 @@ The design is in [docs/design.md](docs/design.md) and is kept up to date with th
 
 MIT
 
+The archives of a release hold `CREDITS`, the licenses of the modules the binary is built from, which the release workflow writes with [gocredits](https://github.com/Songmu/gocredits).
+
 ## Author
 
 fujiwara
