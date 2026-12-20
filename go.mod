@@ -23,7 +23,6 @@ require (
 	golang.org/x/sys v0.51.0
 	google.golang.org/protobuf v1.36.12
 	modernc.org/sqlite v1.64.0
-	slatedb.io/slatedb-go v0.18.1
 )
 
 require (

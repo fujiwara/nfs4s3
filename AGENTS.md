@@ -5,7 +5,6 @@
 - S3 is the only durable store, and the server must run on S3-compatible storage. Do not depend on features only AWS has (S3 Express One Zone, directory buckets).
 - By default a change that was acknowledged is in S3. Anything that weakens this must be an option that is off by default (see `--async`).
 - The S3 server for tests is versitygw. Do not use MinIO.
-- The SlateDB metadata store is not built or tested by default. Leave it alone unless asked.
 
 ## Recording decisions
 

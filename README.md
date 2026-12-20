@@ -13,9 +13,8 @@ Work in progress. The server can be mounted, clients keep their open files and l
 | `internal/objstore` | Object store abstraction with conditional writes (`If-None-Match`, `If-Match`), an S3 implementation, an in-memory implementation for tests, and a wrapper that counts requests and injects failures |
 | `internal/metastore` | Interface of the metadata store: `Get`, `MultiGet`, `Scan`, `Commit`, `Close`, and the `ErrFenced` error |
 | `internal/metastore/sqlitestore` | Metadata store on SQLite, replicated by [Litestream](https://litestream.io/) embedded as a library. Pure Go |
-| `internal/metastore/slatedbstore` | Metadata store on [SlateDB](https://slatedb.io/). Needs cgo and a shared library, so it is only built with the `slatedb` build tag |
 | `internal/metastore/memstore` | Metadata store in memory, for tests |
-| `internal/metastore/metastoretest` | Conformance suite and benchmark that both metadata stores run |
+| `internal/metastore/metastoretest` | Conformance suite and benchmark that the metadata stores run |
 | `internal/segment` | Format of the data segments: writer, range reads, checksums |
 | `internal/blockcache` | Cache of segments in blocks, in memory and on local disk |
 | `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles, the consistency check, and the garbage collection |
@@ -23,7 +22,7 @@ Work in progress. The server can be mounted, clients keep their open files and l
 | `internal/rpc` | ONC RPC server over TCP with AUTH_SYS |
 | `internal/nfs4` | NFSv4.1 server: COMPOUND, sessions with a reply cache, attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
 
-The server uses the SQLite metadata store. The SlateDB one is kept as an alternative and is not built or tested by default. What the system is and how its parts fit is in [docs/design.md](docs/design.md); why each thing was decided, and what was measured, in the ADRs of [docs/ADR/](docs/ADR/).
+What the system is and how its parts fit is in [docs/design.md](docs/design.md); why each thing was decided, and what was measured, in the ADRs of [docs/ADR/](docs/ADR/).
 
 ## Usage
 
@@ -197,9 +196,8 @@ By default a change is in S3 when the client gets its answer: creating, removing
 ## Development
 
 ```console
-$ make test          # everything except the SlateDB metadata store
-$ make test-slatedb  # the SlateDB metadata store
-$ make bench         # commit benchmark of both metadata stores
+$ make test
+$ make bench         # commit benchmark of the metadata store
 $ make test-linux-client  # mount the server from a Linux VM and run git on it
 $ make test-pynfs         # run the pynfs NFSv4.1 protocol tests against the server
 $ make test-pjdfstest     # run pjdfstest (POSIX semantics) on a mount in the Linux VM
@@ -208,8 +206,6 @@ $ make test-tla           # model-check the TLA+ specifications in tla/ (needs J
 ```
 
 CI runs `make test` and `make test-tla` on every push. The tests with a client and the soak test run in the `long test` workflow: once a week on `main`, and when started by hand (`gh workflow run "long test"`, with `-f soak_seconds=N` for another duration).
-
-`make test-slatedb` and `make bench` first build the `slatedb_uniffi` shared library from the SlateDB sources into `lib/`, at the version `go.mod` requires. This needs `git` and `rustup`, and takes a few minutes the first time.
 
 `make test-linux-client` boots an Ubuntu cloud image in QEMU, which it downloads into `.cache/` the first time. It needs `docker`, `qemu-system-x86_64` with KVM, `curl` and `python3`, and no root.
 

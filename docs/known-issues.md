@@ -46,7 +46,6 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 - **`--group-commit-window` holds up the changes that do not wait.** With `--async`, a change that arrives within the window is applied when it ends. An upload no longer holds them up ([ADR 0030](ADR/0030-apply-during-uploads.md)): on EC2, unpacking a tree and creating files with `--async all` took half the time after it.
 - **`--async` has not been killed on a real S3 or with a client.** It ran on EC2 in the benchmarks, where the server was stopped and not killed. The soak test with a real client has no check that fits it when the server is killed: it expects every acknowledged change to be there afterwards. `TestAsyncCrashes` checks what `--async` does promise, without a client.
 - **LTX files are buffered in memory** by the replica client before upload, and when they are read: up to 1 MiB each in memory, larger ones in a file below `--dir`. A restore opens every file of its plan at once, so it needs room for all of them: a few times the size of the database on the disk at worst. See [ADR 0025](ADR/0025-restore-requests.md).
-- **The SlateDB store is not tested in CI** and may drift from the interface.
 
 ## Monitoring
 

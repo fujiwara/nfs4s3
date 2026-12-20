@@ -1,26 +1,16 @@
-.PHONY: clean test test-slatedb test-linux-client test-pjdfstest test-pynfs test-soak test-tla bench install dist
-
-# The SlateDB metadata store links against a shared library through cgo.
-SLATEDB_ENV = CGO_ENABLED=1 CGO_LDFLAGS="-L$(CURDIR)/lib" LD_LIBRARY_PATH="$(CURDIR)/lib" DYLD_LIBRARY_PATH="$(CURDIR)/lib"
+.PHONY: clean test test-linux-client test-pjdfstest test-pynfs test-soak test-tla bench install dist
 
 nfs4s3: go.* *.go
 	go build -o $@ ./cmd/nfs4s3
 
 clean:
-	rm -rf nfs4s3 dist/ lib/ .cache/
+	rm -rf nfs4s3 dist/ .cache/
 
 test:
 	go test -v ./...
 
-lib/slatedb.version: go.mod scripts/build-slatedb.sh
-	./scripts/build-slatedb.sh
-
-test-slatedb: lib/slatedb.version
-	$(SLATEDB_ENV) go test -v -tags slatedb ./internal/metastore/slatedbstore/
-
-bench: lib/slatedb.version
+bench:
 	go test -run '^$$' -bench . -benchtime 3s ./internal/metastore/sqlitestore/
-	$(SLATEDB_ENV) go test -tags slatedb -run '^$$' -bench . -benchtime 3s ./internal/metastore/slatedbstore/
 
 # Mounts the server from a Linux virtual machine. Needs docker and QEMU with KVM.
 test-linux-client:
