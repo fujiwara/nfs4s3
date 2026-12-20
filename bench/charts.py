@@ -21,10 +21,9 @@ def number(v):
     return f"{v:,.0f}" if v >= 10 else f"{v:g}"
 
 
-def better(x, y, longer):
-    """An arrow that says which way is better, with the word, ending at x."""
+def better(a, y, longer):
+    """An arrow that says which way is better, with the word, from a on."""
     word = "longer is better" if longer else "shorter is better"
-    a = x - 118
     if longer:
         arrow = f'M{a},{y} h22 M{a + 16},{y - 5} l7,5 l-7,5'
     else:
@@ -46,7 +45,14 @@ def chart(name, title, subtitle, panels, longer):
     for heading, rows in panels:
         y += 26
         out.append(f'<text x="16" y="{y}" font-size="13.5" font-weight="600" fill="{TEXT}">{html.escape(heading)}</text>')
-        out.append(better(WIDTH - 16, y - 4.5, longer))
+        if longer:
+            # At the long end of the bars.
+            out.append(better(WIDTH - 134, y - 4.5, True))
+        else:
+            # At the short end, where the bars begin, on a line of its own:
+            # the heading may reach that far.
+            y += 19
+            out.append(better(LABELS, y - 4.5, False))
         y += 10
         top = y
         most = max(v for _, v, _, _ in rows)
