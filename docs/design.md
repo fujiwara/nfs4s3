@@ -112,7 +112,7 @@ The metadata store is an ordered key-value store with a small contract ([ADR 000
 
 Nothing above the store depends on more than this: no transactions with conflict detection, no SQL beyond one table of keys and values.
 
-The store is SQLite, replicated by Litestream, which is embedded as a library. The build is pure Go. A store on SlateDB exists behind a build tag; it is not built or tested by default.
+The store is SQLite, replicated by Litestream, which is embedded as a library. The build is pure Go, and this is the only store ([ADR 0033](ADR/0033-remove-slatedb.md)); the layers above reach it through an interface.
 
 - SQLite has one table of keys and values. All writes go through one loop, the commit loop.
 - A commit is applied to the local database first and uploaded then. A reader sees it when it is applied. The VFS keeps this from mattering: whoever makes a change holds the locks of the inodes it changes until the upload has arrived ([ADR 0003](ADR/0003-m1-vfs.md), [ADR 0007](ADR/0007-m5-data-path.md)).
