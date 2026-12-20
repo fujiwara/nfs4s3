@@ -1,6 +1,6 @@
 # The tests that take long or need a virtual machine: clients of several
 # Linux distributions and of FreeBSD on a mount, pjdfstest, Connectathon,
-# xfstests, pynfs, and the soak test. They run once a week on main,
+# NFStest, xfstests, pynfs, and the soak test. They run once a week on main,
 # and when started by hand.
 name: long test
 on:
@@ -69,6 +69,10 @@ jobs:
             id: cthon
             target: test-cthon
             timeout: 45
+          - name: NFStest
+            id: nfstest
+            target: test-nfstest
+            timeout: 100
           - name: xfstests
             id: xfstests
             target: test-xfstests

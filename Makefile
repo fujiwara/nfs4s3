@@ -1,4 +1,4 @@
-.PHONY: clean test test-linux-client test-freebsd-client test-pjdfstest test-cthon test-xfstests test-pynfs test-soak test-tla bench install dist
+.PHONY: clean test test-linux-client test-freebsd-client test-pjdfstest test-cthon test-nfstest test-xfstests test-pynfs test-soak test-tla bench install dist
 
 nfs4s3: go.* *.go
 	go build -o $@ ./cmd/nfs4s3
@@ -29,6 +29,10 @@ test-pjdfstest:
 # Runs the Connectathon suite (cthon04) on a mount in the Linux virtual machine.
 test-cthon:
 	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-cthon.sh TIMEOUT=1800 scripts/linux-client-test.sh
+
+# Runs NFStest (nfstest_posix and nfstest_lock) in the Linux virtual machine.
+test-nfstest:
+	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-nfstest.sh TIMEOUT=5400 scripts/linux-client-test.sh
 
 # Runs the tests of xfstests for NFS on mounts in the Linux virtual machine:
 # those of the group "quick", or the ones named in XFSTESTS_ARGS.
