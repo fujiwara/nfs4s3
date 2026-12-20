@@ -5,6 +5,9 @@
 #   bench/run.sh smoke       every step at a small size, to see that it works
 #   bench/run.sh full        the run of the plan
 #   bench/run.sh variations  the settings of nfs4s3 that the plan varies
+#   bench/run.sh small       small files that are read after a restart
+#   bench/run.sh tree        a large tree, written while the collection runs
+#   bench/run.sh writes      the random writes of full and the start after them
 #
 # It needs the aws CLI with credentials for the account (AWS_PROFILE), jq, go
 # and the state of Terraform. The instances are reached through Systems
@@ -115,6 +118,8 @@ for bs in $RAND_BS; do
         read_phases+=" read-rand-cold-$bs-$depth"
     done
 done
+# A tree that is kept (KEEP_URL) is read once, on a server that kept nothing.
+test -z "${KEEP_URL:-}" || read_phases+=" read-kept"
 read_phases+=" read-rand-warm"
 failed=()
 for target in $targets; do

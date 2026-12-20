@@ -151,7 +151,8 @@ The metadata is one database, which the server restores from S3 when it starts: 
 A write up to `--inline-threshold` is stored in the database, which saves a request to S3 when it is synced. Values of 1 to 4 KiB take a page of 4 KiB each there. In a tree of many small files (a tenth to a third of the files of a system or a source tree are that size) the database is then about 1.8 KB per file; with `--inline-threshold 900` it is 0.5 KB.
 
 - Few, large files: leave the default.
-- Many small files: `--inline-threshold 900`. With `--async all` nothing measured got slower. Without `--async`, a writer that syncs every small write does about half as many a second (10 against 18, with 40 ms per request to S3).
+- Many small files: `--inline-threshold 900`. Without `--async`, a writer that syncs every small write alone does about half as many a second (13 against 24 on EC2); 16 such writers do as many as before.
+- With `--async all` and many small writes that are synced: `--inline-threshold 900`. With the default they all go into the database, which reached 1.3 GB in nine minutes on EC2, and the server then took 51 s to start; with 900 bytes it was 64 MB and 3 s.
 
 The threshold can be changed at any start and holds for what is written from then on. The measurements are in [docs/sizing.md](docs/sizing.md).
 

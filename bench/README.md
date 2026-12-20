@@ -6,7 +6,7 @@ What is measured and why is in [docs/bench-plan.md](../docs/bench-plan.md). This
 |---|---|
 | `terraform/` | the VPC, the two instances, the bucket and EFS |
 | `run.sh` | drives a run from the local machine, through Systems Manager |
-| `profiles/` | the sizes and the targets of a run: `smoke.env`, `full.env`, `sync.env`, `variations.env` |
+| `profiles/` | the sizes and the targets of a run: `smoke.env`, `full.env`, `sync.env`, `variations.env`, `small.env`, `tree.env`, `writes.env` |
 | `fio/` | the fio job files; the sizes come from the profile |
 | `remote/` | what runs on the instances: `targets.sh` says what each target is |
 | `summarize.py` | turns the results into tables |
@@ -21,6 +21,9 @@ $ bench/run.sh smoke                # about half an hour: does every step work?
 $ bench/run.sh full                 # the run of the plan
 $ bench/run.sh sync                 # what waits for S3: nfs4s3 by default, its write settings, ZeroFS with sync_writes
 $ bench/run.sh variations           # nconnect and --read-ahead, at the sizes of full
+$ bench/run.sh small                # small files read after a restart: the merging of small segments, --inline-threshold
+$ bench/run.sh writes               # the random writes of full and the start after them, with two inline thresholds
+$ bench/run.sh tree                 # the Linux tree unpacked and read, with little else
 $ terraform -chdir=bench/terraform destroy
 ```
 
@@ -30,7 +33,7 @@ The instances cost by the hour, so the first run is `smoke`: every target and ev
 
 `TARGETS="nfs4s3 zerofs-nfs" bench/run.sh smoke` runs only those targets, for example the ones that failed. To make a run longer, copy a profile and change it: `RUNTIME`, `SEQ_MB`, `SMALL_FILES` and `REPEAT` are what the time depends on, and `TARGETS` is the list of targets. `DRY_RUN=1 bench/run.sh smoke` prints what would run where, without AWS.
 
-The instances shut themselves down 12 hours after their first boot (`max_hours`), so that a run that was forgotten stops costing. After that, `terraform destroy` and `apply` again: the local disk of the server does not come back.
+The instances shut themselves down 12 hours after their first boot (`max_hours`), so that a run that was forgotten stops costing. After that, `terraform destroy` and `apply` again: the local disk of the server does not come back. Or start them and do by hand what the first boot did: format the local disk of the server and mount it at `/data`, `mkdir /data/metrics` for the collector and restart it, and `shutdown -h +720` on both.
 
 `run.sh` creates nothing in AWS but objects in the bucket of the run, which expire after a day.
 
@@ -45,6 +48,8 @@ For each target, one after the other:
    - *Cold* is the first pass of a sequential read, and the one random read job of a phase. A long random read job is cold only at its beginning: what it reads stays with the server.
    - *Warm* is the sequential read again, and the random reads after the whole file was read once.
 5. The server is stopped; `nfs4s3 fsck --verify-data` checks what is in the bucket.
+
+A profile with `KEEP_URL` unpacks that tree at the end of the writes, waits `KEEP_SETTLE` seconds for what the server does in the background, and reads all its files in a phase of its own, `read-kept`, after a start with nothing kept.
 
 Mountpoint runs only what creates and reads whole files. On EFS the jobs are bounded by size and run once, because it charges by the byte.
 

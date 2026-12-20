@@ -51,6 +51,20 @@ func (g *gateStore) Put(ctx context.Context, key string, body io.Reader, opts ob
 	return g.Store.Put(ctx, key, body, opts)
 }
 
+// release lets through the uploads that are held back and have no answer
+// yet, and those that begin from now on.
+func (g *gateStore) release() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.held = false
+	for _, gate := range g.gates {
+		select {
+		case gate.pass <- nil:
+		default:
+		}
+	}
+}
+
 // waitGates waits until n uploads are held back and returns them in the
 // order in which they began.
 func (g *gateStore) waitGates(t *testing.T, n int) []*gate {

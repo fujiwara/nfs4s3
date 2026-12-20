@@ -6,12 +6,17 @@
 (* A request is a batch that waits for S3 (Commit), a batch that is        *)
 (* answered when it is applied to the local database (CommitLazy), or no   *)
 (* batch at all (Sync), which asks that everything applied before it be in *)
-(* S3.  The loop takes the requests that wait as a group, applies their    *)
-(* batches in one transaction and answers the lazy ones.  If nobody in the *)
-(* group waits, that is all: it counts the batches as not synced, and a    *)
-(* timer makes it sync later.  Otherwise it uploads, which takes with it   *)
-(* everything that was applied, and answers the group.  A group with       *)
-(* nothing to upload, by that count, is answered without an upload.        *)
+(* S3.  The loop takes the requests that wait, applies their batches in    *)
+(* one transaction and answers the lazy ones.  The others join the next    *)
+(* group.                                                                  *)
+(*                                                                         *)
+(* One upload is under way at a time, and the loop goes on taking requests *)
+(* meanwhile.  An upload begins when none is under way and the next group  *)
+(* has someone who waits, or the timer of the lazy batches fired, or the   *)
+(* store ends.  It takes with it what was applied when it began: what is   *)
+(* applied after that may or may not be in it.  When it has arrived, the   *)
+(* group that began it is answered.  A group with nothing to upload, by    *)
+(* the count of the loop, is answered without an upload.                   *)
 (*                                                                         *)
 (* An upload is tried until it succeeds.  Only the end of the store ends   *)
 (* the tries: then the group is answered with an error, and its batches,   *)
@@ -22,24 +27,36 @@
 (* batches of the group that was given up, and a Sync behind it was        *)
 (* answered as if there were nothing to upload.                            *)
 (*                                                                         *)
-(* Not in the model: the pipeline, which uploads groups while earlier ones *)
-(* are on their way (Takeover.tla has it), and fencing, after which no     *)
-(* group is applied.                                                       *)
+(* Joins: a request that is taken while an upload is under way is answered *)
+(* with that upload.  That is wrong, and what the loop must not do now     *)
+(* that it takes requests during an upload: the upload began before the    *)
+(* batch was applied.                                                      *)
+(*                                                                         *)
+(* Not in the model: the pipeline, with which an upload counts as begun    *)
+(* for the next one before it has arrived (Takeover.tla has it), and       *)
+(* fencing, after which no group is applied.                               *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS MaxBatches,
-          Sticky
+          Sticky,
+          Joins
 
 VARIABLES applied,    \* how many batches are in the local database
           durable,    \* how many of them are in S3
-          unsynced,   \* the count of the loop: batches that were applied and not uploaded
+          unsynced,   \* the count of the loop: batches applied since the last upload began
+          waits,      \* someone in the next group waits for S3
+          due,        \* the timer of the lazy batches fired
+          uploading,  \* an upload is under way
+          cover,      \* how many batches were applied when it began
+          answer,     \* how many batches the group it answers is behind; 0: nobody waits
           promised,   \* how many batches the requests that were told "in S3" were behind
           closing,    \* the store is asked to end
           failed,     \* an upload was given up
           done        \* the loop has ended
 
-vars == <<applied, durable, unsynced, promised, closing, failed, done>>
+vars == <<applied, durable, unsynced, waits, due, uploading, cover, answer,
+          promised, closing, failed, done>>
 
 Kinds == {"commit", "lazy", "sync"}
 
@@ -47,6 +64,11 @@ Init ==
     /\ applied = 0
     /\ durable = 0
     /\ unsynced = 0
+    /\ waits = FALSE
+    /\ due = FALSE
+    /\ uploading = FALSE
+    /\ cover = 0
+    /\ answer = 0
     /\ promised = 0
     /\ closing = FALSE
     /\ failed = FALSE
@@ -54,46 +76,90 @@ Init ==
 
 Max(a, b) == IF a > b THEN a ELSE b
 
-\* The loop takes a group: some requests, or none when the timer fired or
-\* when it is the last one.  last: the store ends with this group.
-Group(kinds, last) ==
+Refuses == Sticky /\ failed
+
+\* The loop takes some requests, also while an upload is under way.
+Take(kinds) ==
     /\ ~done
-    /\ last => closing
-    /\ kinds = {} => (last \/ unsynced > 0)
-    /\ done' = last
-    /\ UNCHANGED closing
-    /\ IF Sticky /\ failed
-         THEN UNCHANGED <<applied, durable, unsynced, promised, failed>>
+    /\ kinds # {}
+    /\ UNCHANGED <<durable, due, uploading, cover, promised, closing, failed, done>>
+    /\ IF Refuses
+         THEN UNCHANGED <<applied, unsynced, waits, answer>>
          ELSE LET batches == Cardinality(kinds \cap {"commit", "lazy"})
                   now == applied + batches
-                  waits == kinds \cap {"commit", "sync"} # {}
-                  sync == waits \/ kinds = {} \/ last
+                  w == kinds \cap {"commit", "sync"} # {}
               IN /\ now <= MaxBatches
                  /\ applied' = now
-                 /\ IF ~sync
-                      THEN /\ unsynced' = unsynced + batches
-                           /\ UNCHANGED <<durable, promised, failed>>
-                      ELSE IF batches + unsynced = 0
-                             THEN \* Nothing to upload, by the count.
-                                  /\ promised' = IF waits THEN Max(promised, now) ELSE promised
-                                  /\ UNCHANGED <<durable, unsynced, failed>>
-                             ELSE \/ /\ durable' = now
-                                     /\ unsynced' = 0
-                                     /\ promised' = IF waits THEN Max(promised, now) ELSE promised
-                                     /\ UNCHANGED failed
-                                  \/ \* The tries end with the store.
-                                     /\ closing
-                                     /\ failed' = TRUE
-                                     /\ UNCHANGED <<durable, unsynced, promised>>
+                 /\ IF Joins /\ uploading /\ w
+                      THEN /\ answer' = now
+                           /\ UNCHANGED <<unsynced, waits>>
+                      ELSE /\ unsynced' = unsynced + batches
+                           /\ waits' = (waits \/ w)
+                           /\ UNCHANGED answer
+
+\* The time that lazy batches may wait is over.
+Timer ==
+    /\ ~done
+    /\ unsynced > 0
+    /\ ~due
+    /\ due' = TRUE
+    /\ UNCHANGED <<applied, durable, unsynced, waits, uploading, cover, answer,
+                   promised, closing, failed, done>>
+
+\* No upload is under way and the next group has a reason for one.
+Begin ==
+    /\ ~done
+    /\ ~uploading
+    /\ ~Refuses
+    /\ waits \/ due \/ (closing /\ unsynced > 0)
+    /\ waits' = FALSE
+    /\ due' = FALSE
+    /\ UNCHANGED <<applied, durable, closing, failed, done>>
+    /\ IF unsynced = 0
+         THEN \* Nothing to upload, by the count.
+              /\ promised' = IF waits THEN Max(promised, applied) ELSE promised
+              /\ UNCHANGED <<unsynced, uploading, cover, answer>>
+         ELSE /\ uploading' = TRUE
+              /\ cover' = applied
+              /\ answer' = IF waits THEN applied ELSE 0
+              /\ unsynced' = 0
+              /\ UNCHANGED promised
+
+\* The upload has arrived, or its tries ended with the store.
+End ==
+    /\ uploading
+    /\ uploading' = FALSE
+    /\ UNCHANGED <<applied, unsynced, waits, due, cover, answer, closing, done>>
+    /\ \/ /\ durable' = cover
+          /\ promised' = Max(promised, answer)
+          /\ UNCHANGED failed
+       \/ /\ closing
+          /\ failed' = TRUE
+          /\ UNCHANGED <<durable, promised>>
 
 Close ==
     /\ ~closing
     /\ closing' = TRUE
-    /\ UNCHANGED <<applied, durable, unsynced, promised, failed, done>>
+    /\ UNCHANGED <<applied, durable, unsynced, waits, due, uploading, cover, answer,
+                   promised, failed, done>>
+
+\* The loop ends when nothing is left for it to upload.
+Done ==
+    /\ closing
+    /\ ~done
+    /\ ~uploading
+    /\ Refuses \/ (unsynced = 0 /\ ~waits)
+    /\ done' = TRUE
+    /\ UNCHANGED <<applied, durable, unsynced, waits, due, uploading, cover, answer,
+                   promised, closing, failed>>
 
 Next ==
-    \/ \E kinds \in SUBSET Kinds, last \in BOOLEAN : Group(kinds, last)
+    \/ \E kinds \in SUBSET Kinds : Take(kinds)
+    \/ Timer
+    \/ Begin
+    \/ End
     \/ Close
+    \/ Done
 
 Spec == Init /\ [][Next]_vars
 

@@ -212,12 +212,13 @@ type commitRequest struct {
 	err  chan error
 }
 
-// group is the requests that share one transaction and one sync.
+// group is the requests that share one sync.
 type group struct {
 	// requests are the ones that wait for the object store.
 	requests []*commitRequest
 	// batches counts the batches that the sync of the group persists.
 	batches int
+	// start is when the group began to wait for the object store.
 	start   time.Time
 	uploads uploads
 	// idle groups found nothing to sync: they wait for the groups
@@ -425,6 +426,10 @@ func openSQL(dbPath string, readOnly bool) (*sql.DB, error) {
 	q := url.Values{}
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "journal_mode(wal)")
+	// The local files are a cache of the replica, which every start
+	// throws away: nothing reads them after a crash. So a commit need
+	// not reach the disk, only Litestream, which reads the files.
+	q.Add("_pragma", "synchronous(off)")
 	if readOnly {
 		q.Add("_pragma", "query_only(1)")
 	} else {
@@ -716,120 +721,157 @@ func (s *Store) request(ctx context.Context, req *commitRequest) error {
 	}
 }
 
-// commitLoop is the only goroutine that writes to SQLite and syncs. The
-// requests that arrive while one sync is running form the next group, and
-// Litestream ships each group as one LTX file.
+// commitLoop is the only goroutine that writes to SQLite, and it decides
+// when a sync begins. One sync runs at a time, on a goroutine of its own:
+// the loop goes on applying the requests that arrive meanwhile, and answers
+// the lazy ones, so that an upload holds up nobody who does not wait for it.
 //
-// A group is not answered here: it goes to settleLoop, and the next group is
-// taken up meanwhile. With a pipeline its upload has only begun by then, so
-// the uploads of several groups overlap.
+// The requests that wait for the object store form the next group. Its sync
+// begins when the one under way has returned, and Litestream ships what was
+// applied until then as one LTX file. A request is never answered with the
+// sync that was under way when it was applied: that sync may have read the
+// database before. See tla/Lazy.tla.
 //
-// Lazy requests are answered here, when their batches are committed locally.
-// A group of nothing else is not synced: its batches go with the next sync,
-// which a request that waits for the object store brings, or the time that
-// lazy batches may wait.
+// A group is not answered here: it goes to settleLoop. With a pipeline its
+// sync returns when the upload has only begun, so the uploads of several
+// groups overlap.
+//
+// A group that nobody waits for is not synced: its batches go with the next
+// sync, which a request that waits for the object store brings, or the time
+// that lazy batches may wait.
 func (s *Store) commitLoop() {
 	defer close(s.settling)
 	var (
-		// unsynced counts the batches that are committed locally only,
-		// and due is when they are synced at the latest.
-		unsynced int
-		timer    *time.Timer
-		due      <-chan time.Time
+		// next is the group that the next sync is for: its requests
+		// wait for the object store, and its batches are all that were
+		// applied since the last sync began.
+		next = &group{}
+		// due is when the batches of next are synced at the latest, and
+		// expired that this time has come.
+		timer   *time.Timer
+		due     <-chan time.Time
+		expired bool
+		// syncing is the group whose sync is under way.
+		syncing *group
+		synced  = make(chan error, 1)
 		// failed is why an upload was given up. Its batches are
 		// applied and not in S3, and neither is anything after
 		// them: no later request is answered as done. See
 		// tla/Lazy.tla.
 		failed error
+		open   = true
 	)
 	for {
-		g := &group{}
-		open, expired := true, false
-		select {
-		case req, ok := <-s.requests:
-			if open = ok; ok {
-				g.requests = append(g.requests, req)
-			}
-		case <-due:
-			expired = true
-		}
-		g.start = time.Now()
-		if s.window > 0 && len(g.requests) > 0 && !g.requests[0].lazy {
-			g.requests = s.collect(g.requests)
-		}
-	drain:
-		for open && len(g.requests) < maxGroupSize {
-			select {
-			case next, ok := <-s.requests:
-				if !ok {
-					// Sync what is left, then end.
-					open = false
-					break drain
-				}
-				g.requests = append(g.requests, next)
-			default:
-				break drain
-			}
-		}
-		if failed != nil {
-			for _, r := range g.requests {
-				r.err <- failed
-			}
-			if !open {
-				return
-			}
-			continue
-		}
-		// The requests that wait for the object store stay in the group.
-		var waiting, lazy []*commitRequest
-		for _, r := range g.requests {
-			if r.batch != nil {
-				g.batches++
-			}
-			if r.lazy {
-				lazy = append(lazy, r)
-			} else {
-				waiting = append(waiting, r)
-			}
-		}
-		sync := len(waiting) > 0 || expired || !open
-		if sync {
-			s.notePending(g)
-		}
-		err := s.apply(g.requests)
-		for _, r := range lazy {
-			r.err <- err
-		}
-		g.requests = waiting
-		switch {
-		case err != nil:
-			s.answer(g, err)
-		case !sync:
-			unsynced += g.batches
-			if due == nil {
-				timer = time.NewTimer(s.lazy)
-				due = timer.C
-			}
-		default:
-			g.batches += unsynced
-			if g.batches == 0 {
-				g.idle = true
-			} else if err := s.syncUntilDone(context.Background(), &g.uploads); err != nil {
-				failed = err
-				s.answer(g, err)
-				break
-			}
-			unsynced = 0
+		if syncing == nil && failed == nil && (len(next.requests) > 0 || expired || !open && next.batches > 0) {
+			g := next
+			next = &group{}
+			expired = false
 			if due != nil {
 				timer.Stop()
 				due = nil
 			}
-			s.settling <- g
+			s.notePending(g)
+			if g.batches == 0 {
+				// Nothing was applied since the last sync began,
+				// and that sync has returned.
+				g.idle = true
+				s.settling <- g
+				continue
+			}
+			syncing = g
+			go func() { synced <- s.syncUntilDone(context.Background(), &g.uploads) }()
 		}
-		if !open {
+		if !open && syncing == nil {
 			return
 		}
+		requests := s.requests
+		if !open {
+			requests = nil
+		}
+		select {
+		case req, ok := <-requests:
+			if !ok {
+				open = false
+				break
+			}
+			var taken []*commitRequest
+			taken, open = s.gather(req)
+			if failed != nil {
+				for _, r := range taken {
+					r.err <- failed
+				}
+				break
+			}
+			var waiting, lazy []*commitRequest
+			batches := 0
+			for _, r := range taken {
+				if r.batch != nil {
+					batches++
+				}
+				if r.lazy {
+					lazy = append(lazy, r)
+				} else {
+					waiting = append(waiting, r)
+				}
+			}
+			err := s.apply(taken)
+			for _, r := range lazy {
+				r.err <- err
+			}
+			if err != nil {
+				for _, r := range waiting {
+					r.err <- err
+				}
+				break
+			}
+			if len(waiting) > 0 {
+				s.notePending(next)
+			}
+			next.requests = append(next.requests, waiting...)
+			next.batches += batches
+			if next.batches > 0 && due == nil && !expired {
+				timer = time.NewTimer(s.lazy)
+				due = timer.C
+			}
+		case <-due:
+			due = nil
+			expired = true
+		case err := <-synced:
+			g := syncing
+			syncing = nil
+			if err != nil {
+				// What next holds was applied behind it.
+				failed = err
+				s.answer(g, err)
+				s.answer(next, err)
+				next = &group{}
+				break
+			}
+			s.settling <- g
+		}
 	}
+}
+
+// gather returns the requests that one transaction applies: the first, and
+// those that have arrived by now, or within the window. It reports false
+// when no more requests come.
+func (s *Store) gather(first *commitRequest) (_ []*commitRequest, open bool) {
+	requests := []*commitRequest{first}
+	if s.window > 0 && !first.lazy {
+		requests = s.collect(requests)
+	}
+	for len(requests) < maxGroupSize {
+		select {
+		case next, ok := <-s.requests:
+			if !ok {
+				return requests, false
+			}
+			requests = append(requests, next)
+		default:
+			return requests, true
+		}
+	}
+	return requests, true
 }
 
 // settleLoop answers the groups in the order of their commits, each when it
@@ -865,8 +907,13 @@ func (s *Store) answer(g *group, err error) {
 	}
 }
 
-// notePending records that a group waits for the object store.
+// notePending records that a group waits for the object store, from now on.
+// Noting a group again changes nothing.
 func (s *Store) notePending(g *group) {
+	if !g.start.IsZero() {
+		return
+	}
+	g.start = time.Now()
 	s.pendingMu.Lock()
 	s.pending = append(s.pending, g)
 	s.pendingMu.Unlock()

@@ -33,7 +33,8 @@ nfs4s3() {
 }
 
 wait_for_port() {
-    for _ in $(seq 600); do
+    # A start restores the metadata from S3: a minute for 2 GB.
+    for _ in $(seq 3000); do
         if (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; then
             return 0
         fi

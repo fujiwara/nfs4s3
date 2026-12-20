@@ -40,12 +40,19 @@ The first column is from a run without the pause and with the default interval o
 - `TestGCMergesSmallSegments`: 30 files written one by one are 30 segments, one after two runs, and a server that starts then reads them all with at most 2 requests.
 - The model: `Gc.move.cfg` 59,164 states; with two writes and a move 9.4 million, once.
 
+## On EC2
+
+Measured on 2026-12-19, see [bench-results.md](../bench-results.md#nfs4s3-again-2026-12-19).
+
+- A tree of 4,463 files is read after a restart in 1.8 s with the merge and 4.7 s without, 1.7 s when read again. A `GET` of a small range takes 25 to 30 ms there, not the 40 ms of the local runs.
+- **The first version was wrong in a way the local runs did not show.** It pointed each file to its copy with a commit of its own, one after the other, each waiting for S3: 139 ms a file. While a client unpacked the Linux tree with `--async all`, a run merged 5,351 files in 12 minutes, the commit loop was busy all that time, and the client's changes, which do not wait for S3, waited for the loop: the tree took 1,964 s instead of 464. The commits of a merge now run 64 at a time and share uploads (`TestGCMergeSharesUploads`): the same run takes 58 s and the tree 506 s. The order of the steps for one file is as before, and so is the model.
+
 ## Consequences
 
 - Data of small files is written twice, and read once more, in the background: one `GET` per small segment, 16 at a time, and one `PUT` per segment that results. `RepackLimit` (1 GiB a run) bounds it.
 - Until the run after they were written, small files are a segment each. A read in that time, without the cache, takes a request each as before.
 - A file that is rewritten all the time is copied for nothing now and then.
 - The number of objects in S3 goes down to about one per 32 MiB of small files.
-- Not verified: on a real S3; with millions of small segments in one run (the extents of the chosen segments are held in memory, about 100 bytes each); how reads fare while a merge runs.
+- Not verified: with millions of small segments in one run (the extents of the chosen segments are held in memory, about 100 bytes each); how reads fare while a merge runs.
 - The measurements of the database, of the thresholds and of the table with rowids are in [sizing.md](../sizing.md).
 - Not decided: lowering `--inline-threshold`. With the merge, what it still costs in default mode is the `fsync` of small writes, which then takes an upload of a segment besides the commit.

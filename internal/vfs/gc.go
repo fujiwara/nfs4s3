@@ -660,8 +660,12 @@ func (fs *FS) merge(ctx context.Context, opts GCOptions, small []*gcSegment, sta
 	return nil
 }
 
-// repackReaders is how many extents are read at a time for a move.
-const repackReaders = 16
+// repackReaders is how many extents are read at a time for a move, and
+// repackCommits how many files are pointed to their copies at a time.
+const (
+	repackReaders = 16
+	repackCommits = 64
+)
 
 // repackExtents copies extents into new segments and points the files
 // there. The extents are in the order of their files. It is a move of
@@ -695,21 +699,35 @@ func (fs *FS) repackExtents(ctx context.Context, extents []repackExtent) (moved,
 		return 0, 0, err
 	}
 
-	// One commit per file, under the lock of the file, like a flush.
+	// One commit per file, under the lock of the file, like a flush. They
+	// are made at the same time, so that they share uploads of the
+	// metadata: one after the other, each waits for S3 by itself, and a
+	// merge of thousands of small files takes that many round trips.
+	var (
+		commits errgroup.Group
+		mu      sync.Mutex
+	)
+	commits.SetLimit(repackCommits)
 	for start := 0; start < len(extents); {
 		end := start
 		for end < len(extents) && extents[end].ino == extents[start].ino {
 			end++
 		}
-		m, s, err := fs.repackFile(ctx, extents[start:end], stored[start:end])
-		moved += m
-		skipped += s
-		if err != nil {
-			// The copies of the files not reached yet are never
-			// referenced. The next run accounts for them.
-			return moved, skipped, err
-		}
+		file, copies := extents[start:end], stored[start:end]
+		commits.Go(func() error {
+			m, s, err := fs.repackFile(ctx, file, copies)
+			mu.Lock()
+			defer mu.Unlock()
+			moved += m
+			skipped += s
+			return err
+		})
 		start = end
+	}
+	// The copies of the files whose commit failed are never referenced.
+	// The next run accounts for them.
+	if err := commits.Wait(); err != nil {
+		return moved, skipped, err
 	}
 	return moved, skipped, nil
 }
