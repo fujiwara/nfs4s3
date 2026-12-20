@@ -82,9 +82,11 @@ func TestFollowerPromote(t *testing.T) {
 	if n := counting.snapshots.Load(); n != 0 {
 		t.Errorf("the follower read %d snapshots when it took over, want none", n)
 	}
-	// Litestream reads some of its own again when it starts.
-	if n := counting.files.Load(); n < 20 || n >= 40 {
-		t.Errorf("the follower read %d files when it took over, want the 20 it had not seen and few more", n)
+	// Litestream reads some of its own again when it starts, and the
+	// first compaction of the new writer, in the background, reads the
+	// level 0 files of the directory before it.
+	if n := counting.files.Load(); n < 20 {
+		t.Errorf("the follower read %d files when it took over, want the 20 it had not seen at least", n)
 	}
 	for _, key := range []string{"before/00", "before/19", "during/00", "during/19", "after/00", "after/19"} {
 		if !has(t, s, key) {
@@ -103,7 +105,9 @@ func TestFollowerPromote(t *testing.T) {
 
 // TestFollowerOfAnotherGeneration is tla/Takeover.any.fails.cfg: the writer
 // is replaced by another process while the follower does not look, and
-// then the follower takes over. What it followed is of no use.
+// then the follower takes over. What it followed is of no use, once the new
+// writer has cut its chain: until then its directory continues the one that
+// was followed, see TestChainFollower.
 func TestFollowerOfAnotherGeneration(t *testing.T) {
 	mem := newReads()
 	first := openStore(t, mem)
@@ -114,6 +118,7 @@ func TestFollowerOfAnotherGeneration(t *testing.T) {
 	mustCommit(t, first, "unseen")
 	second := openStore(t, mem)
 	mustCommit(t, second, "second")
+	waitFor(t, "the chain to be cut", func() bool { return len(headOf(t, mem).Chain) == 0 })
 
 	mem.reset()
 	s := promote(t, f)
@@ -127,8 +132,41 @@ func TestFollowerOfAnotherGeneration(t *testing.T) {
 	}
 }
 
+// TestFollowerContinues checks when a follower keeps its copy: of the
+// directory that the head points to, or of one in its chain when the copy is
+// not beyond what is read from that. A copy beyond it has transactions that
+// the directory after it has others for; a copy of a directory that the head
+// does not name could be such a one, and nothing tells.
+func TestFollowerContinues(t *testing.T) {
+	mem := objstore.NewMemory()
+	writer := openStore(t, mem)
+	for i := range 5 {
+		mustCommit(t, writer, fmt.Sprintf("k/%d", i))
+	}
+	f := startFollower(t, mem)
+	waitFor(t, "the follower to apply the commits", func() bool { return f.Status().TXID >= 6 })
+	f.Close()
+	at := f.Status().TXID
+	for _, c := range []struct {
+		name string
+		head head
+		want bool
+	}{
+		{"the directory of the head", head{Generation: 1, Data: 1}, true},
+		{"a directory of the chain, up to the copy", head{Generation: 2, Data: 2, Chain: []link{{Generation: 1, Last: at}}}, true},
+		{"a directory of the chain, beyond the copy", head{Generation: 2, Data: 2, Chain: []link{{Generation: 1, Last: at + 3}}}, true},
+		{"a directory of the chain that ends before the copy", head{Generation: 2, Data: 2, Chain: []link{{Generation: 1, Last: at - 1}}}, false},
+		{"a directory that the head does not name", head{Generation: 2, Data: 2}, false},
+		{"another directory of the chain", head{Generation: 3, Data: 3, Chain: []link{{Generation: 2, Last: at}}}, false},
+	} {
+		if got := f.continues(c.head); got != c.want {
+			t.Errorf("%s: the follower keeps its copy: %t, want %t", c.name, got, c.want)
+		}
+	}
+}
+
 // TestFollowerStartsOver checks that a follower takes up the directory of a
-// writer that replaced the one it followed.
+// writer that replaced the one it followed, with its copy or with a new one.
 func TestFollowerStartsOver(t *testing.T) {
 	mem := objstore.NewMemory()
 	first := openStore(t, mem)
@@ -167,8 +205,11 @@ type reads struct {
 	snapshots, files atomic.Int64
 }
 
-func newReads() *reads {
-	r := &reads{Inject: objstore.NewInject(objstore.NewMemory())}
+func newReads() *reads { return newReadsOf(objstore.NewMemory()) }
+
+// newReadsOf counts what is read from a store through it.
+func newReadsOf(store objstore.Store) *reads {
+	r := &reads{Inject: objstore.NewInject(store)}
 	r.SetHook(func(op objstore.Op, key string) error {
 		if op == objstore.OpGet || op == objstore.OpGetRange {
 			switch {

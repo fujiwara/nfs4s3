@@ -67,6 +67,12 @@ The properties:
 | `Takeover.standby.cfg` | processes that follow the directory of the writer before they claim, and apply what they have not got after the seal ([ADR 0031](../docs/ADR/0031-standby.md)) | holds |
 | `Takeover.standby.pipeline.cfg` | the same with two commits on their way at a time | holds |
 | `Takeover.stale.fails.cfg` | a standby that takes its copy as it was when it last looked | violated |
+| `Takeover.chain.cfg` | a new directory continues the ones before it, and the chain is cut after a snapshot ([ADR 0032](../docs/ADR/0032-chain-of-generations.md)) | holds |
+| `Takeover.chain.pipeline.cfg` | the same with two commits on their way at a time | holds |
+| `Takeover.chain.standby.cfg` | the same with processes that follow before they take over | holds |
+| `Takeover.chain.remove.fails.cfg` | removes the directories of the chain once it serves | violated |
+| `Takeover.chain.cut.fails.cfg` | cuts the chain before its directory has a snapshot | violated |
+| `Takeover.removeany.fails.cfg` | the writer removes every directory but its own, also that of a process that claimed the store after it | violated |
 | `Takeover.any.fails.cfg` | a standby that does not ask whether the head still points to the directory it followed | violated |
 
 The violations:
