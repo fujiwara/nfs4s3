@@ -214,9 +214,25 @@ func TestChainOfAReplacedWriter(t *testing.T) {
 // has the last transaction of the directory before: Litestream reads that
 // one from the file that tells it where the database is.
 func TestChainCompaction(t *testing.T) {
+	// The first writer does not compact by itself: its level 1 runs on
+	// the clock, every 30 s by default, and would make this the other case
+	// when the test happens to run across such a moment.
+	t.Run("the directory before has only level 0 files", func(t *testing.T) {
+		testChainCompaction(t, func(o *Options) {
+			o.Compaction = Compaction{Intervals: []time.Duration{24 * time.Hour}}
+		}, false)
+	})
+	// Then the compaction of the new writer begins after that transaction,
+	// and the file of the directory before is the one that holds it.
+	t.Run("the directory before was compacted", func(t *testing.T) {
+		testChainCompaction(t, withFastCompaction, true)
+	})
+}
+
+func testChainCompaction(t *testing.T, first func(*Options), compacted bool) {
 	store := newSnapshotHold()
 	t.Cleanup(store.release)
-	a := openStore(t, store)
+	a := openStore(t, store, first)
 	commitTen(t, a, "a")
 	// The last transaction of the first writer fills pages of its own.
 	big := bytes.Repeat([]byte("0123456789abcdef"), 4096)
@@ -226,22 +242,37 @@ func TestChainCompaction(t *testing.T) {
 		t.Fatal(err)
 	}
 	last := ltx.TXID(headLast(t, store, a))
-	store.hold()
-
-	b := openStore(t, store, withFastCompaction)
-	commitTen(t, b, "b")
-	waitFor(t, "a compaction over the last transaction of the directory before", func() bool {
-		for obj, err := range store.List(t.Context(), b.root+"/ltx/1/") {
+	// level1 reports whether a level 1 file of a writer satisfies a
+	// condition on the transactions it holds.
+	level1 := func(s *Store, cond func(lo, hi ltx.TXID) bool) bool {
+		for obj, err := range store.List(t.Context(), s.root+"/ltx/1/") {
 			if err != nil {
 				t.Fatal(err)
 			}
 			name := obj.Key[strings.LastIndex(obj.Key, "/")+1:]
-			if lo, hi, err := ltx.ParseFilename(name); err == nil && lo <= last && last <= hi {
+			if lo, hi, err := ltx.ParseFilename(name); err == nil && cond(lo, hi) {
 				return true
 			}
 		}
 		return false
-	})
+	}
+	covers := func(lo, hi ltx.TXID) bool { return lo <= last && last <= hi }
+	if compacted {
+		waitFor(t, "the first writer to compact its last transaction", func() bool { return level1(a, covers) })
+	}
+	store.hold()
+
+	b := openStore(t, store, withFastCompaction)
+	commitTen(t, b, "b")
+	if compacted {
+		waitFor(t, "a compaction of what the new writer wrote", func() bool {
+			return level1(b, func(lo, hi ltx.TXID) bool { return lo > last })
+		})
+	} else {
+		waitFor(t, "a compaction over the last transaction of the directory before", func() bool {
+			return level1(b, covers)
+		})
+	}
 
 	c := openStore(t, store)
 	got, err := c.Get(t.Context(), []byte("big"))
