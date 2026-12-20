@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="514" viewBox="0 0 760 514" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect width="760" height="514" fill="#ffffff"/>
+<text x="16" y="30" font-size="17" font-weight="600" fill="#191919">A source tree: Linux 6.8, 85,000 files</text>
+<text x="16" y="50" font-size="12.5" fill="#666666">Seconds; shorter is better. nfs4s3 and ZeroFS acknowledge before S3 has the change here; EFS does not.</text>
+<text x="16" y="90" font-size="13.5" font-weight="600" fill="#191919">Unpacking the archive</text>
+<line x1="250" y1="100" x2="250" y2="208" stroke="#e4e4e4"/>
+<text x="240" y="118.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
+<path d="M250,104.5 h56.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-56.0 z" fill="#257de0"/>
+<text x="317.0" y="118.0" font-size="13" fill="#191919" font-weight="600">224</text>
+<text x="240" y="145.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
+<path d="M250,131.5 h129.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-129.0 z" fill="#8f8f8f"/>
+<text x="390.0" y="145.0" font-size="13" fill="#191919">497</text>
+<text x="240" y="172.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over 9P</text>
+<path d="M250,158.5 h76.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-76.0 z" fill="#8f8f8f"/>
+<text x="337.0" y="172.0" font-size="13" fill="#191919">299</text>
+<text x="240" y="199.0" font-size="13" text-anchor="end" fill="#191919">Amazon EFS</text>
+<path d="M250,185.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#8f8f8f"/>
+<text x="677.0" y="199.0" font-size="13" fill="#191919">1,569</text>
+<text x="16" y="234" font-size="13.5" font-weight="600" fill="#191919">git add of all files</text>
+<line x1="250" y1="244" x2="250" y2="352" stroke="#e4e4e4"/>
+<text x="240" y="262.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
+<path d="M250,248.5 h141.6 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-141.6 z" fill="#257de0"/>
+<text x="402.6" y="262.0" font-size="13" fill="#191919" font-weight="600">515</text>
+<text x="240" y="289.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
+<path d="M250,275.5 h243.3 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-243.3 z" fill="#8f8f8f"/>
+<text x="504.3" y="289.0" font-size="13" fill="#191919">875</text>
+<text x="240" y="316.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over 9P</text>
+<path d="M250,302.5 h372.5 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-372.5 z" fill="#8f8f8f"/>
+<text x="633.5" y="316.0" font-size="13" fill="#191919">1,332</text>
+<text x="240" y="343.0" font-size="13" text-anchor="end" fill="#191919">Amazon EFS</text>
+<path d="M250,329.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#8f8f8f"/>
+<text x="677.0" y="343.0" font-size="13" fill="#191919">1,486</text>
+<text x="16" y="378" font-size="13.5" font-weight="600" fill="#191919">Removing the tree</text>
+<line x1="250" y1="388" x2="250" y2="496" stroke="#e4e4e4"/>
+<text x="240" y="406.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
+<path d="M250,392.5 h95.8 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-95.8 z" fill="#257de0"/>
+<text x="356.8" y="406.0" font-size="13" fill="#191919" font-weight="600">148</text>
+<text x="240" y="433.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
+<path d="M250,419.5 h113.3 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-113.3 z" fill="#8f8f8f"/>
+<text x="374.3" y="433.0" font-size="13" fill="#191919">174</text>
+<text x="240" y="460.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over 9P</text>
+<path d="M250,446.5 h118.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-118.0 z" fill="#8f8f8f"/>
+<text x="379.0" y="460.0" font-size="13" fill="#191919">181</text>
+<text x="240" y="487.0" font-size="13" text-anchor="end" fill="#191919">Amazon EFS</text>
+<path d="M250,473.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#8f8f8f"/>
+<text x="677.0" y="487.0" font-size="13" fill="#191919">623</text>
+</svg>

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="316" viewBox="0 0 760 316" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect width="760" height="316" fill="#ffffff"/>
+<text x="16" y="30" font-size="17" font-weight="600" fill="#191919">Writes that are acknowledged before S3 has them</text>
+<text x="16" y="50" font-size="12.5" fill="#666666">The same job. A crash of the server can lose what was acknowledged. Writes per second; longer is better.</text>
+<text x="16" y="90" font-size="13.5" font-weight="600" fill="#191919">One writer</text>
+<line x1="250" y1="100" x2="250" y2="181" stroke="#e4e4e4"/>
+<text x="240" y="118.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
+<path d="M250,104.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#257de0"/>
+<text x="677.0" y="118.0" font-size="13" fill="#191919" font-weight="600">2,372</text>
+<text x="240" y="145.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
+<path d="M250,131.5 h82.6 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-82.6 z" fill="#8f8f8f"/>
+<text x="343.6" y="145.0" font-size="13" fill="#191919">489</text>
+<text x="240" y="172.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over 9P</text>
+<path d="M250,158.5 h0.0 a2,2 0 0 1 2,2 v14 a2,2 0 0 1 -2,2 h-0.0 z" fill="#8f8f8f"/>
+<text x="259.0" y="172.0" font-size="13" fill="#191919">4</text>
+<text x="16" y="207" font-size="13.5" font-weight="600" fill="#191919">16 writers</text>
+<line x1="250" y1="217" x2="250" y2="298" stroke="#e4e4e4"/>
+<text x="240" y="235.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
+<path d="M250,221.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#257de0"/>
+<text x="677.0" y="235.0" font-size="13" fill="#191919" font-weight="600">4,432</text>
+<text x="240" y="262.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
+<path d="M250,248.5 h163.5 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-163.5 z" fill="#8f8f8f"/>
+<text x="424.5" y="262.0" font-size="13" fill="#191919">1,768</text>
+<text x="240" y="289.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over 9P</text>
+<path d="M250,275.5 h0.0 a2,2 0 0 1 2,2 v14 a2,2 0 0 1 -2,2 h-0.0 z" fill="#8f8f8f"/>
+<text x="259.0" y="289.0" font-size="13" fill="#191919">19</text>
+</svg>

@@ -2,7 +2,7 @@
 
 An NFSv4.1 server that keeps everything in S3: Amazon S3, or a compatible store with conditional writes. A single Go process serves one file system; metadata is a SQLite database replicated to S3, and file data goes to immutable segments in S3. The local disk holds only caches and temporary files, so the machine is disposable.
 
-The design is described in [docs/design.md](docs/design.md), and the decisions behind it in [docs/ADR/](docs/ADR/).
+The design is described in [docs/design.md](docs/design.md), and the decisions behind it in [docs/ADR/](docs/ADR/). How it compares with EFS, ZeroFS and Mountpoint for Amazon S3 is in [docs/comparison.md](docs/comparison.md).
 
 ## Status
 

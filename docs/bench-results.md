@@ -1,5 +1,7 @@
 # Benchmark on EC2, 2026-12-18 to 2026-12-20
 
+For what the numbers mean to someone who chooses a file system, see [comparison.md](comparison.md). This is the record of the runs.
+
 The first run of the plan in [bench-plan.md](bench-plan.md), with the scripts in [`bench/`](../bench/README.md). What was run, what came out, what went wrong, and what to look into next. `nfs4s3` was measured again a day later, after the changes that the first run led to: [`nfs4s3` again](#nfs4s3-again-2026-12-19), and once more after the next ones, with a standby that takes over: [2026-12-20](#nfs4s3-again-2026-12-20).
 
 ## Setup
