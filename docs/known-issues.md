@@ -32,7 +32,9 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 ## Metadata store (SQLite + Litestream)
 
 - **Request volume of background compaction is not measured.** See [ADR 0002](ADR/0002-sqlite-fencing-and-compaction.md).
-- **A standby has not taken over on a real S3 from a server that a client writes to.** On EC2 it took over in half a second with a database of 1.3 GB, where a start takes 27 to 38 s, but with nothing mounted and nothing left to apply ([bench-results.md](bench-results.md#a-standby-that-takes-over)). With a client it was measured locally and with a small database, where the client itself takes 3 to 4 s to go on after any restart.
+- **A client waits 3 s for any takeover.** On EC2 the Linux client went on 3.1 to 3.4 s after the server was killed, whether it was idle, reading or writing, and whether the server was back after 0.5 or 1.9 s ([bench-results.md](bench-results.md#a-takeover-with-a-client)). Most likely the client's wait before it connects again; nothing in the server shortens it.
+- **A takeover by a standby takes a second longer when the client writes** (1.4 to 1.5 s against 0.4). Not looked into.
+- **A standby has not taken over with a large database and a client together**, nor with several clients. With 1.3 GB and nothing mounted it took half a second, where a start takes 27 to 38 s.
 - **A standby decides nothing.** It takes over when told to (`SIGUSR1`, `POST /promote`), does not watch the serving server, and does not move the address of the service.
 - **Start-up cost grows with the database**: every start without a standby restores the whole database. On EC2 a start with 1.3 GB in the database took 27 to 38 s, 20 to 28 ms per MB, nearly all of it the restore. A standby (ADR 0031) saves it: half a second.
 - **Until a new writer has put a snapshot into its directory, the replica is spread over the directories before it** (ADR 0032). A server restarted again and again before that adds one each time; nothing bounds it. The snapshot is read into memory as a whole, see below.

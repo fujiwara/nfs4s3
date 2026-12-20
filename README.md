@@ -143,7 +143,7 @@ $ curl -X POST http://127.0.0.1:9090/promote    # or: kill -USR1 <pid>
 - **It takes over only when told to.** It does not watch whether the other server is alive. Whatever decides that, and moves the address that clients mount to the new server, is outside of `nfs4s3`.
 - The server it replaces may still be running: it can no longer acknowledge a change from the moment the standby takes over, and it stops.
 - When the serving server is replaced by another process (a restart, or another standby that took over), the standby keeps its copy and follows the new one.
-- What remains of the start does not grow with the database: half a second on EC2 with 63 MB and with 1.3 GB, and then the grace period of the clients as after any restart (they took 3 to 4 s to go on, measured locally). The new server uploads a snapshot of the database in the background after it has begun to serve. The cache of file data starts empty.
+- What remains of the start does not grow with the database: half a second on EC2 with 63 MB and with 1.3 GB, or 1.5 s when a client is writing. The Linux client went on 3.1 to 3.4 s after the server was killed, whatever it was doing: it waits that long before it connects again. No operation failed. The new server uploads a snapshot of the database in the background after it has begun to serve. The cache of file data starts empty.
 - It needs a `--dir` of its own with room for the database, and makes one `LIST` request per interval.
 
 ### Tuning

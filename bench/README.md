@@ -38,6 +38,14 @@ The instances shut themselves down 12 hours after their first boot (`max_hours`)
 
 `run.sh` creates nothing in AWS but objects in the bucket of the run, which expire after a day.
 
+## A takeover with a client
+
+```console
+$ bench/takeover.sh                 # nfs4s3, mounted all the time, killed 15 times
+```
+
+The server is killed at a time that both instances are told in advance, and started again (`RESTARTS=2`) or replaced by a standby (`STANDBYS=3`), while the client does nothing, reads, or reads and writes (`MODES`). `remote/takeover_load.py` notes every operation of the client with its begin and end, and reads back what it appended; the summary says how long the port was away and when the client went on.
+
 ## What a run does
 
 For each target, one after the other:

@@ -9,6 +9,11 @@
 #                              the server is killed N times and started
 #                              again, and N times a standby takes over; the
 #                              times are noted in takeover.tsv
+#   server.sh switch TARGET restart|standby AT LABEL
+#                              at the time AT (seconds since the epoch) the
+#                              server is killed, and started again or
+#                              replaced by a standby that was started for
+#                              it; for bench/takeover.sh, with a client
 #   server.sh stop TARGET      stopped, checked, and its logs uploaded
 #   server.sh finish           the metrics the collector wrote are uploaded
 #
@@ -77,14 +82,50 @@ kill_unit() {
     systemctl reset-failed "$1" 2>/dev/null || true
 }
 
+# The two units that take turns, their directories and admin addresses. The
+# server that a standby became keeps its admin address.
+dir_of() { if [ "$1" = $unit ]; then echo /data/nfs4s3; else echo /data/nfs4s3-standby; fi; }
+admin_of() { if [ "$1" = $unit ]; then echo 127.0.0.1:9092; else echo 127.0.0.1:9091; fi; }
+
+# wait_for_copy UNIT waits until the standby has restored the metadata.
+wait_for_copy() {
+    until curl -fsS "http://$(admin_of "$1")/healthz" 2>/dev/null | grep -q 'restored=true'; do
+        systemctl is-active --quiet "$1"
+        sleep 0.2
+    done
+}
+
+# switch restart|standby AT LABEL: whichever unit serves is killed at AT. It
+# is started again, or the other unit, started as a standby before, takes
+# over. switch.tsv gets the times of the kill and of the port answering.
+switch() {
+    local how=$1 at=$2 label=$3 serving=$unit other=bench-standby killed
+    if ! systemctl is-active --quiet $unit; then
+        serving=bench-standby other=$unit
+    fi
+    if [ "$how" = standby ]; then
+        run_nfs4s3 $other "$(dir_of $other)" --standby --admin-listen "$(admin_of $other)"
+        wait_for_copy $other
+    fi
+    sleep "$(echo "$at $(date +%s.%N)" | awk '{ d = $1 - $2; print (d > 0 ? d : 0) }')"
+    curl -fsS "http://$(admin_of $other)/healthz" 2>/dev/null | sed "s/^/$label /" >>"$out/switch.log" || true
+    killed=$(date +%s.%N)
+    kill_unit $serving
+    if [ "$how" = standby ]; then
+        systemctl kill --signal=USR1 $other
+        wait_for_port 2049 $other
+    else
+        run_nfs4s3 $serving "$(dir_of $serving)"
+        wait_for_port 2049 $serving
+    fi
+    printf '%s\t%s\t%s\t%s\n' "$label" "$how" "$killed" "$(date +%s.%N)" | tee -a "$out/switch.tsv"
+}
+
 # takeover N: with what the writes left in the metadata, the server is killed
 # and started again N times, and then N times a standby that follows it takes
 # over. At the end the unit of the target serves, started anew.
 takeover() {
     local n=$1 i start serving=$unit other=bench-standby swap port=2049 admin
-    dir_of() { if [ "$1" = $unit ]; then echo /data/nfs4s3; else echo /data/nfs4s3-standby; fi; }
-    # The server that a standby became keeps its admin address.
-    admin_of() { if [ "$1" = $unit ]; then echo 127.0.0.1:9092; else echo 127.0.0.1:9091; fi; }
     note() { printf '%s\t%s\n' "$1" "$2" | tee -a "$out/takeover.tsv"; }
     # What the writes left behind goes to S3 first: with --async, a kill
     # may lose what a stop does not.
@@ -103,10 +144,7 @@ takeover() {
         start=$(date +%s.%N)
         admin=$(admin_of $other)
         run_nfs4s3 $other "$(dir_of $other)" --standby --admin-listen "$admin"
-        until curl -fsS "http://$admin/healthz" 2>/dev/null | grep -q 'restored=true'; do
-            systemctl is-active --quiet $other
-            sleep 0.2
-        done
+        wait_for_copy $other
         note "standby has its copy" "$(since "$start")"
         # More than its interval, so that it has followed once.
         sleep 12
@@ -181,10 +219,11 @@ stop_server() {
     if [ "$kind" != none ] && systemctl is-active --quiet $unit; then
         systemctl stop $unit
     fi
-    # What a takeover that failed may have left.
+    # A standby that took over, or what a takeover that failed left.
     if systemctl is-active --quiet bench-standby; then
         systemctl stop bench-standby
     fi
+    rm -rf /data/nfs4s3-standby
 }
 
 case $action in
@@ -207,11 +246,18 @@ takeover)
     test "$kind" = nfs4s3
     takeover "${again:-3}"
     ;;
+switch)
+    test "$kind" = nfs4s3
+    switch "$3" "$4" "$5"
+    ;;
 stop)
     status=0
     stop_server
     if [ "$kind" != none ]; then
         journalctl --unit=$unit --no-pager --since "$(cat "$out/since")" >"$out/server.log" || true
+    fi
+    if [ -f "$out/switch.tsv" ]; then
+        journalctl --unit=bench-standby --no-pager --since "$(cat "$out/since")" >"$out/standby.log" || true
     fi
     if [ "$kind" = nfs4s3 ]; then
         # As in the client tests: what was written must be there, whole.
@@ -222,7 +268,7 @@ stop)
     exit $status
     ;;
 *)
-    echo "usage: $0 start|restart|takeover|stop TARGET, or $0 finish" >&2
+    echo "usage: $0 start|restart|takeover|switch|stop TARGET, or $0 finish" >&2
     exit 2
     ;;
 esac

@@ -218,6 +218,7 @@ After [ADR 0030](ADR/0030-apply-during-uploads.md) (changes that do not wait for
 | `full` | `nfs4s3-async-all` | 62 min |
 | `writes` | the random writes of `full` with the default threshold and with 900 bytes, `--async all`; then the server is killed and started three times, and three times a standby takes over | 44 min, and 25 min for the first setting again |
 | `sync` | the five settings of `nfs4s3` that wait for S3 | 47 min |
+| `takeover.sh` | the server is replaced 15 times while a client has it mounted | 15 min |
 
 No job failed, and `fsck --verify-data` found no problem on any target. The summaries are in `bench/results/20261220-*`.
 
@@ -236,8 +237,34 @@ After the random writes of `writes`, with nothing mounted. The server is killed 
 
 - **The takeover does not grow with the database**: half a second with 63 MB and with 1.31 GB, of which 0.40 to 0.46 s are in the server. A start without a standby takes 27 to 38 s with 1.31 GB, nearly all of it the restore.
 - A standby that is started needs the time of a restore before it is of use.
-- **No client was mounted.** A client goes through the grace period after any restart, which took 3 to 4 s locally ([ADR 0031](ADR/0031-standby.md)); that, and a standby that is behind because the server is writing, were not measured here. The standby had nothing left to apply (`caught up` in 0.2 ms).
+- **No client was mounted** here, and the standby had nothing left to apply (`caught up` in 0.2 ms). With a client: [the next section](#a-takeover-with-a-client).
 - The first setting ran twice, because the takeovers of its first run stopped after one: see below.
+
+### A takeover with a client
+
+`bench/takeover.sh`: `nfs4s3` with its defaults, a small file system (a database of 0.5 MB), mounted by the client all the time. The server is killed at a time both instances know, and started again or replaced by a standby that was started 40 s before. Meanwhile the client
+
+- does nothing, and creates a file 0.3 s after the kill (*idle*);
+- reads 4 KiB at random places of four open files of 16 MiB without its page cache, and opens and closes small files, 1,100 operations a second (*read*);
+- does the same, and two threads append 4 KiB with `fsync` to open files, and one creates, renames and removes files, 30 changes a second (*read and write*).
+
+Seconds from the kill; two rounds of a start, three of a standby.
+
+| Client | Server | The port answers after | The client goes on after |
+|---|---|---|---|
+| idle | started again | 0.79, 0.67 | 3.41, 3.41 |
+| idle | a standby | 0.45, 0.45, 0.45 | 3.42, 3.42, 3.42 |
+| read | started again | 0.59, 0.59 | 3.14, 3.15 |
+| read | a standby | 0.48, 0.48, 0.48 | 3.15, 3.15, 3.18 |
+| read and write | started again | 1.90, 1.80 | 3.10, 3.15 |
+| read and write | a standby | 1.45, 1.55, 1.45 | 3.28, 3.29, 3.22 |
+
+- **The client goes on 3.1 to 3.4 s after the kill, whatever it does and however the server came back.** The server answers after 0.5 to 1.9 s; the rest is the client. It is most likely the 3 s that the Linux client waits before it connects again after a connection was refused: the idle client, whose first request came 0.3 s after the kill, waited 3.1 s from there. Not verified in the client. A server that is back within 3 s is as good as one that is back at once.
+- **No operation failed** in 15 rounds, 550,000 operations: the applications saw a wait. The ten files that were appended to hold exactly the blocks whose `fsync` returned. `fsck --verify-data`: 0 problems.
+- **Opens and locks are not what takes the time**: the readers held four files open, the writers two more, and the grace period (90 s at most) ended as soon as the one client had reclaimed.
+- **With a client that writes, the takeover itself takes a second longer**: 1.4 to 1.5 s in the standby against 0.4. Applying what it was behind takes 0.12 to 0.14 s of that (60 transactions of the last interval); 0.9 s lie between the start of the replication and the end of the takeover, against 0.1 s with an idle client. Not looked into; it is inside the 3 s of the client.
+- With this small database a start is as fast as a standby. What a standby saves is the restore, [above](#a-standby-that-takes-over): 27 to 38 s for 1.3 GB, which a client would wait in full.
+- One client, one mount. Not measured: several clients, locks that are held, a client that writes without `fsync` and has data to send again.
 
 ### Where nothing waits for S3 (`--async all`)
 
@@ -308,7 +335,8 @@ As the day before, but for the start: 51.4 and 3.3 s then.
 ### What to look into next, after this run
 
 - **A start without a standby is the restore**: 27 to 38 s for 1.3 GB, 20 to 28 ms per MB. A standby saves it; a lower `--inline-threshold` keeps the database small. Whether 900 bytes becomes the default is not decided.
-- **A takeover with a client that writes**, on a real S3: how far a standby is behind, and how long the client waits.
+- **The second that a takeover takes longer when the client writes.**
+- A takeover with a large database and a client, and with several clients.
 - **A random read from S3 fetches 1 MiB for 4 KiB**, 70 ms.
 - `--commit-pipeline 8` gives 267 IOPS where the ceiling is far higher (item 5 below).
 - `variations` has still not run.
