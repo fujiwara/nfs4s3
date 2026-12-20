@@ -60,16 +60,27 @@ func TestOpenWithFailedHeadWrite(t *testing.T) {
 				store := objstore.NewInject(mem)
 				writes := failHeadWrites(store, c.fails...)
 				s := openStore(t, store)
-				if n := writes.Load(); n != c.writes {
-					t.Errorf("%d writes of the head, want %d", n, c.writes)
+				wantWrites := c.writes
+				if existing {
+					// The writer of an existing store writes the
+					// head once more, in the background, when it
+					// cuts the chain.
+					waitFor(t, "the chain to be cut", func() bool { return len(headOf(t, mem).Chain) == 0 })
+					wantWrites++
+				}
+				s.headMu.Lock()
+				known := s.headETag
+				s.headMu.Unlock()
+				if n := writes.Load(); n != wantWrites {
+					t.Errorf("%d writes of the head, want %d", n, wantWrites)
 				}
 				store.SetHook(nil)
 				h, etag, found, err := readHead(ctx, mem, headKey(testPrefix))
 				if err != nil || !found || h.Generation != want || h.Data != want {
 					t.Errorf("head = %+v, %v, %v; want generation and data %d", h, found, err, want)
 				}
-				if etag != s.headETag {
-					t.Errorf("the store knows the head as %q, it is %q", s.headETag, etag)
+				if etag != known {
+					t.Errorf("the store knows the head as %q, it is %q", known, etag)
 				}
 				// The store is the writer, and the next one finds
 				// what it wrote.
