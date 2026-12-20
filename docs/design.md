@@ -360,7 +360,7 @@ A file handle holds a version, the ID of the file system, the inode number, the 
 - A rename replaces an existing target of a fitting type, within a directory and across directories. A directory cannot be moved below itself.
 - Names are up to 255 bytes.
 - Permissions are checked against the mode bits with the credentials of the request, after root squash: UID 0 and GID 0 become 65534 unless `--no-root-squash` is given.
-- The owner of a file may always read and write it, because NFS clients check permissions at open. Sticky directories, set-group-ID directories, and the rules for changing owner, group, mode and times follow Linux. A write by anyone but root clears the set-ID bits ([ADR 0003](ADR/0003-m1-vfs.md)).
+- The owner of a file may always read and write it, because NFS clients check permissions at open. Whoever may execute a file may read it, because a client reads a program to run it and the server cannot tell that from another read. Sticky directories, set-group-ID directories, and the rules for changing owner, group, mode and times follow Linux. A write by anyone but root clears the set-ID bits, and so does a request that sets the owner or the group of a file, also to what they are ([ADR 0003](ADR/0003-m1-vfs.md), [ADR 0034](ADR/0034-permissions-found-by-xfstests.md)).
 
 ### Locking inside the server
 

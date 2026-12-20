@@ -238,6 +238,20 @@ func TestOpenModes(t *testing.T) {
 	stranger := s.connect(t, bob)
 	stranger.ok(putrootfh(), open(openArgs{access: shareAccessRead, name: "f"}, &res), closeOp(currentStateid))
 	stranger.fail(ErrAccess, putrootfh(), open(openArgs{access: shareAccessBoth, name: "f"}, &res))
+
+	// A program that may only be executed can be read, because that is
+	// how a client runs it.
+	var data []byte
+	c.ok(putrootfh(), open(openArgs{access: shareAccessBoth, create: true, name: "prog", attrs: modeAttr(0o711)}, &res),
+		write(currentStateid, 0, fileSync4, []byte("#!"), &w), closeOp(currentStateid))
+	stranger.ok(putrootfh(), open(openArgs{access: shareAccessRead, name: "prog"}, &res),
+		read(currentStateid, 0, 2, &data, &eof), closeOp(currentStateid))
+	if string(data) != "#!" {
+		t.Errorf("read of an execute-only file: %q", data)
+	}
+	stranger.fail(ErrAccess, putrootfh(), open(openArgs{access: shareAccessBoth, name: "prog"}, &res))
+	c.ok(putrootfh(), open(openArgs{access: shareAccessBoth, create: true, name: "secret", attrs: modeAttr(0o600)}, &res), closeOp(currentStateid))
+	stranger.fail(ErrAccess, putrootfh(), open(openArgs{access: shareAccessRead, name: "secret"}, &res))
 }
 
 func TestExclusiveCreate(t *testing.T) {

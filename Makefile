@@ -30,9 +30,12 @@ test-pjdfstest:
 test-cthon:
 	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-cthon.sh TIMEOUT=1800 scripts/linux-client-test.sh
 
-# Runs the tests of xfstests for NFS on mounts in the Linux virtual machine.
+# Runs the tests of xfstests for NFS on mounts in the Linux virtual machine:
+# those of the group "quick", or the ones named in XFSTESTS_ARGS.
+XFSTESTS_ARGS ?=
 test-xfstests:
-	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-xfstests.sh TIMEOUT=9000 scripts/linux-client-test.sh
+	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-xfstests.sh GUEST_ENV="XFSTESTS_ARGS='$(XFSTESTS_ARGS)'" \
+		TIMEOUT=9000 scripts/linux-client-test.sh
 
 # The long-running test. First without a client: random operations on the
 # VFS with failures of the object store, an eager garbage collection and

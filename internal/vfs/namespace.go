@@ -653,7 +653,8 @@ func (fs *FS) SetAttr(ctx context.Context, cred Cred, ino uint64, sa SetAttr) (A
 	owner := cred.isRoot() || cred.UID == n.UID
 	var b metastore.Batch
 
-	chown := (sa.UID != nil && *sa.UID != n.UID) || (sa.GID != nil && *sa.GID != n.GID)
+	// Also when the owner and the group stay what they are, as on Linux.
+	chown := sa.UID != nil || sa.GID != nil
 	if (sa.UID != nil || sa.GID != nil) && !owner {
 		// Also when the values are those the file has.
 		return Attr{}, ErrPerm

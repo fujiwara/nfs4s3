@@ -293,6 +293,11 @@ func checkFileInode(cred Cred, n *inode, mask uint32) error {
 	if cred.UID == n.UID {
 		return nil
 	}
+	// A client reads a program to run it, and the server cannot tell
+	// that from another read: whoever may execute a file may read it.
+	if mask == AccessRead && permits(cred, n, AccessExecute) != 0 {
+		return nil
+	}
 	return checkAccess(cred, n, mask)
 }
 
