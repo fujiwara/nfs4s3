@@ -1,8 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="514" viewBox="0 0 760 514" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
 <rect width="760" height="514" fill="#ffffff"/>
 <text x="16" y="30" font-size="17" font-weight="600" fill="#191919">A source tree: Linux 6.8, 85,000 files</text>
-<text x="16" y="50" font-size="12.5" fill="#666666">Seconds; shorter is better. nfs4s3 and ZeroFS acknowledge before S3 has the change here; EFS does not.</text>
+<text x="16" y="50" font-size="12.5" fill="#666666">Seconds. nfs4s3 and ZeroFS acknowledge before S3 has the change here; EFS does not.</text>
 <text x="16" y="90" font-size="13.5" font-weight="600" fill="#191919">Unpacking the archive</text>
+<path d="M649,85.5 h-22 M633,80.5 l-7,5 l7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="656" y="90.0" font-size="12.5" font-weight="600" fill="#191919">shorter is better</text>
 <line x1="250" y1="100" x2="250" y2="208" stroke="#e4e4e4"/>
 <text x="240" y="118.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
 <path d="M250,104.5 h56.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-56.0 z" fill="#257de0"/>
@@ -17,6 +18,7 @@
 <path d="M250,185.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#8f8f8f"/>
 <text x="677.0" y="199.0" font-size="13" fill="#191919">1,569</text>
 <text x="16" y="234" font-size="13.5" font-weight="600" fill="#191919">git add of all files</text>
+<path d="M649,229.5 h-22 M633,224.5 l-7,5 l7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="656" y="234.0" font-size="12.5" font-weight="600" fill="#191919">shorter is better</text>
 <line x1="250" y1="244" x2="250" y2="352" stroke="#e4e4e4"/>
 <text x="240" y="262.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
 <path d="M250,248.5 h141.6 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-141.6 z" fill="#257de0"/>
@@ -31,6 +33,7 @@
 <path d="M250,329.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#8f8f8f"/>
 <text x="677.0" y="343.0" font-size="13" fill="#191919">1,486</text>
 <text x="16" y="378" font-size="13.5" font-weight="600" fill="#191919">Removing the tree</text>
+<path d="M649,373.5 h-22 M633,368.5 l-7,5 l7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="656" y="378.0" font-size="12.5" font-weight="600" fill="#191919">shorter is better</text>
 <line x1="250" y1="388" x2="250" y2="496" stroke="#e4e4e4"/>
 <text x="240" y="406.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
 <path d="M250,392.5 h95.8 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-95.8 z" fill="#257de0"/>

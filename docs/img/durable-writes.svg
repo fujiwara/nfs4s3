@@ -1,8 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="760" height="397" viewBox="0 0 760 397" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
 <rect width="760" height="397" fill="#ffffff"/>
 <text x="16" y="30" font-size="17" font-weight="600" fill="#191919">Writes that are safe when acknowledged</text>
-<text x="16" y="50" font-size="12.5" fill="#666666">4 KiB at random places of a file, fsync after each. Writes per second; longer is better.</text>
+<text x="16" y="50" font-size="12.5" fill="#666666">4 KiB at random places of a file, fsync after each. Writes per second.</text>
 <text x="16" y="90" font-size="13.5" font-weight="600" fill="#191919">One writer</text>
+<path d="M626,85.5 h22 M642,80.5 l7,5 l-7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="656" y="90.0" font-size="12.5" font-weight="600" fill="#191919">longer is better</text>
 <line x1="250" y1="100" x2="250" y2="208" stroke="#e4e4e4"/>
 <text x="240" y="118.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3</text>
 <path d="M250,104.5 h23.9 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-23.9 z" fill="#257de0"/>
@@ -17,6 +18,7 @@
 <path d="M250,185.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#8f8f8f"/>
 <text x="677.0" y="199.0" font-size="13" fill="#191919">376</text>
 <text x="16" y="234" font-size="13.5" font-weight="600" fill="#191919">16 writers</text>
+<path d="M626,229.5 h22 M642,224.5 l7,5 l-7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="656" y="234.0" font-size="12.5" font-weight="600" fill="#191919">longer is better</text>
 <line x1="250" y1="244" x2="250" y2="379" stroke="#e4e4e4"/>
 <text x="240" y="262.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3</text>
 <path d="M250,248.5 h22.5 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-22.5 z" fill="#257de0"/>

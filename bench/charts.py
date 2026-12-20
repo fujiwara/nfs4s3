@@ -21,8 +21,21 @@ def number(v):
     return f"{v:,.0f}" if v >= 10 else f"{v:g}"
 
 
-def chart(name, title, subtitle, panels):
-    """panels: (heading, [(label, value, ours, shown or None)])."""
+def better(x, y, longer):
+    """An arrow that says which way is better, with the word, ending at x."""
+    word = "longer is better" if longer else "shorter is better"
+    a = x - 118
+    if longer:
+        arrow = f'M{a},{y} h22 M{a + 16},{y - 5} l7,5 l-7,5'
+    else:
+        arrow = f'M{a + 23},{y} h-22 M{a + 7},{y - 5} l-7,5 l7,5'
+    return (f'<path d="{arrow}" fill="none" stroke="{OURS}" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>'
+            f'<text x="{a + 30}" y="{y + 4.5}" font-size="12.5" font-weight="600" fill="{TEXT}">{word}</text>')
+
+
+def chart(name, title, subtitle, panels, longer):
+    """panels: (heading, [(label, value, ours, shown or None)]). longer says
+    whether a longer bar is the better one."""
     out = []
     y = 30
     out.append(f'<text x="16" y="{y}" font-size="17" font-weight="600" fill="{TEXT}">{html.escape(title)}</text>')
@@ -33,6 +46,7 @@ def chart(name, title, subtitle, panels):
     for heading, rows in panels:
         y += 26
         out.append(f'<text x="16" y="{y}" font-size="13.5" font-weight="600" fill="{TEXT}">{html.escape(heading)}</text>')
+        out.append(better(WIDTH - 16, y - 4.5, longer))
         y += 10
         top = y
         most = max(v for _, v, _, _ in rows)
@@ -57,7 +71,7 @@ def chart(name, title, subtitle, panels):
 
 chart("durable-writes.svg",
       "Writes that are safe when acknowledged",
-      "4 KiB at random places of a file, fsync after each. Writes per second; longer is better.",
+      "4 KiB at random places of a file, fsync after each. Writes per second.",
       [("One writer", [
           ("nfs4s3", 25, True, None),
           ("ZeroFS, sync_writes", 3, False, None),
@@ -68,11 +82,12 @@ chart("durable-writes.svg",
           ("nfs4s3, --commit-pipeline 8", 267, True, None),
           ("ZeroFS, sync_writes", 12, False, None),
           ("Amazon EFS", 1865, False, None),
-          ("EBS gp3, one zone", 2647, False, None)])])
+          ("EBS gp3, one zone", 2647, False, None)])],
+      longer=True)
 
 chart("early-writes.svg",
       "Writes that are acknowledged before S3 has them",
-      "The same job. A crash of the server can lose what was acknowledged. Writes per second; longer is better.",
+      "The same job. A crash of the server can lose what was acknowledged. Writes per second.",
       [("One writer", [
           ("nfs4s3, --async all", 2372, True, None),
           ("ZeroFS over NFS", 489, False, None),
@@ -80,11 +95,12 @@ chart("early-writes.svg",
        ("16 writers", [
           ("nfs4s3, --async all", 4432, True, None),
           ("ZeroFS over NFS", 1768, False, None),
-          ("ZeroFS over 9P", 19, False, None)])])
+          ("ZeroFS over 9P", 19, False, None)])],
+      longer=True)
 
 chart("sequential.svg",
       "Large files",
-      "A file of 8 GiB in blocks of 1 MiB (128 MiB where every change waits for S3). MiB per second; longer is better.",
+      "A file of 8 GiB in blocks of 1 MiB (128 MiB where every change waits for S3). MiB per second.",
       [("Written, one job", [
           ("nfs4s3", 162, True, None),
           ("nfs4s3, --async all", 269, True, None),
@@ -104,11 +120,12 @@ chart("sequential.svg",
           ("ZeroFS over NFS", 132, False, "125–138"),
           ("Amazon EFS", 542, False, None),
           ("Mountpoint for S3", 1117, False, None),
-          ("EBS gp3, one zone", 127, False, None)])])
+          ("EBS gp3, one zone", 127, False, None)])],
+      longer=True)
 
 chart("tree.svg",
       "A source tree: Linux 6.8, 85,000 files",
-      "Seconds; shorter is better. nfs4s3 and ZeroFS acknowledge before S3 has the change here; EFS does not.",
+      "Seconds. nfs4s3 and ZeroFS acknowledge before S3 has the change here; EFS does not.",
       [("Unpacking the archive", [
           ("nfs4s3, --async all", 224, True, None),
           ("ZeroFS over NFS", 497, False, None),
@@ -123,14 +140,16 @@ chart("tree.svg",
           ("nfs4s3, --async all", 148, True, None),
           ("ZeroFS over NFS", 174, False, None),
           ("ZeroFS over 9P", 181, False, None),
-          ("Amazon EFS", 623, False, None)])])
+          ("Amazon EFS", 623, False, None)])],
+      longer=False)
 
 chart("takeover.svg",
       "Replacing the server",
-      "Seconds from the kill of the server; shorter is better.",
+      "Seconds from the kill of the server.",
       [("Until the new server answers: metadata database of 1.3 GB, no client", [
           ("nfs4s3, started again", 32, True, "27–38"),
           ("nfs4s3, a standby takes over", 0.5, True, "0.5")]),
        ("Until a Linux client that reads and writes goes on: small database", [
           ("nfs4s3, started again", 3.1, True, "3.1"),
-          ("nfs4s3, a standby takes over", 3.3, True, "3.3")])])
+          ("nfs4s3, a standby takes over", 3.3, True, "3.3")])],
+      longer=False)
