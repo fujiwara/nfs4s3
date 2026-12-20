@@ -135,6 +135,17 @@ def main():
         for target, row in starts:
             print(f"| {target} | {row[0]} | {row[1]} |")
 
+    takeovers = [(t, row) for t in targets for row in tsv(os.path.join(root, t, "server", "takeover.tsv"))]
+    if takeovers:
+        print("\n## Kills and takeovers, in seconds\n")
+        print("| Target | What | Seconds |")
+        print("|---|---|---|")
+        seen = {}
+        for target, row in takeovers:
+            seen.setdefault((target, row[0]), []).append(row[1])
+        for (target, what), seconds in seen.items():
+            print(f"| {target} | {what} | {', '.join(seconds)} |")
+
     failures = [(t, row[0]) for t in targets for row in tsv(os.path.join(root, t, "client", "failed"))]
     fsck = [(t, tsv(os.path.join(root, t, "server", "fsck.log"))) for t in targets]
     print("\n## Checks\n")

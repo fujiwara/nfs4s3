@@ -1,6 +1,8 @@
-# Benchmark on EC2, 2026-12-18 and 2026-12-19
+# Benchmark on EC2, 2026-12-18 to 2026-12-20
 
-The first run of the plan in [bench-plan.md](bench-plan.md), with the scripts in [`bench/`](../bench/README.md). What was run, what came out, what went wrong, and what to look into next. `nfs4s3` was measured again a day later, after the changes that the first run led to: [`nfs4s3` again](#nfs4s3-again-2026-12-19).
+For what the numbers mean to someone who chooses a file system, see [comparison.md](comparison.md). This is the record of the runs.
+
+The first run of the plan in [bench-plan.md](bench-plan.md), with the scripts in [`bench/`](../bench/README.md). What was run, what came out, what went wrong, and what to look into next. `nfs4s3` was measured again a day later, after the changes that the first run led to: [`nfs4s3` again](#nfs4s3-again-2026-12-19), and once more after the next ones, with a standby that takes over: [2026-12-20](#nfs4s3-again-2026-12-20).
 
 ## Setup
 
@@ -207,6 +209,138 @@ A tree of 4,463 files, 16 at a time, one run each. *Merge* is the merging of sma
 - **The commit loop holds up changes that do not wait for it.** With 20 commits a second instead of 8, a `SETATTR` with `--async all` took 5 ms instead of 0.7. The merge no longer causes that many, but any writer that syncs does. Since changed, and measured locally only: [ADR 0030](ADR/0030-apply-during-uploads.md).
 - **A random read from S3 fetches 1 MiB for 4 KiB**, 90 ms.
 - `--commit-pipeline 8` still gives 259 IOPS where the ceiling is far higher (item 5 below).
+- `variations` has still not run.
+
+## `nfs4s3` again, 2026-12-20
+
+After [ADR 0030](ADR/0030-apply-during-uploads.md) (changes that do not wait for S3 are no longer held up by an upload), [ADR 0031](ADR/0031-standby.md) (a standby) and [ADR 0032](ADR/0032-chain-of-generations.md) (a start no longer uploads the database before it serves). Only `nfs4s3` ran, on the same instances, started again. A difference of a tenth between the days may be the day.
+
+| Run | What | Time |
+|---|---|---:|
+| `full` | `nfs4s3-async-all` | 62 min |
+| `writes` | the random writes of `full` with the default threshold and with 900 bytes, `--async all`; then the server is killed and started three times, and three times a standby takes over | 44 min, and 25 min for the first setting again |
+| `sync` | the five settings of `nfs4s3` that wait for S3 | 47 min |
+| `takeover.sh` | the server is replaced 15 times while a client has it mounted | 15 min |
+
+No job failed, and `fsck --verify-data` found no problem on any target. The summaries are in `bench/results/20261220-*`.
+
+### A standby that takes over
+
+After the random writes of `writes`, with nothing mounted. The server is killed (`SIGKILL`) and started on an empty local directory; then a standby is started, given 12 s after it has its copy, the server is killed, and the standby is told to take over (`SIGUSR1`). The time is until the NFS port answers, looked at every 0.1 s.
+
+| | `--inline-threshold` 4 KiB | 900 bytes |
+|---|---:|---:|
+| Metadata database | 1.31 GB | 63 MB |
+| Start after a kill, s | 37.5, 28.3, 28.0, 34.1, 27.2, 27.3 | 2.6, 1.6, 1.6 |
+| of that, the restore, s | 26.5 to 37.3 | 1.1 to 2.1 |
+| A standby until it has its copy, s | 26.4, 25.8, 28.5, 26.8 | 1.7, 1.5, 1.5 |
+| **A standby takes over, s** | **0.55, 0.55, 0.55, 0.44** | **0.44, 0.54, 0.44** |
+| The snapshot of the new generation, in the background, s | 8.1 to 8.2 (1.18 GB) | |
+
+- **The takeover does not grow with the database**: half a second with 63 MB and with 1.31 GB, of which 0.40 to 0.46 s are in the server. A start without a standby takes 27 to 38 s with 1.31 GB, nearly all of it the restore.
+- A standby that is started needs the time of a restore before it is of use.
+- **No client was mounted** here, and the standby had nothing left to apply (`caught up` in 0.2 ms). With a client: [the next section](#a-takeover-with-a-client).
+- The first setting ran twice, because the takeovers of its first run stopped after one: see below.
+
+### A takeover with a client
+
+`bench/takeover.sh`: `nfs4s3` with its defaults, a small file system (a database of 0.5 MB), mounted by the client all the time. The server is killed at a time both instances know, and started again or replaced by a standby that was started 40 s before. Meanwhile the client
+
+- does nothing, and creates a file 0.3 s after the kill (*idle*);
+- reads 4 KiB at random places of four open files of 16 MiB without its page cache, and opens and closes small files, 1,100 operations a second (*read*);
+- does the same, and two threads append 4 KiB with `fsync` to open files, and one creates, renames and removes files, 30 changes a second (*read and write*).
+
+Seconds from the kill; two rounds of a start, three of a standby.
+
+| Client | Server | The port answers after | The client goes on after |
+|---|---|---|---|
+| idle | started again | 0.79, 0.67 | 3.41, 3.41 |
+| idle | a standby | 0.45, 0.45, 0.45 | 3.42, 3.42, 3.42 |
+| read | started again | 0.59, 0.59 | 3.14, 3.15 |
+| read | a standby | 0.48, 0.48, 0.48 | 3.15, 3.15, 3.18 |
+| read and write | started again | 1.90, 1.80 | 3.10, 3.15 |
+| read and write | a standby | 1.45, 1.55, 1.45 | 3.28, 3.29, 3.22 |
+
+- **The client goes on 3.1 to 3.4 s after the kill, whatever it does and however the server came back.** The server answers after 0.5 to 1.9 s; the rest is the client. It is most likely the 3 s that the Linux client waits before it connects again after a connection was refused: the idle client, whose first request came 0.3 s after the kill, waited 3.1 s from there. Not verified in the client. A server that is back within 3 s is as good as one that is back at once.
+- **No operation failed** in 15 rounds, 550,000 operations: the applications saw a wait. The ten files that were appended to hold exactly the blocks whose `fsync` returned. `fsck --verify-data`: 0 problems.
+- **Opens and locks are not what takes the time**: the readers held four files open, the writers two more, and the grace period (90 s at most) ended as soon as the one client had reclaimed.
+- **With a client that writes, the takeover itself takes a second longer**: 1.4 to 1.5 s in the standby against 0.4. Applying what it was behind takes 0.12 to 0.14 s of that (60 transactions of the last interval); 0.9 s lie between the start of the replication and the end of the takeover, against 0.1 s with an idle client. Not looked into; it is inside the 3 s of the client.
+- With this small database a start is as fast as a standby. What a standby saves is the restore, [above](#a-standby-that-takes-over): 27 to 38 s for 1.3 GB, which a client would wait in full.
+- One client, one mount. Not measured: several clients, locks that are held, a client that writes without `fsync` and has data to send again.
+
+### Where nothing waits for S3 (`--async all`)
+
+Medians of three repetitions.
+
+| | 2026-12-18 | 2026-12-19 | 2026-12-20 |
+|---|---:|---:|---:|
+| Random write with fsync, 1 job, IOPS | 245 | 2,300 | 2,372 |
+| Random write with fsync, 16 jobs, IOPS | 1,689 | 4,165 | 4,432 |
+| Random write without fsync, IOPS | 58,758 | 58,589 | 68,252 |
+| Sequential write, 1 / 4 jobs, MiB/s | 246 / 261 | 278 / 263 | 269 / 272 |
+| Sequential read from S3, 1 / 4 jobs, MiB/s | 78 / 194–200 | 270 / 450 | 283 / 545 |
+| Sequential read again, 1 / 4 jobs, MiB/s | | 592 / 592 | 584 / 592 |
+| Random read 4k, depth 1, right after a start, IOPS | | 11 | 14 |
+| Random read 64k, depth 1, right after a start, IOPS | | 14 | 24 |
+| Random read 4k, depth 1 / 16, the file read before, IOPS | | 2,967 / 9,422 | 2,999 / 10,103 |
+| Random read 64k, depth 16, the file read before, MiB/s | | 518 | 551 |
+| 10,000 small files created, 1 job, s | 37.6 | 36.3 | 16.8 |
+| 10,000 small files created, 8 jobs, s | | | 9.1 |
+| 10,000 small files listed, s | 6.8 | 10.9 | 4.0 |
+| 10,000 small files removed, s | 11.3 | 11.3 | 7.3 |
+| Linux tree unpacked, s | 464 | 506 | 224 |
+| Linux tree, `git add`, s | 1,120 | 714 | 515 |
+| Linux tree, `git status`, s | 17 | 18 | 17 |
+| Linux tree removed, s | 204 | 190 | 148 |
+| Start after the writes, s | 40.5 | 62.4 | 37.2 |
+
+- **What changes the namespace is 1.3 to 2.3 times as fast**: creating, removing, unpacking a tree. That is what ADR 0030 was for; which operations gained was not broken down.
+- Writes with `fsync` did not change: they were not waiting for the commit loop.
+- **The start after the writes is the restore**: 36.4 s of 37.2, for a database of 1.36 GB. The snapshot of the new generation, 1.07 GB, was written in 8.3 s after the server had begun to serve; the day before it was part of the 62 s.
+- The sequential read from S3 with four jobs is a fifth faster, and listing 10,000 files takes 4 s where it took 7 and 11. Nothing was changed for either; the day, or the client.
+
+### Where every change waits for S3
+
+| | 2026-12-18 | 2026-12-19 | 2026-12-20 |
+|---|---:|---:|---:|
+| Random write with fsync, 1 job, IOPS | 24 | 24 | 25 |
+| Random write with fsync, 16 jobs, IOPS | 162 | 162 | 167 |
+| The same with `--commit-pipeline 8` | 243 | 259 | 267 |
+| Random write without fsync, IOPS | 10,951 | 10,223 | 11,126 |
+| Sequential write, 1 / 4 jobs, MiB/s | 158 / 177 | 155 / 181 | 162 / 192 |
+| 200 small files created, 1 job, s | 16.7 | 17.2 | 16.5 |
+| Start after the writes, s | 2.4 | 2.3 | 1.7 |
+
+Nothing changed, as it should not. The start is shorter by the snapshot that it no longer waits for.
+
+### The inline threshold, where nothing waits for S3
+
+| | `--inline-threshold` 4 KiB | 900 bytes |
+|---|---:|---:|
+| Metadata database after the writes | 1.31 GB | 63 MB |
+| Start after the writes, s | 29.7, 28.3 | 1.6 |
+| Random write with fsync, 1 job, IOPS | 2,303 | 2,872 |
+| Random write with fsync, 16 jobs, IOPS | 4,467 | 10,709 |
+| Random write without fsync, IOPS | 62,734 | 58,362 |
+| Sequential write, 1 job, MiB/s | 280 | 318 |
+
+As the day before, but for the start: 51.4 and 3.3 s then.
+
+### What went wrong on 2026-12-20
+
+| What | Effect | State |
+|---|---|---|
+| **The script gave the second standby the admin address of the first**, which had taken over and still held it | the takeovers of the first setting of `writes` stopped after one, and the run reports that target as failed | an address per unit; the setting was run again |
+| `run.sh` was changed while it ran: bash reads a script as it goes | `full` ended with a syntax error after its last target; its results were fetched and summarized by hand. Nothing measured was affected | |
+| The instances were started again and not made again | `/data`, the directory of the metrics and the timer that stops the instances were set up by hand, as the day before | |
+
+### What to look into next, after this run
+
+- **A start without a standby is the restore**: 27 to 38 s for 1.3 GB, 20 to 28 ms per MB. A standby saves it; a lower `--inline-threshold` keeps the database small. Whether 900 bytes becomes the default is not decided.
+- **The second that a takeover takes longer when the client writes.**
+- A takeover with a large database and a client, and with several clients.
+- **A random read from S3 fetches 1 MiB for 4 KiB**, 70 ms.
+- `--commit-pipeline 8` gives 267 IOPS where the ceiling is far higher (item 5 below).
 - `variations` has still not run.
 
 ## What went wrong on 2026-12-18

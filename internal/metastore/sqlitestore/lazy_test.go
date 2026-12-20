@@ -119,6 +119,8 @@ func TestSyncWithNothingToDo(t *testing.T) {
 	}
 	counting.mu.Lock()
 	defer counting.mu.Unlock()
+	// A compaction goes by the clock, not by Sync.
+	delete(counting.counts, "PUT of a higher level")
 	if len(counting.counts) != 0 {
 		t.Errorf("Sync with nothing to do took %v", counting.counts)
 	}
