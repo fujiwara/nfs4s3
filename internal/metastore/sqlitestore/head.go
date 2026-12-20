@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/fujiwara/nfs4s3/internal/metastore"
@@ -36,6 +38,26 @@ type head struct {
 	// or zero while there is none. It lags behind Generation while a new
 	// writer is still copying the database into its own directory.
 	Data uint64 `json:"data"`
+
+	// Chain are the directories that the one of Data continues, the
+	// oldest first: the replica is what they hold up to their last
+	// transactions, and then what the directory of Data holds. A writer
+	// that takes over does not copy the database into its directory; it
+	// goes on after the last transaction of the directory before, and
+	// cuts the chain once its own directory has a snapshot.
+	Chain []link `json:"chain,omitempty"`
+}
+
+func (h head) equal(o head) bool {
+	return h.Generation == o.Generation && h.Writer == o.Writer && h.Data == o.Data && slices.Equal(h.Chain, o.Chain)
+}
+
+// link is a directory that another continues.
+type link struct {
+	Generation uint64 `json:"generation"`
+	// Last is the last transaction that is read from it. What it holds
+	// beyond was not acknowledged.
+	Last uint64 `json:"last"`
 }
 
 func headKey(prefix string) string {
@@ -113,7 +135,7 @@ func putHead(ctx context.Context, store objstore.Store, key string, h head, opts
 		if readErr != nil {
 			return "", fmt.Errorf("%w (and then: %w)", err, readErr)
 		}
-		if found && cur == h {
+		if found && cur.equal(h) {
 			return curETag, nil
 		}
 		if errors.Is(err, objstore.ErrPreconditionFailed) {
@@ -136,7 +158,7 @@ func claimHead(ctx context.Context, store objstore.Store, key string) (h head, e
 		if err != nil {
 			return head{}, "", err
 		}
-		h = head{Generation: cur.Generation + 1, Writer: writer, Data: cur.Data}
+		h = head{Generation: cur.Generation + 1, Writer: writer, Data: cur.Data, Chain: cur.Chain}
 		opts := objstore.PutOptions{IfNoneMatch: true}
 		if found {
 			opts = objstore.PutOptions{IfMatch: curETag}
@@ -153,11 +175,12 @@ func claimHead(ctx context.Context, store objstore.Store, key string) (h head, e
 	return head{}, "", fmt.Errorf("sqlitestore: claim head: gave up after %d attempts", claimAttempts)
 }
 
-// publishHead points the head at the directory of this writer, once the
-// database has been copied there. It fails with ErrFenced when another
+// publishHead points the head at the directory of this writer, which
+// continues the directories of chain. It fails with ErrFenced when another
 // writer has claimed the store since claimHead.
-func publishHead(ctx context.Context, store objstore.Store, key string, h head, etag string) (head, string, error) {
+func publishHead(ctx context.Context, store objstore.Store, key string, h head, chain []link, etag string) (head, string, error) {
 	h.Data = h.Generation
+	h.Chain = chain
 	newETag, err := putHead(ctx, store, key, h, objstore.PutOptions{IfMatch: etag})
 	if errors.Is(err, objstore.ErrPreconditionFailed) {
 		return head{}, "", fmt.Errorf("%w: %w", metastore.ErrFenced, err)
@@ -168,17 +191,23 @@ func publishHead(ctx context.Context, store objstore.Store, key string, h head, 
 	return h, newETag, nil
 }
 
-// removeOtherGenerations deletes the replica directories of every generation
-// but keep, except for their seals: a writer of one of them that is still
+// removeOtherGenerations deletes the replica directories of the generations
+// before keep, except for their seals: a writer of one of them that is still
 // running, however long ago it was replaced, must go on failing at its next
 // upload. A seal is an empty object, and there is one per start.
+//
+// A directory of a later generation is that of a process that claimed the
+// store after this one, which may be the writer by now: it is not this
+// one's to remove. See tla/Takeover.tla.
 func removeOtherGenerations(ctx context.Context, store objstore.Store, prefix string, keep uint64) error {
-	keepRoot := generationRoot(prefix, keep) + "/"
-	for obj, err := range store.List(ctx, generationsRoot(prefix)) {
+	root := generationsRoot(prefix)
+	for obj, err := range store.List(ctx, root) {
 		if err != nil {
 			return err
 		}
-		if strings.HasPrefix(obj.Key, keepRoot) || isSeal(obj) {
+		name, _, _ := strings.Cut(strings.TrimPrefix(obj.Key, root), "/")
+		generation, perr := strconv.ParseUint(name, 16, 64)
+		if perr != nil || generation >= keep || isSeal(obj) {
 			continue
 		}
 		if err := store.Delete(ctx, obj.Key); err != nil {

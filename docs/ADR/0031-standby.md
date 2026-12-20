@@ -23,6 +23,8 @@ The design left more than one node out. This does not change that: one server se
 
 If anything about the copy is not as expected (the following failed, it is past the end of the directory), the server restores as if it had none.
 
+*([ADR 0032](0032-chain-of-generations.md) changes step 4 and the next paragraph: the new generation no longer copies the database, and a standby keeps its copy across a takeover.)*
+
 **When the head points elsewhere, the standby starts over.** The files of a generation do not continue those of another: each begins with a snapshot numbered 1. A standby that sees the head point to another directory restores from it.
 
 **The model has it.** `tla/Takeover.tla` has processes that follow a directory before they claim (`Standby`). Two ways to get it wrong are kept: `Takeover.stale.fails.cfg` takes the copy as it was when the standby last looked, without reading the directory after the seal, and loses what the writer acknowledged in between; `Takeover.any.fails.cfg` does not ask which directory was followed, and misses what the snapshot of the new one holds.

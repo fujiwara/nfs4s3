@@ -116,7 +116,7 @@ func (f *Follower) Close() {
 func (f *Follower) run(ctx context.Context) {
 	defer close(f.done)
 	var (
-		following uint64
+		following head
 		cancel    context.CancelFunc
 		ended     chan struct{}
 	)
@@ -143,42 +143,53 @@ func (f *Follower) run(ctx context.Context) {
 			f.mu.Lock()
 			failed := f.failed
 			f.mu.Unlock()
-			if h.Data == following && failed == nil {
+			if h.Data == following.Data && len(h.Chain) == len(following.Chain) && failed == nil {
 				break
 			}
 			end()
 			if failed != nil {
-				f.logger.Warn("standby: following ended, starting over", "generation", following, "error", failed)
+				f.logger.Warn("standby: following ended, starting over", "generation", following.Data, "error", failed)
 			}
-			following = h.Data
-			if err := clearDir(f.opts.Dir); err != nil {
-				f.logger.Error("standby: failed to clear the local directory", "error", err)
-				following = 0
-				break
+			// The copy goes on when the head names the directory it
+			// is of: as the one of the writer, whose chain was cut,
+			// or as one that the writer continues.
+			goesOn := failed == nil && f.continues(h)
+			following = h
+			if !goesOn {
+				if err := clearDir(f.opts.Dir); err != nil {
+					f.logger.Error("standby: failed to clear the local directory", "error", err)
+					following = head{}
+					break
+				}
 			}
 			f.mu.Lock()
-			f.generation, f.restored, f.failed = following, false, nil
+			f.generation, f.restored, f.failed = h.Data, goesOn, nil
 			f.mu.Unlock()
-			f.logger.Info("standby: restoring", "generation", following)
+			if goesOn {
+				f.logger.Info("standby: following", "generation", h.Data)
+			} else {
+				f.logger.Info("standby: restoring", "generation", h.Data)
+			}
 			fctx, c := context.WithCancel(ctx)
 			cancel = c
 			ended = make(chan struct{})
-			go func(generation uint64, ended chan struct{}) {
+			go func(h head, ended chan struct{}) {
 				defer close(ended)
 				start := time.Now()
-				err := f.follow(fctx, generation, f.interval, func() error {
+				client := headClient(f.opts.ObjectStore, f.opts.Prefix, h, f.logger)
+				err := f.follow(fctx, client, f.interval, func() error {
 					f.mu.Lock()
 					f.restored = true
 					f.mu.Unlock()
-					f.logger.Info("standby: restored, following", "generation", generation, "seconds", time.Since(start).Seconds())
+					f.logger.Info("standby: restored, following", "generation", h.Data, "seconds", time.Since(start).Seconds())
 					return nil
-				}, nil)
+				})
 				if err != nil && fctx.Err() == nil {
 					f.mu.Lock()
 					f.failed = err
 					f.mu.Unlock()
 				}
-			}(following, ended)
+			}(h, ended)
 		}
 		select {
 		case <-ctx.Done():
@@ -188,17 +199,38 @@ func (f *Follower) run(ctx context.Context) {
 	}
 }
 
-// follow restores the database from a directory, unless the copy is there
-// already, and applies what is added to the directory until ctx ends.
+// continues reports whether the copy can go on with the replica that a head
+// names: it is a restored copy of the directory that the head points to, or
+// of one that this directory continues, and not beyond what is read from
+// that.
+func (f *Follower) continues(h head) bool {
+	f.mu.Lock()
+	generation, restored := f.generation, f.restored
+	f.mu.Unlock()
+	if generation == 0 || !restored {
+		return false
+	}
+	if generation == h.Data {
+		return true
+	}
+	for _, l := range h.Chain {
+		if l.Generation == generation {
+			txid, err := litestream.ReadTXIDFile(f.dbPath)
+			return err == nil && txid != 0 && uint64(txid) <= l.Last
+		}
+	}
+	return false
+}
+
+// follow restores the database from a replica, unless the copy is there
+// already, and applies what is added to the replica until ctx ends.
 //
-// final, if not nil, is what the directory holds, when it is sealed: the
-// following then asks for no listing, of which it takes a dozen to begin.
-func (f *Follower) follow(ctx context.Context, generation uint64, interval time.Duration, onRestored func() error, final *listing) error {
+// A client with a final listing, of a directory that is sealed, is asked
+// for no listing, of which the following takes a dozen to begin.
+func (f *Follower) follow(ctx context.Context, client *replicaClient, interval time.Duration, onRestored func() error) error {
 	src := litestream.NewDB(f.dbPath)
 	src.Logger = f.logger
-	client := newReplicaClient(f.opts.ObjectStore, generationRoot(f.opts.Prefix, generation), f.logger)
 	client.spill = f.opts.Dir
-	client.final = final
 	// Zero when there is no copy yet.
 	applied, err := litestream.ReadTXIDFile(f.dbPath)
 	if err != nil {
@@ -216,26 +248,23 @@ func (f *Follower) follow(ctx context.Context, generation uint64, interval time.
 }
 
 // take ends the following and reports whether the copy is a restored one of
-// the given directory.
-func (f *Follower) take(generation uint64) bool {
+// the replica that the head names.
+func (f *Follower) take(h head) bool {
 	f.Close()
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	return generation != 0 && f.generation == generation && f.restored && f.failed == nil
+	failed := f.failed
+	f.mu.Unlock()
+	return h.Data != 0 && failed == nil && f.continues(h)
 }
 
-// catchUp applies what the copy has not got of its directory and makes it
-// the database of a writer. The directory must be sealed: then nothing is added to it, and what is there is what a restore
-// would read. See tla/Takeover.tla: looking before the seal loses what the
-// writer acknowledged in between.
-func (f *Follower) catchUp(ctx context.Context) error {
-	root := generationRoot(f.opts.Prefix, f.generation)
-	l, err := newReplicaClient(f.opts.ObjectStore, root, f.logger).list(ctx)
-	if err != nil {
-		return fmt.Errorf("list %s: %w", root, err)
-	}
+// catchUp applies what the copy has not got of the replica and makes it the
+// database of a writer. l is what the replica holds, listed after its
+// directory was sealed: then nothing is added to it, and what is there is
+// what a restore would read. See tla/Takeover.tla: looking before the seal
+// loses what the writer acknowledged in between.
+func (f *Follower) catchUp(ctx context.Context, from *replicaClient, l *listing) error {
 	if !l.sealed {
-		return fmt.Errorf("%s is not sealed", root)
+		return fmt.Errorf("%s is not sealed", from.root)
 	}
 	at := func() (ltx.TXID, error) { return litestream.ReadTXIDFile(f.dbPath) }
 	txid, err := at()
@@ -248,7 +277,7 @@ func (f *Follower) catchUp(ctx context.Context) error {
 		// applied.
 		fctx, cancel := context.WithCancel(ctx)
 		ended := make(chan error, 1)
-		go func() { ended <- f.follow(fctx, f.generation, catchUpInterval, nil, l) }()
+		go func() { ended <- f.follow(fctx, from, catchUpInterval, nil) }()
 		ticker := time.NewTicker(catchUpInterval)
 		for txid < l.last && err == nil {
 			select {

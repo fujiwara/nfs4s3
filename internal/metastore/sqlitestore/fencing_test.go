@@ -362,7 +362,7 @@ func TestReplacedWriterFailsAtTheSeal(t *testing.T) {
 	if _, _, err := claimHead(ctx, mem, headKey(testPrefix)); err != nil {
 		t.Fatal(err)
 	}
-	if err := seal(ctx, mem, stale.root); err != nil {
+	if err := seal(ctx, newReplicaClient(mem, stale.root, nil)); err != nil {
 		t.Fatal(err)
 	}
 	if err := commitKey(t, stale, "stale"); !errors.Is(err, metastore.ErrFenced) {

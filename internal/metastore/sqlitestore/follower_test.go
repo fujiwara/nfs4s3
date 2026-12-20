@@ -167,8 +167,11 @@ type reads struct {
 	snapshots, files atomic.Int64
 }
 
-func newReads() *reads {
-	r := &reads{Inject: objstore.NewInject(objstore.NewMemory())}
+func newReads() *reads { return newReadsOf(objstore.NewMemory()) }
+
+// newReadsOf counts what is read from a store through it.
+func newReadsOf(store objstore.Store) *reads {
+	r := &reads{Inject: objstore.NewInject(store)}
 	r.SetHook(func(op objstore.Op, key string) error {
 		if op == objstore.OpGet || op == objstore.OpGetRange {
 			switch {

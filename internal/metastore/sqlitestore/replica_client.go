@@ -13,6 +13,7 @@ import (
 	"path"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -47,6 +48,13 @@ type replicaClient struct {
 	store  objstore.Store
 	root   string
 	logger *slog.Logger
+	// links are the directories that root continues, the oldest first.
+	// Their files are listed and read as if they were in root, up to the
+	// last transaction of each; nothing is written to them or deleted
+	// from them.
+	links []chainLink
+	// seen is the last listing: it tells where a file is.
+	seen *listing
 	// spill is a local directory for the files that are too large to be
 	// read into memory, or empty.
 	spill string
@@ -71,6 +79,28 @@ type replicaClient struct {
 	next      []*ltx.FileInfo
 	taken     ltx.TXID
 	fetchSlot chan struct{}
+}
+
+// chainLink is a directory that another continues.
+type chainLink struct {
+	root string
+	last ltx.TXID
+}
+
+// chainLinks are the links of a head as a client takes them.
+func chainLinks(prefix string, chain []link) []chainLink {
+	var links []chainLink
+	for _, l := range chain {
+		links = append(links, chainLink{root: generationRoot(prefix, l.Generation), last: ltx.TXID(l.Last)})
+	}
+	return links
+}
+
+// headClient reads the replica that a head names.
+func headClient(store objstore.Store, prefix string, h head, logger *slog.Logger) *replicaClient {
+	c := newReplicaClient(store, generationRoot(prefix, h.Data), logger)
+	c.links = chainLinks(prefix, h.Chain)
+	return c
 }
 
 // fetch is a level 0 file that is read ahead of its use.
@@ -122,7 +152,7 @@ func (c *replicaClient) fetchAhead(infos []*ltx.FileInfo) {
 			continue
 		}
 		c.next = append(c.next, info)
-		listed[litestream.LTXFilePath(c.root, 0, info.MinTXID, info.MaxTXID)] = true
+		listed[c.keyOf(0, info.MinTXID, info.MaxTXID)] = true
 	}
 	for key := range c.fetched {
 		if !listed[key] {
@@ -138,7 +168,7 @@ func (c *replicaClient) fillAhead() {
 	for len(c.next) > 0 && len(c.fetched) < readAheadFiles {
 		info := c.next[0]
 		c.next = c.next[1:]
-		key := litestream.LTXFilePath(c.root, 0, info.MinTXID, info.MaxTXID)
+		key := c.keyOf(0, info.MinTXID, info.MaxTXID)
 		// A listing names what is held already, and what was taken
 		// since.
 		if _, ok := c.fetched[key]; ok || info.MaxTXID <= c.taken {
@@ -251,7 +281,8 @@ func (c *replicaClient) startPipeline(n int, retry time.Duration, stop <-chan st
 	c.pipeline.Store(true)
 }
 
-// listing is what a replica directory holds.
+// listing is what a replica directory holds, with the directories that it
+// continues.
 type listing struct {
 	// files are the files of every level, without the level 0 files
 	// that cannot be read: those behind a gap.
@@ -260,6 +291,34 @@ type listing struct {
 	last ltx.TXID
 	// sealed is whether the file after it is a seal.
 	sealed bool
+	// elsewhere are the files that are in a directory of the chain, by
+	// their path below a directory, with that directory.
+	elsewhere map[string]string
+	// snapshot is whether the directory itself, without those of the
+	// chain, holds a snapshot: then it holds everything.
+	snapshot bool
+}
+
+// keyOf is the key of a file: in the directory of the chain where the last
+// listing found it, or else in the own directory. The caller holds mu.
+func (c *replicaClient) keyOf(level int, minTXID, maxTXID ltx.TXID) string {
+	l := c.seen
+	if c.final != nil {
+		l = c.final
+	}
+	if l != nil {
+		if root, ok := l.elsewhere[litestream.LTXFilePath("", level, minTXID, maxTXID)]; ok {
+			return litestream.LTXFilePath(root, level, minTXID, maxTXID)
+		}
+	}
+	return litestream.LTXFilePath(c.root, level, minTXID, maxTXID)
+}
+
+// key is keyOf for a caller that does not hold mu.
+func (c *replicaClient) key(level int, minTXID, maxTXID ltx.TXID) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.keyOf(level, minTXID, maxTXID)
 }
 
 // list reads a replica directory.
@@ -286,31 +345,60 @@ func (c *replicaClient) list(ctx context.Context) (*listing, error) {
 		}
 		level0 = append(level0, info)
 	}
-	prefix := litestream.LTXDir(c.root) + "/"
-	for obj, err := range c.store.List(ctx, prefix) {
-		if err != nil {
+	scan := func(root string, own bool, last ltx.TXID) error {
+		prefix := litestream.LTXDir(root) + "/"
+		for obj, err := range c.store.List(ctx, prefix) {
+			if err != nil {
+				return err
+			}
+			level, err := strconv.Atoi(path.Base(path.Dir(obj.Key)))
+			if err != nil {
+				continue
+			}
+			minTXID, maxTXID, err := ltx.ParseFilename(path.Base(obj.Key))
+			if err != nil {
+				continue
+			}
+			switch {
+			case obj.Size == 0:
+				if own {
+					seals[minTXID] = true
+				}
+				continue
+			case own:
+				seen[obj.Key] = true
+				l.snapshot = l.snapshot || level == litestream.SnapshotLevel
+			case maxTXID > last:
+				// Not acknowledged, and the directory that
+				// continues this one has other transactions
+				// in its place.
+				continue
+			default:
+				if l.elsewhere == nil {
+					l.elsewhere = make(map[string]string)
+				}
+				l.elsewhere[litestream.LTXFilePath("", level, minTXID, maxTXID)] = root
+			}
+			add(level, &ltx.FileInfo{
+				Level:     level,
+				MinTXID:   minTXID,
+				MaxTXID:   maxTXID,
+				Size:      obj.Size,
+				CreatedAt: obj.LastModified.UTC(),
+			})
+		}
+		return nil
+	}
+	// The directories of the chain are listed every time: the writer of
+	// one, as long as it does not know that it was replaced, compacts
+	// and removes what it compacted.
+	for _, link := range c.links {
+		if err := scan(link.root, false, link.last); err != nil {
 			return nil, err
 		}
-		level, err := strconv.Atoi(path.Base(path.Dir(obj.Key)))
-		if err != nil {
-			continue
-		}
-		minTXID, maxTXID, err := ltx.ParseFilename(path.Base(obj.Key))
-		if err != nil {
-			continue
-		}
-		if obj.Size == 0 {
-			seals[minTXID] = true
-			continue
-		}
-		seen[obj.Key] = true
-		add(level, &ltx.FileInfo{
-			Level:     level,
-			MinTXID:   minTXID,
-			MaxTXID:   maxTXID,
-			Size:      obj.Size,
-			CreatedAt: obj.LastModified.UTC(),
-		})
+	}
+	if err := scan(c.root, true, 0); err != nil {
+		return nil, err
 	}
 	// What is on its way counts as there, for the writer itself.
 	c.mu.Lock()
@@ -331,6 +419,9 @@ func (c *replicaClient) list(ctx context.Context) (*listing, error) {
 		l.last = max(l.last, info.MaxTXID)
 	}
 	l.sealed = seals[l.last+1]
+	c.mu.Lock()
+	c.seen = &l
+	c.mu.Unlock()
 	return &l, nil
 }
 
@@ -389,7 +480,7 @@ func spillToDisk(dir, key string, rc io.ReadCloser) (io.ReadCloser, error) {
 }
 
 func (c *replicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, maxTXID ltx.TXID, offset, size int64) (io.ReadCloser, error) {
-	key := litestream.LTXFilePath(c.root, level, minTXID, maxTXID)
+	key := c.key(level, minTXID, maxTXID)
 	if up := c.waiting(key); up != nil {
 		data := up.data[min(max(offset, 0), int64(len(up.data))):]
 		if size > 0 {
@@ -557,8 +648,8 @@ const sealAttempts = 10
 // list. If the writer creates it first, the seal fails and is tried after
 // that file. A seal that is there already, left by a process that stopped
 // before it became the writer, does as well.
-func seal(ctx context.Context, store objstore.Store, root string) error {
-	c := newReplicaClient(store, root, slog.New(slog.DiscardHandler))
+func seal(ctx context.Context, c *replicaClient) error {
+	store, root := c.store, c.root
 	var last error
 	for range sealAttempts {
 		l, err := c.list(ctx)
@@ -594,7 +685,12 @@ func isSeal(obj objstore.ObjectInfo) bool {
 
 func (c *replicaClient) DeleteLTXFiles(ctx context.Context, a []*ltx.FileInfo) error {
 	for _, info := range a {
-		key := litestream.LTXFilePath(c.root, info.Level, info.MinTXID, info.MaxTXID)
+		key := c.key(info.Level, info.MinTXID, info.MaxTXID)
+		if !strings.HasPrefix(key, c.root+"/") {
+			// In a directory of the chain, which goes as a whole
+			// when the chain is cut.
+			continue
+		}
 		if up := c.waiting(key); up != nil {
 			// Deleted now, it would arrive afterwards and stay.
 			select {

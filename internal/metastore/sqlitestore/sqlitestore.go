@@ -6,8 +6,10 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/url"
 	"os"
@@ -18,6 +20,7 @@ import (
 	"time"
 
 	"github.com/benbjohnson/litestream"
+	"github.com/superfly/ltx"
 	_ "modernc.org/sqlite" // the driver Litestream itself uses
 
 	"github.com/fujiwara/nfs4s3/internal/metastore"
@@ -159,7 +162,11 @@ type Store struct {
 	objectStore objstore.Store
 	headKey     string
 	headETag    string // of the head this writer published
-	root        string // replica directory of this writer generation
+	// headMu is held while the head is written or looked at.
+	headMu sync.Mutex
+	// lsOpen is whether Litestream was opened, and is to be closed.
+	lsOpen bool
+	root   string // replica directory of this writer generation
 
 	lsdb    *litestream.DB
 	lsstore *litestream.Store
@@ -286,27 +293,67 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 		return nil, err
 	}
 	s.root = generationRoot(opts.Prefix, h.Generation)
-	opts.Logger.Info("claimed the metadata store", "generation", h.Generation, "data", h.Data)
+	opts.Logger.Info("claimed the metadata store", "generation", h.Generation, "data", h.Data, "chain", len(h.Chain))
+	published := false
+	defer func() {
+		if err == nil || published || errors.Is(err, metastore.ErrFenced) {
+			return
+		}
+		// A process that claimed the store after this one removes the
+		// directories that this one reads, and its own, once it is the
+		// writer and its directory is complete. Then the head is no
+		// longer ours, and that is what happened.
+		if info, herr := s.objectStore.Head(context.WithoutCancel(ctx), s.headKey); herr == nil && info.ETag != etag {
+			err = fmt.Errorf("%w: the head was replaced (%w)", metastore.ErrFenced, err)
+		}
+	}()
 
 	// The local files are only a cache of the replica. Starting from the
 	// replica every time keeps a stale local copy from being trusted. A
 	// follower has a copy that it applied the replica to itself; it is of
 	// use only if it is of the directory that the head points to.
-	warm := follower != nil && follower.take(h.Data)
+	warm := follower != nil && follower.take(h)
 	if !warm {
 		if err := clearDir(opts.Dir); err != nil {
 			return nil, err
 		}
 	}
 	dbPath := filepath.Join(opts.Dir, dbFileName)
+	// What the store holds: the directory that the head points to, with
+	// those that it continues, and what was listed there after the seal.
+	var (
+		from  *replicaClient
+		held  *listing
+		chain []link
+	)
 	if h.Data != 0 {
 		// From here on the writer of that directory, if it still runs,
 		// adds nothing to it.
-		from := generationRoot(opts.Prefix, h.Data)
-		err := seal(ctx, s.objectStore, from)
+		from = headClient(s.objectStore, opts.Prefix, h, opts.Logger)
+		from.spill = opts.Dir
+		err := seal(ctx, from)
+		if err == nil {
+			if held, err = from.list(ctx); err == nil && !held.sealed {
+				err = fmt.Errorf("sqlitestore: %s is not sealed", from.root)
+			}
+		}
+		if err == nil {
+			// Nothing but what was listed is read: a file that
+			// the writer of the directory adds after it is beyond
+			// what this writer goes on from.
+			from.final = held
+			chain = nextChain(h, held)
+		}
+		if err == nil && held.last <= 1 {
+			// Litestream takes the first transaction for a snapshot
+			// of its own kind and does not go on from it. The
+			// database is as good as empty: copy it, as a
+			// directory that continues none does.
+			chain = nil
+		}
 		if err == nil && warm {
 			start := time.Now()
-			cerr := follower.catchUp(ctx)
+			cerr := follower.catchUp(ctx, from, held)
 			switch {
 			case cerr == nil:
 				opts.Logger.Info("caught up with the metadata", "seconds", time.Since(start).Seconds())
@@ -321,7 +368,7 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 		}
 		if err == nil && !warm {
 			start := time.Now()
-			if err = restore(ctx, opts, from, dbPath); err == nil {
+			if err = restore(ctx, opts.Logger, from, dbPath); err == nil {
 				// The time of a start grows with this.
 				var size int64
 				if info, serr := os.Stat(dbPath); serr == nil {
@@ -331,24 +378,41 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 			}
 		}
 		if err != nil {
-			// A process that claimed the store after this one removes
-			// that directory once it is the writer. Then the head is
-			// no longer ours, and that is what happened.
-			if info, herr := s.objectStore.Head(ctx, s.headKey); herr == nil && info.ETag != etag {
-				return nil, fmt.Errorf("%w: the head was replaced (%w)", metastore.ErrFenced, err)
-			}
 			return nil, err
 		}
 	}
 
-	// Litestream sees the restored file as a new database and starts the
-	// replica in the new directory with a full snapshot.
+	defer func() {
+		if err != nil {
+			s.closeDBs()
+		}
+	}()
+	if s.wdb, err = openSQL(dbPath, false); err != nil {
+		return nil, err
+	}
+	s.wdb.SetMaxOpenConns(1)
+	if _, err := s.wdb.ExecContext(ctx, schema); err != nil {
+		return nil, fmt.Errorf("sqlitestore: create schema: %w", err)
+	}
+	if _, err := s.wdb.ExecContext(ctx, setGeneration, h.Generation); err != nil {
+		return nil, fmt.Errorf("sqlitestore: record writer generation: %w", err)
+	}
+	if chain != nil {
+		// Litestream would see the file as a new database and begin
+		// the new directory with a snapshot of all of it. Told where
+		// the file is, it goes on from there: the new directory
+		// continues the others.
+		if err := writeAnchor(ctx, dbPath, from, held); err != nil {
+			return nil, fmt.Errorf("sqlitestore: continue %s: %w", from.root, err)
+		}
+	}
 	s.lsdb = litestream.NewDB(dbPath)
 	// Only the commit loop syncs, so that it knows when a commit has
 	// reached the object store.
 	s.lsdb.MonitorInterval = 0
 	client := newReplicaClient(s.objectStore, s.root, opts.Logger)
 	client.spill = opts.Dir
+	client.links = chainLinks(opts.Prefix, chain)
 	replica := litestream.NewReplicaWithClient(s.lsdb, client)
 	replica.MonitorEnabled = false
 	s.lsdb.Replica = replica
@@ -368,35 +432,32 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 	if err := s.lsstore.Open(ctx); err != nil {
 		return nil, fmt.Errorf("sqlitestore: open litestream: %w", err)
 	}
-	defer func() {
-		if err != nil {
-			s.closeDBs()
-		}
-	}()
+	s.lsOpen = true
 
-	if s.wdb, err = openSQL(dbPath, false); err != nil {
-		return nil, err
-	}
-	s.wdb.SetMaxOpenConns(1)
 	if s.rdb, err = openSQL(dbPath, true); err != nil {
 		return nil, err
-	}
-	if _, err := s.wdb.ExecContext(ctx, schema); err != nil {
-		return nil, fmt.Errorf("sqlitestore: create schema: %w", err)
-	}
-	if _, err := s.wdb.ExecContext(ctx, setGeneration, h.Generation); err != nil {
-		return nil, fmt.Errorf("sqlitestore: record writer generation: %w", err)
 	}
 	if err := s.replicate(ctx); err != nil {
 		return nil, err
 	}
-	if _, s.headETag, err = publishHead(ctx, s.objectStore, s.headKey, h, etag); err != nil {
+	if h, s.headETag, err = publishHead(ctx, s.objectStore, s.headKey, h, chain, etag); err != nil {
 		return nil, err
 	}
+	published = true
 
 	bg, cancel := context.WithCancel(context.Background())
 	s.background = cancel
 	s.wg.Go(func() {
+		// The directories of the chain hold what this one does not,
+		// until it has a snapshot and the head no longer names them.
+		// See tla/Takeover.tla: removed before, what they hold is
+		// lost.
+		if err := s.cutChain(bg, h); err != nil {
+			if bg.Err() == nil && !errors.Is(err, metastore.ErrFenced) {
+				s.logger.Error("failed to cut the chain of replica generations", "error", err)
+			}
+			return
+		}
 		// The directories of earlier generations are garbage now. A
 		// failure only leaves them for the next writer to remove.
 		if err := removeOtherGenerations(bg, s.objectStore, opts.Prefix, h.Generation); err != nil && bg.Err() == nil {
@@ -414,12 +475,204 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 	return s, nil
 }
 
-// restore downloads the database from the replica directory of an earlier
-// generation.
-func restore(ctx context.Context, opts Options, root, dbPath string) error {
+// nextChain is the chain of a directory that continues the one a head points
+// to, of which held is the listing after its seal.
+func nextChain(h head, held *listing) []link {
+	last := link{Generation: h.Data, Last: uint64(held.last)}
+	if held.snapshot {
+		// Its writer had a snapshot and did not come to cut the
+		// chain: the directory holds everything.
+		return []link{last}
+	}
+	return append(slices.Clone(h.Chain), last)
+}
+
+// cutChain puts a snapshot of the database into the directory of this
+// writer and then takes the chain out of the head. It returns when the head
+// names no other directory.
+func (s *Store) cutChain(ctx context.Context, h head) error {
+	if len(h.Chain) == 0 {
+		return nil
+	}
+	start := time.Now()
+	wait := s.retry
+	pause := func(what string, err error) error {
+		s.logger.Warn(what+", retrying", "error", err, "wait", wait)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, maxRetryInterval)
+		return nil
+	}
+	var size int64
+	for {
+		info, err := s.lsdb.Snapshot(ctx)
+		if err == nil {
+			size = info.Size
+			break
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if s.fenced.Load() {
+			return metastore.ErrFenced
+		}
+		if err := pause("failed to write a snapshot of the metadata", err); err != nil {
+			return err
+		}
+	}
+	// A look at the head must not come between the write and its result.
+	s.headMu.Lock()
+	defer s.headMu.Unlock()
+	cut := h
+	cut.Chain = nil
+	for {
+		etag, err := putHead(ctx, s.objectStore, s.headKey, cut, objstore.PutOptions{IfMatch: s.headETag})
+		if err == nil {
+			s.headETag = etag
+			break
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, objstore.ErrPreconditionFailed) {
+			s.markFenced()
+			return fmt.Errorf("%w: %w", metastore.ErrFenced, err)
+		}
+		if err := pause("failed to cut the chain of replica generations", err); err != nil {
+			return err
+		}
+	}
+	s.logger.Info("the replica is complete in its own directory", "generation", h.Generation,
+		"snapshot_bytes", size, "seconds", time.Since(start).Seconds())
+	return nil
+}
+
+// writeAnchor tells Litestream that the database at dbPath is at the last
+// transaction of held, and that nothing of its write-ahead log is
+// replicated yet. Litestream then replicates what is written from here on,
+// and no snapshot of the file.
+//
+// Litestream keeps the level 0 files it wrote beside the database, and goes
+// on from the last when that says where in the log it ends. Such a file is
+// written here. A compaction prefers these files to those in the object
+// store, so it has the pages of the transaction, if that is a file of its
+// own there; otherwise it is never read for its pages.
+func writeAnchor(ctx context.Context, dbPath string, from *replicaClient, held *listing) error {
+	var wal [32]byte
+	f, err := os.Open(dbPath + "-wal")
+	if err != nil {
+		return err
+	}
+	_, err = io.ReadFull(f, wal[:])
+	f.Close()
+	if err != nil {
+		return fmt.Errorf("read the header of the write-ahead log: %w", err)
+	}
+	hdr := ltx.Header{
+		Version:   ltx.Version,
+		Flags:     ltx.HeaderFlagNoChecksum,
+		MinTXID:   held.last,
+		MaxTXID:   held.last,
+		Timestamp: time.Now().UnixMilli(),
+	}
+	type page struct {
+		hdr  ltx.PageHeader
+		data []byte
+	}
+	var pages []page
+	own := false
+	for _, info := range held.files {
+		own = own || info.Level == 0 && info.MinTXID == held.last && info.MaxTXID == held.last
+	}
+	if own {
+		rc, err := from.OpenLTXFile(ctx, 0, held.last, held.last, 0, 0)
+		if err != nil {
+			return err
+		}
+		defer rc.Close()
+		dec := ltx.NewDecoder(rc)
+		if err := dec.DecodeHeader(); err != nil {
+			return fmt.Errorf("read transaction %s: %w", held.last, err)
+		}
+		hdr = dec.Header()
+		for {
+			p := page{data: make([]byte, hdr.PageSize)}
+			if err := dec.DecodePage(&p.hdr, p.data); err == io.EOF {
+				break
+			} else if err != nil {
+				return fmt.Errorf("read transaction %s: %w", held.last, err)
+			}
+			pages = append(pages, p)
+		}
+		if err := dec.Close(); err != nil {
+			return fmt.Errorf("read transaction %s: %w", held.last, err)
+		}
+	} else {
+		db, err := os.Open(dbPath)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		var head [100]byte
+		if _, err := io.ReadFull(db, head[:]); err != nil {
+			return fmt.Errorf("read the header of the database: %w", err)
+		}
+		hdr.PageSize = uint32(binary.BigEndian.Uint16(head[16:18]))
+		if hdr.PageSize == 1 {
+			hdr.PageSize = 65536
+		}
+		info, err := db.Stat()
+		if err != nil {
+			return err
+		}
+		hdr.Commit = uint32(info.Size() / int64(hdr.PageSize))
+		p := page{hdr: ltx.PageHeader{Pgno: 1}, data: make([]byte, hdr.PageSize)}
+		if _, err := db.ReadAt(p.data, 0); err != nil {
+			return fmt.Errorf("read the first page of the database: %w", err)
+		}
+		pages = append(pages, p)
+	}
+	// The log from its header on is what is to be replicated.
+	hdr.WALOffset, hdr.WALSize = 32, 0
+	hdr.WALSalt1 = binary.BigEndian.Uint32(wal[16:20])
+	hdr.WALSalt2 = binary.BigEndian.Uint32(wal[20:24])
+
+	name := litestream.NewDB(dbPath).LTXPath(0, held.last, held.last)
+	if err := os.MkdirAll(filepath.Dir(name), 0o700); err != nil {
+		return err
+	}
+	out, err := os.Create(name)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	enc, err := ltx.NewEncoder(out)
+	if err != nil {
+		return err
+	}
+	if err := enc.EncodeHeader(hdr); err != nil {
+		return fmt.Errorf("write %s: %w", name, err)
+	}
+	for _, p := range pages {
+		if err := enc.EncodePage(p.hdr, p.data); err != nil {
+			return fmt.Errorf("write %s: %w", name, err)
+		}
+	}
+	if err := enc.Close(); err != nil {
+		return fmt.Errorf("write %s: %w", name, err)
+	}
+	return out.Close()
+}
+
+// restore downloads the database from a replica: a directory with those
+// that it continues.
+func restore(ctx context.Context, logger *slog.Logger, client *replicaClient, dbPath string) error {
+	root := client.root
 	src := litestream.NewDB(dbPath)
-	src.Logger = opts.Logger
-	client := newReplicaClient(opts.ObjectStore, root, opts.Logger)
+	src.Logger = logger
 	client.spill = filepath.Dir(dbPath)
 	src.Replica = litestream.NewReplicaWithClient(src, client)
 	if err := src.EnsureExists(ctx); err != nil {
@@ -430,8 +683,8 @@ func restore(ctx context.Context, opts Options, root, dbPath string) error {
 	if _, err := os.Stat(dbPath); err != nil {
 		return fmt.Errorf("sqlitestore: restore from %s: the replica holds no database: %w", root, err)
 	}
-	// Drop what the restore left behind, so that Litestream starts the
-	// new replica from scratch.
+	// Drop what the restore left behind: what Litestream is to know of
+	// the file is written anew.
 	if err := os.RemoveAll(src.MetaPath()); err != nil {
 		return fmt.Errorf("sqlitestore: clear %s: %w", src.MetaPath(), err)
 	}
@@ -545,6 +798,8 @@ func (s *Store) markFenced() {
 
 // checkHead reports ErrFenced when another writer has replaced the head.
 func (s *Store) checkHead(ctx context.Context) error {
+	s.headMu.Lock()
+	defer s.headMu.Unlock()
 	info, err := s.objectStore.Head(ctx, s.headKey)
 	if err != nil {
 		return fmt.Errorf("sqlitestore: check head: %w", err)
@@ -1095,9 +1350,11 @@ func (s *Store) closeDBs() error {
 	}
 	// Every commit has already been synced. Litestream syncs once more on
 	// close, which must not hold up the shutdown.
-	s.lsdb.ShutdownSyncTimeout = 0
-	if err := s.lsstore.Close(context.Background()); err != nil && !s.fenced.Load() {
-		errs = append(errs, err)
+	if s.lsOpen {
+		s.lsdb.ShutdownSyncTimeout = 0
+		if err := s.lsstore.Close(context.Background()); err != nil && !s.fenced.Load() {
+			errs = append(errs, err)
+		}
 	}
 	return errors.Join(errs...)
 }

@@ -55,7 +55,7 @@ func OpenSnapshot(ctx context.Context, opts Options) (_ *Snapshot, err error) {
 		return nil, fmt.Errorf("sqlitestore: create %s: %w", opts.Dir, err)
 	}
 	dbPath := filepath.Join(opts.Dir, dbFileName)
-	if err := restore(ctx, opts, generationRoot(opts.Prefix, h.Data), dbPath); err != nil {
+	if err := restore(ctx, opts.Logger, headClient(opts.ObjectStore, opts.Prefix, h, opts.Logger), dbPath); err != nil {
 		return nil, err
 	}
 	db, err := openSQL(dbPath, true)
