@@ -59,6 +59,136 @@ type replicaClient struct {
 
 	mu      sync.Mutex
 	pending map[string]*upload
+
+	// final, if set, is what the directory holds for good: it is sealed,
+	// and nothing that can be read is added to it. Listings are answered
+	// from it.
+	final *listing
+
+	// What a follower needs, set by startReadAhead: see fetchAhead.
+	ahead     context.Context
+	fetched   map[string]*fetch
+	next      []*ltx.FileInfo
+	taken     ltx.TXID
+	fetchSlot chan struct{}
+}
+
+// fetch is a level 0 file that is read ahead of its use.
+type fetch struct {
+	done chan struct{}
+	data []byte
+	err  error
+}
+
+const (
+	// readAheadFiles is how many level 0 files a follower holds ahead
+	// of the one it applies, and readAheadRequests how many it reads at
+	// a time.
+	readAheadFiles    = 64
+	readAheadRequests = 16
+)
+
+// startReadAhead makes the client read level 0 files before they are asked
+// for, until ctx ends: those after the transaction that the follower has
+// applied already.
+//
+// A follower applies the files of the writer one after the other, and each
+// is a request. One at a time, it keeps up with as many commits a second as
+// a request takes, and what it is behind when it takes over costs a request
+// for each commit. The files are small, so the next ones are read at the
+// same time and kept in memory.
+func (c *replicaClient) startReadAhead(ctx context.Context, applied ltx.TXID) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ahead = ctx
+	c.taken = applied
+	c.fetched = make(map[string]*fetch)
+	c.fetchSlot = make(chan struct{}, readAheadRequests)
+}
+
+// fetchAhead notes the level 0 files that a listing found, in their order,
+// and begins to read the first of them.
+func (c *replicaClient) fetchAhead(infos []*ltx.FileInfo) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ahead == nil {
+		return
+	}
+	c.next = c.next[:0]
+	listed := make(map[string]bool, len(infos))
+	for _, info := range infos {
+		// The last file that was applied is listed again.
+		if info.MaxTXID <= c.taken || info.Size > maxBufferedLTX {
+			continue
+		}
+		c.next = append(c.next, info)
+		listed[litestream.LTXFilePath(c.root, 0, info.MinTXID, info.MaxTXID)] = true
+	}
+	for key := range c.fetched {
+		if !listed[key] {
+			delete(c.fetched, key)
+		}
+	}
+	c.fillAhead()
+}
+
+// fillAhead begins to read the next files, up to as many as are held. The
+// caller holds mu.
+func (c *replicaClient) fillAhead() {
+	for len(c.next) > 0 && len(c.fetched) < readAheadFiles {
+		info := c.next[0]
+		c.next = c.next[1:]
+		key := litestream.LTXFilePath(c.root, 0, info.MinTXID, info.MaxTXID)
+		// A listing names what is held already, and what was taken
+		// since.
+		if _, ok := c.fetched[key]; ok || info.MaxTXID <= c.taken {
+			continue
+		}
+		f := &fetch{done: make(chan struct{})}
+		c.fetched[key] = f
+		go func() {
+			defer close(f.done)
+			select {
+			case c.fetchSlot <- struct{}{}:
+				defer func() { <-c.fetchSlot }()
+			case <-c.ahead.Done():
+				f.err = c.ahead.Err()
+				return
+			}
+			rc, _, err := c.store.Get(c.ahead, key)
+			if err != nil {
+				f.err = err
+				return
+			}
+			defer rc.Close()
+			f.data, f.err = io.ReadAll(rc)
+		}()
+	}
+}
+
+// takeAhead returns a level 0 file that was read ahead, or nil: then it is
+// read as any file.
+func (c *replicaClient) takeAhead(ctx context.Context, key string, maxTXID ltx.TXID) []byte {
+	c.mu.Lock()
+	f := c.fetched[key]
+	if f != nil {
+		delete(c.fetched, key)
+		c.taken = max(c.taken, maxTXID)
+		c.fillAhead()
+	}
+	c.mu.Unlock()
+	if f == nil {
+		return nil
+	}
+	select {
+	case <-f.done:
+	case <-ctx.Done():
+		return nil
+	}
+	if f.err != nil {
+		return nil
+	}
+	return f.data
 }
 
 // upload is a level 0 file on its way to the store.
@@ -141,6 +271,9 @@ type listing struct {
 // takes over seals its place. So those files are left out. An empty object
 // is a seal and no file.
 func (c *replicaClient) list(ctx context.Context) (*listing, error) {
+	if c.final != nil {
+		return c.final, nil
+	}
 	var l listing
 	var level0 []*ltx.FileInfo
 	seals := make(map[ltx.TXID]bool)
@@ -215,6 +348,9 @@ func (c *replicaClient) LTXFiles(ctx context.Context, level int, seek ltx.TXID, 
 	slices.SortFunc(infos, func(a, b *ltx.FileInfo) int {
 		return cmp.Or(cmp.Compare(a.MinTXID, b.MinTXID), cmp.Compare(a.MaxTXID, b.MaxTXID))
 	})
+	if level == 0 {
+		c.fetchAhead(infos)
+	}
 	return ltx.NewFileInfoSliceIterator(infos), nil
 }
 
@@ -260,6 +396,11 @@ func (c *replicaClient) OpenLTXFile(ctx context.Context, level int, minTXID, max
 			data = data[:min(size, int64(len(data)))]
 		}
 		return io.NopCloser(bytes.NewReader(data)), nil
+	}
+	if level == 0 && offset == 0 && size <= 0 {
+		if data := c.takeAhead(ctx, key, maxTXID); data != nil {
+			return io.NopCloser(bytes.NewReader(data)), nil
+		}
 	}
 	var rc io.ReadCloser
 	var err error
