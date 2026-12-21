@@ -142,7 +142,10 @@ type segmentUse struct {
 	known bool   // has an S record
 	total uint64 // from the S record
 	freed uint64 // sum of the free records
-	live  uint64 // referenced by extents
+	// shared is the sum of the records of clones: the bytes that got
+	// one more reference.
+	shared uint64
+	live   uint64 // referenced by extents
 	// header is the segment ID that the object must hold: its own, or
 	// for a copy the one it was copied from.
 	header segment.ID
@@ -475,10 +478,12 @@ func (c *checker) checkSegments(segments map[segment.ID]*segmentUse) error {
 			}
 			return nil
 		}
-		if len(kv.Value) != 9 || kv.Value[0] != 1 {
+		freed, shared, ok := decodeSegmentFree(kv.Value)
+		if !ok {
 			return c.problemf("a free record of segment %s cannot be decoded", id)
 		}
-		use.freed += binary.BigEndian.Uint64(kv.Value[1:])
+		use.freed += freed
+		use.shared += shared
 		return nil
 	})
 	if err != nil {
@@ -505,12 +510,14 @@ func (c *checker) checkSegments(segments map[segment.ID]*segmentUse) error {
 		c.report.Segments++
 		c.report.SegmentBytes += use.total
 		c.report.LiveBytes += use.live
-		if use.live+use.freed > use.total {
-			if err := c.problemf("segment %s: %d referenced + %d freed bytes exceed its %d bytes", id, use.live, use.freed, use.total); err != nil {
+		// Every reference is to bytes of the segment or to bytes that a
+		// clone shared, and is counted until it is freed.
+		if use.live+use.freed > use.total+use.shared {
+			if err := c.problemf("segment %s: %d referenced + %d freed bytes exceed its %d bytes and the %d that are shared", id, use.live, use.freed, use.total, use.shared); err != nil {
 				return err
 			}
 		} else {
-			c.report.UnaccountedBytes += use.total - use.live - use.freed
+			c.report.UnaccountedBytes += use.total + use.shared - use.live - use.freed
 		}
 		if use.live == 0 {
 			// The GC may have deleted the object already.

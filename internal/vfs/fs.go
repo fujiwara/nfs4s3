@@ -326,6 +326,9 @@ type FS struct {
 	// gcBeforeScan, if set, runs when a run of the GC is about to read
 	// the records of the segments. Tests use it.
 	gcBeforeScan func()
+	// gcDuringScan, if set, runs when a run of the GC reaches the extents
+	// of a file.
+	gcDuringScan func(ino uint64)
 	gcStats      atomic.Pointer[GCStats]
 	gcTotals     gcTotals
 

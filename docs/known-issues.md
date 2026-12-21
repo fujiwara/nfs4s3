@@ -25,7 +25,10 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 
 ## NFS server
 
-- **Of NFSv4.2 the operations for sparse files and `COPY` are there.** There is no `CLONE`: `cp --reflink=always` fails, and a copy takes the capacity a second time. There are no extended attributes.
+- **Of NFSv4.2 the operations for sparse files, `COPY` and `CLONE` are there.** There are no extended attributes.
+- **Repacking ends the sharing of clones.** When a segment is repacked or merged, what each file has of it is copied for that file, so bytes that clones shared are stored once per file afterwards. A segment whose bytes are shared also looks fuller than it is, since every reference counts, and is repacked later.
+- **A clone is one commit of the metadata**, with an extent for each 4 MiB of the range and more for a file that was written in pieces. A clone of a very large file is a large commit, during which both files are locked.
+- **Space used does not tell what clones share.** `du` counts shared bytes for each file, and the free space of the file system counts them once.
 - **A copy is not made in the background.** `COPY` answers when the copy is done, up to 1 GiB a request; a client that waits for one request longer than its timeout sends it again, and the copy is made again. With `CopyObject` 1 GiB is some 32 requests to S3, 16 at a time.
 - **A copy of many small files is not faster than reading and writing them.** Only segments that a file fills by half or more are copied by S3; files that share a segment are read and written by the server, which saves the way to the client and back, not the requests to S3.
 - **The client tests run once a week, not on every push.** `make test-linux-client`, `make test-freebsd-client`, `make test-macos-client`, `make test-pjdfstest`, `make test-cthon`, `make test-nfstest`, `make test-xfstests`, `make test-pynfs` and `make test-soak` are in the `long test` workflow. The clients are the kernels of Ubuntu 24.04 (6.8) and 26.04 (7.0), AlmaLinux 9 (5.14) and 10 (6.12) and Amazon Linux 2023 (6.1), FreeBSD 15.2, and the macOS of the runner of GitHub Actions (26.7 when it was added); the suites and the soak test run on Ubuntu 24.04 only. Windows and VMware ESXi have not been tried.

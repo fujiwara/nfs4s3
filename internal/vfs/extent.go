@@ -185,3 +185,22 @@ func decodeSegmentInfo(v []byte) (total uint64, origin segment.ID, copied, ok bo
 func encodeSegmentFree(bytes uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte{1}, bytes)
 }
+
+// Value of an S <segment ID> <free ID> key of a clone: the bytes of the
+// segment that it added references to, the opposite of freed ones.
+func encodeSegmentShared(bytes uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte{2}, bytes)
+}
+
+func decodeSegmentFree(v []byte) (freed, shared uint64, ok bool) {
+	if len(v) != 9 {
+		return 0, 0, false
+	}
+	switch n := binary.BigEndian.Uint64(v[1:]); v[0] {
+	case 1:
+		return n, 0, true
+	case 2:
+		return 0, n, true
+	}
+	return 0, 0, false
+}

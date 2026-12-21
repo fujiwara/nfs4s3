@@ -109,6 +109,9 @@ type flights struct {
 	next   uint64
 	active map[uint64]struct{}
 	born   map[segment.ID]uint64
+	// noted are the segments that were created or noted since a run of
+	// the GC asked for the unsettled ones; nil when no run reads.
+	noted map[segment.ID]struct{}
 }
 
 func newFlights() *flights {
@@ -131,9 +134,17 @@ func (f *flights) begin() func() {
 
 // created records a new segment. It must be called before the segment is
 // uploaded.
+//
+// A clone, which is a flight too, calls it for a segment that exists: it is
+// about to give a file a reference to it that the file did not have, which
+// a run of the GC that is reading the extents may not see (tla/Gc.tla).
+// It must be called before the commit of that reference.
 func (f *flights) created(id segment.ID) {
 	f.mu.Lock()
 	f.born[id] = f.next
+	if f.noted != nil {
+		f.noted[id] = struct{}{}
+	}
 	f.mu.Unlock()
 }
 
@@ -141,6 +152,8 @@ func (f *flights) created(id segment.ID) {
 func (f *flights) unsettled() map[segment.ID]bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// From here on the run is told of every segment that is recorded.
+	f.noted = make(map[segment.ID]struct{})
 	oldest := f.next
 	for seq := range f.active {
 		oldest = min(oldest, seq)
@@ -154,6 +167,16 @@ func (f *flights) unsettled() map[segment.ID]bool {
 		}
 	}
 	return out
+}
+
+// notedSince returns the segments that were recorded since unsettled was
+// called, and ends the recording.
+func (f *flights) notedSince() map[segment.ID]struct{} {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	noted := f.noted
+	f.noted = nil
+	return noted
 }
 
 // inFlight reports whether one segment may still gain references.
@@ -176,8 +199,12 @@ func (f *flights) inFlight(id segment.ID) bool {
 type gcSegment struct {
 	id    segment.ID
 	total uint64
+	// live is the sum of the extents that refer to the segment: bytes
+	// that several files share count once for each.
 	live  uint64
 	freed uint64
+	// shared are the bytes that clones added references to.
+	shared uint64
 }
 
 func (s *gcSegment) ratio() float64 {
@@ -324,6 +351,9 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 		delete(segments, id)
 	}
 
+	// Whatever happens, the flights stop recording for this run.
+	defer fs.flights.notedSince()
+
 	var curIno, curExtents uint64
 	err = fs.scan(ctx, []byte{kindExtent}, nil, func(kv metastore.KV) (bool, error) {
 		off, ok := parseExtentKey(kv.Key)
@@ -337,6 +367,9 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 		stats.Extents++
 		if ino := binary.BigEndian.Uint64(kv.Key[1:]); ino != curIno {
 			curIno, curExtents = ino, 0
+			if fs.gcDuringScan != nil {
+				fs.gcDuringScan(ino)
+			}
 		}
 		curExtents++
 		stats.MaxExtents = max(stats.MaxExtents, curExtents)
@@ -360,16 +393,29 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 		}
 		var id segment.ID
 		copy(id[:], kv.Key[1:17])
-		if len(kv.Value) != 9 || kv.Value[0] != 1 {
+		freed, shared, ok := decodeSegmentFree(kv.Value)
+		if !ok {
 			return false, fmt.Errorf("%w: free record of segment %s", ErrCorrupt, id)
 		}
 		if s := segments[id]; s != nil {
-			s.freed += binary.BigEndian.Uint64(kv.Value[1:])
+			s.freed += freed
+			s.shared += shared
 		}
 		return true, nil
 	})
 	if err != nil {
 		return stats, err
+	}
+
+	// A clone gives a file a reference to a segment that another file
+	// holds, and that file may lose its own right after: the scan of the
+	// extents can have passed the one before the clone and the other
+	// after. Such a segment was noted meanwhile, and is not judged by
+	// this run (tla/Gc.tla). Asked after the freed bytes were read, so
+	// that those are not judged either against extents that were not
+	// seen.
+	for id := range fs.flights.notedSince() {
+		delete(segments, id)
 	}
 
 	ordered := make([]*gcSegment, 0, len(segments))
@@ -400,7 +446,7 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 			dead = append(dead, s)
 			continue
 		}
-		if unaccounted := int64(s.total) - int64(s.live) - int64(s.freed); unaccounted > 0 {
+		if unaccounted := int64(s.total) + int64(s.shared) - int64(s.live) - int64(s.freed); unaccounted > 0 {
 			var b metastore.Batch
 			b.Put(segmentFreeKey(s.id, segment.NewID()), encodeSegmentFree(uint64(unaccounted)))
 			if err := fs.meta.Commit(ctx, &b); err != nil {

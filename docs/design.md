@@ -131,7 +131,7 @@ Keys are binary: one byte for the kind, then big-endian integers, so that the by
 | `D` | parent inode, hash of the name, name | Inode number and type of the entry |
 | `E` | inode, offset in the file | An extent: where the data is in a segment, or the data itself (inline) |
 | `S` | segment ID | Size and creation time of the segment |
-| `S` | segment ID, an ID per commit | Bytes of the segment that one commit freed |
+| `S` | segment ID, an ID per commit | Bytes of the segment that one commit freed, or that a clone gave one more reference |
 | `C` | name | Format version, inode counter, identity of the file system |
 | `O` | inode | Mark of a file that was removed while open |
 | `L` | hash of the client's owner ID | Record of a client that may reclaim after a restart |
@@ -247,10 +247,20 @@ The write verifier is random at every start. A client that sees it change sends 
 
 - A segment of which the range needs half or more is copied as an object by S3, under a new ID, and the copy of the file points into the new segment at the same places. No data passes through the server either. What the range does not need of the new segment is unreferenced from the start. A segment that S3 fails to copy is read and written with the rest.
 - The rest, small files and the ends of a range, is read and written by the server like a write. Inline data is copied in the metadata. Holes stay holes.
-- No two files ever point to the same bytes: every copy has its own, so the garbage collection is as before. The price is the capacity, twice.
+- A copy has bytes of its own, and takes the capacity a second time. A clone does not.
 - The new objects exist before anything points to them, like an upload: the copy is a flight, and the garbage collection leaves its segments alone until it is over. A crash in between leaves objects without a record, which the garbage collection removes.
 - The range of the destination changes in one commit, which waits for S3 like any other. What was buffered for the source is stored first; writes to the source during the copy may or may not be in it.
 - One request copies at most 1 GiB and answers with what it copied; the client asks for the rest. The copy is made before the answer, whether the client would take one in the background or not. From another server it is refused.
+
+### Clones
+
+`CLONE` makes a range of a file the same as a range of another file, or of another place of the same one, at once and without copying ([ADR 0037](ADR/0037-clone-shares-segments.md)). It is what `cp --reflink` asks for, and what `cp` of a current Linux tries first.
+
+- The extents of the clone point to the same places of the same segments as those of the source. No request goes to S3 but the commit of the metadata. Inline data is copied in the metadata; holes stay holes.
+- It is one commit under the locks of both files, after what was buffered for the source was stored: the clone is the source as it was at one moment.
+- The two files share bytes from then on, and neither knows. A write to one replaces its own extents; a segment lives as long as any extent points to it.
+- The ranges need no alignment: an extent can begin anywhere in a record.
+- Space used is counted per file, so shared bytes count for each file that has them.
 
 ## Acknowledging before S3 has it
 
@@ -297,7 +307,7 @@ The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](
 | Namespace | `CREATE`, `REMOVE`, `RENAME`, `LINK`, `READDIR`, `READLINK`, `SETATTR` |
 | Files | `OPEN`, `OPEN_DOWNGRADE`, `CLOSE`, `READ`, `WRITE`, `COMMIT` |
 | Sparse files (4.2) | `SEEK`, `DEALLOCATE`, `ALLOCATE`, `READ_PLUS` |
-| Copies (4.2) | `COPY` |
+| Copies (4.2) | `COPY`, `CLONE` |
 | State | `TEST_STATEID`, `FREE_STATEID` |
 | Locks | `LOCK`, `LOCKT`, `LOCKU` |
 
@@ -391,7 +401,8 @@ Segments are immutable, so overwrites, truncations and removals leave bytes in t
 
 ### How it decides
 
-- **It counts the references itself.** Every run scans all extents and sums, per segment, the bytes they refer to. The count can be too high while the file system changes, never too low, and a count that is too high only delays a deletion.
+- **It counts the references itself.** Every run scans all extents and sums, per segment, the bytes they refer to; bytes that clones share count once for each file. A count that is too high only delays a deletion.
+- **It does not judge a segment that gained a reference while it read.** The scan is not of one moment. A flush points only to a segment that is not settled, but a clone gives a file a reference to an old segment, and the file it came from can lose its own right after: the scan may have passed the first file before and reach the second after, and count nothing. So a clone names the segments before its commit, and a run leaves alone those that were named since it began to read ([ADR 0037](ADR/0037-clone-shares-segments.md)).
 - **It does not judge a segment that is not settled.** A segment is uploaded before the metadata refers to it, and the flushes that share it commit one by one. The server knows which flushes are under way, and a run leaves alone every segment that one of them can still refer to. It asks for them after it read the records of the segments ([ADR 0020](ADR/0020-more-models.md)).
 - **It waits until what it read is in S3 before it deletes an object.** What makes a segment garbage may be a removal that is applied and still on its way; a crash would bring the file back ([ADR 0027](ADR/0027-gc-waits-for-what-it-read.md)).
 - **It deletes the object first and the records of the segment after.** A stop in between leaves records without an object, which the next run removes.
@@ -402,7 +413,7 @@ Segments are immutable, so overwrites, truncations and removals leave bytes in t
 | --- | --- | --- |
 | Delete a segment that nothing refers to | It has been seen so for the grace time. The grace time is for reads that found their extents before | `--gc-grace` 1 h |
 | Delete an object that the metadata does not know | No flush under way can refer to it, and it is older than the stray age. The age guards against the upload of a server that was taken over and has not noticed | `--gc-stray-age` 24 h |
-| Repack a sparse segment | Less than the threshold of it is in use: what is in use is copied into a new segment, and the old one loses its references | `--repack-threshold` 0.5 |
+| Repack a sparse segment | Less than the threshold of it is in use: what is in use is copied into a new segment, and the old one loses its references. Bytes that files share are copied for each of them | `--repack-threshold` 0.5 |
 | Merge small segments | Segments with less than this in use are copied together into segments of the usual size, so that files written one by one do not take a request each to read ([ADR 0029](ADR/0029-merge-small-segments.md)) | `--gc-merge-below` 1 MiB |
 
 - Repacking and merging change no time and no change attribute. Clients cannot see them.

@@ -226,3 +226,62 @@ func TestCopyOperation(t *testing.T) {
 	c.minor = 1
 	c.fail(ErrOpIllegal, putfh(srcFH), savefh(), putfh(dstFH), copyOp(src.stateid, dst.stateid, 0, 0, 0, 0, &r))
 }
+
+func cloneOp(src, dst stateid, srcOff, dstOff, count uint64) op {
+	return op{num: opClone,
+		args: func(e *xdr.Encoder) {
+			encodeStateid(e, src)
+			encodeStateid(e, dst)
+			e.Uint64(srcOff)
+			e.Uint64(dstOff)
+			e.Uint64(count)
+		},
+	}
+}
+
+func TestCloneOperation(t *testing.T) {
+	s := newTestServer(t)
+	c := s.connect(t, alice)
+	c.minor = 2
+	var src, dst openResult
+	var srcFH, dstFH []byte
+	var w writeResult
+	c.ok(putrootfh(), open(openArgs{access: shareAccessBoth, create: true, name: "src", attrs: modeAttr(0o644)}, &src), getfh(&srcFH))
+	c.ok(putrootfh(), open(openArgs{access: shareAccessBoth, create: true, name: "dst", attrs: modeAttr(0o644)}, &dst), getfh(&dstFH))
+	data := bytes.Repeat([]byte("0123456789abcdef"), 1<<16) // 1 MiB
+	c.ok(putfh(srcFH), write(src.stateid, 0, unstable4, data, &w))
+
+	// The whole file, with what the client has not committed.
+	c.ok(putfh(srcFH), savefh(), putfh(dstFH), cloneOp(src.stateid, dst.stateid, 0, 0, 0))
+	var got []byte
+	var eof bool
+	c.ok(putfh(dstFH), read(dst.stateid, 0, 1<<20, &got, &eof))
+	if !bytes.Equal(got, data) || !eof {
+		t.Errorf("the clone has %d bytes, eof %v", len(got), eof)
+	}
+	// A part, to a place further on, at offsets of no block.
+	c.ok(putfh(srcFH), savefh(), putfh(dstFH), cloneOp(src.stateid, dst.stateid, 17, 2<<20+3, 100))
+	c.ok(putfh(dstFH), read(dst.stateid, 2<<20+3, 1000, &got, &eof))
+	if !bytes.Equal(got, data[17:117]) || !eof {
+		t.Errorf("a clone of a part: %d bytes read", len(got))
+	}
+	// A write to the clone is not in the source.
+	c.ok(putfh(dstFH), write(dst.stateid, 0, fileSync4, []byte("changed"), &w))
+	c.ok(putfh(srcFH), read(src.stateid, 0, 16, &got, &eof))
+	if !bytes.Equal(got, data[:16]) {
+		t.Errorf("the source after a write to its clone: %q", got)
+	}
+
+	c.fail(ErrNofilehandle, putfh(dstFH), cloneOp(src.stateid, dst.stateid, 0, 0, 0))
+	// A range that the source does not have.
+	c.fail(ErrInval, putfh(srcFH), savefh(), putfh(dstFH), cloneOp(src.stateid, dst.stateid, 1<<20-10, 0, 11))
+	c.fail(ErrInval, putfh(srcFH), savefh(), cloneOp(src.stateid, src.stateid, 0, 10, 100))
+	c.fail(ErrBadStateid, putfh(srcFH), savefh(), putfh(dstFH), cloneOp(src.stateid, stateid{seqid: 1, other: stateOther{9}}, 0, 0, 0))
+	reader := s.connect(t, alice)
+	reader.minor = 2
+	var ro openResult
+	reader.ok(putrootfh(), open(openArgs{access: shareAccessRead, name: "dst"}, &ro))
+	reader.fail(ErrOpenmode, putfh(srcFH), savefh(), putfh(dstFH), cloneOp(anonymousStateid, ro.stateid, 0, 0, 0))
+	c.minor = 1
+	c.fail(ErrOpIllegal, putfh(srcFH), savefh(), putfh(dstFH), cloneOp(src.stateid, dst.stateid, 0, 0, 0))
+}

@@ -43,6 +43,12 @@ useradd --badname 123456-fsgqa
 # one of them read-only (generic/306) does that to the other as well:
 # nosharecache gives each mount its own.
 opts="vers=$NFS_VERS,port=$NFS_PORT,hard,timeo=600,nosharecache"
+# The tests of clones size their files in blocks, 2000 of them and more, and
+# a client takes the size of a write for the block size: 1 MiB, which makes
+# files of gigabytes. They run with 4.2 only.
+if [ "$NFS_VERS" = 4.2 ]; then
+    opts="$opts,bsize=4096"
+fi
 mkdir -p /mnt/nfs /mnt/test /mnt/scratch
 mount -t nfs4 -o "$opts" 10.0.2.2:/ /mnt/nfs
 mkdir /mnt/nfs/test /mnt/nfs/scratch
@@ -117,3 +123,8 @@ exit 0
 # A write into a range that was allocated must not make the file take more
 # space. ALLOCATE reserves nothing, so the range takes space when written.
 # generic/568
+#
+# A clone of the end of a file, which is not a whole block, into the middle
+# of another file must be refused. The server has no blocks and clones any
+# range.
+# generic/518
