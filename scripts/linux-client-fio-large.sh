@@ -34,7 +34,7 @@ done
 
 mnt=/mnt/nfs
 mkdir -p $mnt
-mount -t nfs4 -o "vers=4.1,port=$NFS_PORT,hard,timeo=600" 10.0.2.2:/ $mnt
+mount -t nfs4 -o "vers=$NFS_VERS,port=$NFS_PORT,hard,timeo=600" 10.0.2.2:/ $mnt
 
 size=${FILE_MB:-1024}
 seconds=${FIO_SECONDS:-20}

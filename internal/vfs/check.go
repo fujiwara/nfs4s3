@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 
@@ -132,6 +133,8 @@ type checkInode struct {
 	names   uint32
 	subdirs uint32
 	extents uint64
+	// used is what the inode says its extents hold, and held what they do.
+	used, held uint64
 }
 
 // segmentUse is what the check learns about a segment.
@@ -217,7 +220,7 @@ func (c *checker) checkInodes() (map[uint64]*checkInode, error) {
 		if err != nil {
 			return c.problemf("inode %d cannot be decoded", ino)
 		}
-		inodes[ino] = &checkInode{typ: n.Type, nlink: n.Nlink, size: n.Size, parent: n.Parent}
+		inodes[ino] = &checkInode{typ: n.Type, nlink: n.Nlink, size: n.Size, parent: n.Parent, used: n.Used}
 		maxIno = max(maxIno, ino)
 		switch {
 		case n.Type == TypeDirectory:
@@ -407,6 +410,7 @@ func (c *checker) checkExtents(inodes map[uint64]*checkInode) (map[segment.ID]*s
 		}
 		prevIno, prevEnd = ino, e.end()
 		if n != nil {
+			n.held += uint64(e.Length)
 			n.extents++
 			if n.extents > c.report.MaxExtents {
 				c.report.MaxExtents, c.report.MaxExtentsIno = n.extents, ino
@@ -429,7 +433,17 @@ func (c *checker) checkExtents(inodes map[uint64]*checkInode) (map[segment.ID]*s
 		use.records[e.RecordOffset] = rec
 		return nil
 	})
-	return segments, err
+	if err != nil {
+		return nil, err
+	}
+	for _, ino := range slices.Sorted(maps.Keys(inodes)) {
+		if n := inodes[ino]; n.used != n.held {
+			if err := c.problemf("inode %d says it holds %d bytes, its extents hold %d", ino, n.used, n.held); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return segments, nil
 }
 
 func (c *checker) checkSegments(segments map[segment.ID]*segmentUse) error {

@@ -41,7 +41,7 @@ func TestRunArgs(t *testing.T) {
 func TestSize(t *testing.T) {
 	for text, want := range map[string]int64{
 		"0": 0, "123": 123, "10b": 10, "4KiB": 4 << 10, "256MiB": 256 << 20, "1GiB": 1 << 30,
-		"2g": 2 << 30, "64 M": 64 << 20, "3TB": 3 << 40,
+		"2g": 2 << 30, "64 M": 64 << 20, "3TB": 3 << 40, "1PiB": 1 << 50, "2p": 2 << 50,
 	} {
 		var s Size
 		if err := s.UnmarshalText([]byte(text)); err != nil || int64(s) != want {

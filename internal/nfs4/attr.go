@@ -133,8 +133,10 @@ func (s *Server) encodeFattr(e *xdr.Encoder, request bitmap, a *vfs.Attr, statfs
 			e.Uint32(0) // FH4_PERSISTENT
 		case attrChange:
 			e.Uint64(a.Change)
-		case attrSize, attrSpaceUsed:
+		case attrSize:
 			e.Uint64(a.Size)
+		case attrSpaceUsed:
+			e.Uint64(a.Used)
 		case attrLinkSupport, attrSymlinkSupport, attrUniqueHandles, attrCansettime,
 			attrCasePreserving, attrChownRestricted, attrHomogeneous, attrNoTrunc:
 			e.Bool(true)

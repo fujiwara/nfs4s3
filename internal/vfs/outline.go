@@ -238,6 +238,7 @@ func (fs *FS) commitOutline(ctx context.Context, ino uint64, ranges []byteRange,
 			RecordChecksum: s.ref.Checksum,
 		})
 	}
+	// As many bytes as before: the inode stays as it is.
 	fs.replaceExtents(&b, ino, old, nil, added...)
 	freeID := segment.NewID()
 	for id, bytes := range unused {

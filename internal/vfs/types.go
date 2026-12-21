@@ -67,13 +67,16 @@ func (c Cred) inGroup(gid uint32) bool {
 
 // Attr is the attributes of an inode.
 type Attr struct {
-	Ino        uint64
-	Type       FileType
-	Mode       uint32 // permission bits, set-user-ID, set-group-ID and sticky
-	Nlink      uint32
-	UID        uint32
-	GID        uint32
-	Size       uint64
+	Ino   uint64
+	Type  FileType
+	Mode  uint32 // permission bits, set-user-ID, set-group-ID and sticky
+	Nlink uint32
+	UID   uint32
+	GID   uint32
+	Size  uint64
+	// Used is how many bytes the file takes: for a regular file its size
+	// less its holes, with what is written and not yet stored.
+	Used       uint64
 	Rdev       uint64 // device number of a device file
 	Atime      time.Time
 	Mtime      time.Time

@@ -79,9 +79,11 @@ type ServeCmd struct {
 	StandbyInterval time.Duration `help:"How often a standby looks for changes of the metadata." default:"5s" env:"NFS4S3_STANDBY_INTERVAL"`
 
 	AdminListen     string        `help:"Address for the HTTP endpoint with /healthz, POST /gc and POST /promote. Not served when empty. It has no authentication: keep it off public networks." env:"NFS4S3_ADMIN_LISTEN"`
+	AdminPprof      bool          `name:"admin-pprof" help:"Serve the profiles of the Go runtime on the admin endpoint, below /debug/pprof/: where the memory and the CPU time go." env:"NFS4S3_ADMIN_PPROF"`
 	ShutdownTimeout time.Duration `help:"How long requests in progress get to finish and to be answered when the server is stopped. Their clients would send them again to the next server, which fails for a rename, a remove or a link that was done. 0 closes the connections at once." default:"10s" env:"NFS4S3_SHUTDOWN_TIMEOUT"`
 	HealthStall     time.Duration `help:"How long a change may wait for S3 before /healthz reports the server as unhealthy." default:"30s" env:"NFS4S3_HEALTH_STALL"`
 	SegmentSize     Size          `help:"Size at which a segment, the unit of upload of file data, is closed." default:"32MiB" env:"NFS4S3_SEGMENT_SIZE"`
+	Capacity        Size          `help:"The size the file system reports to clients (df). It limits nothing: S3 has no limit to report, and a store with one fails writes on its own. Set it to what the store behind an S3 compatible server holds." default:"1PiB" env:"NFS4S3_CAPACITY"`
 	InlineThreshold Size          `help:"Writes up to this size are stored with the metadata instead of in a segment." default:"4KiB" env:"NFS4S3_INLINE_THRESHOLD"`
 	InlineLimit     Size          `help:"How much data of one file may gather with the metadata before it is moved to a segment. 0 never moves it." default:"1MiB" env:"NFS4S3_INLINE_LIMIT"`
 
@@ -524,7 +526,7 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 		if lerr != nil {
 			return nil, lerr
 		}
-		adm = &admin{stall: cli.Serve.HealthStall}
+		adm = &admin{stall: cli.Serve.HealthStall, profiling: cli.Serve.AdminPprof}
 		adminDone := make(chan error, 1)
 		go func() { adminDone <- adm.serve(ctx, al) }()
 		logger.Info("serving the admin endpoint", "listen", al.Addr().String())
@@ -617,6 +619,7 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 		DisableRootSquash: cli.Serve.NoRootSquash,
 		GCInterval:        gcInterval,
 		SegmentTargetSize: int64(cli.Serve.SegmentSize),
+		Capacity:          uint64(cli.Serve.Capacity),
 		InlineThreshold:   int(cli.Serve.InlineThreshold),
 		InlineLimit:       inlineLimit,
 		GC:                gcOpts,

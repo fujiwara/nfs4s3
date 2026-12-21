@@ -19,7 +19,7 @@ uname -r
 . /root/lib.sh
 packages nfs git python3 tcpdump
 
-git clone -q git://git.linux-nfs.org/projects/mora/nfstest.git /root/nfstest
+clone git://git.linux-nfs.org/projects/mora/nfstest.git /root/nfstest
 cd /root/nfstest
 git checkout -q 94089545caa18bbe4be1b055125d0721fe8dee80
 export PYTHONPATH=/root/nfstest

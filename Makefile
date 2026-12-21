@@ -15,6 +15,8 @@ bench:
 # Mounts the server from a Linux virtual machine. Needs docker and QEMU with KVM.
 # CLIENT chooses the distribution: ubuntu-24.04 (the default), ubuntu-26.04,
 # alma-9, alma-10 or al2023.
+# NFS_VERS chooses the version of the mount, here and in the tests below
+# that run in this virtual machine: 4.1 (the default) or 4.2.
 test-linux-client:
 	scripts/linux-client-test.sh
 
@@ -40,10 +42,12 @@ test-nfstest:
 	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-nfstest.sh TIMEOUT=5400 scripts/linux-client-test.sh
 
 # Runs the tests of xfstests for NFS on mounts in the Linux virtual machine:
-# those of the group "quick", or the ones named in XFSTESTS_ARGS.
+# those of the group "quick", or the ones named in XFSTESTS_ARGS, or a part
+# of the group: XFSTESTS_SHARD=2/4 is the second of four.
 XFSTESTS_ARGS ?=
+XFSTESTS_SHARD ?=
 test-xfstests:
-	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-xfstests.sh GUEST_ENV="XFSTESTS_ARGS='$(XFSTESTS_ARGS)'" \
+	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-xfstests.sh GUEST_ENV="XFSTESTS_ARGS='$(XFSTESTS_ARGS)' XFSTESTS_SHARD=$(XFSTESTS_SHARD)" \
 		TIMEOUT=9000 scripts/linux-client-test.sh
 
 # The long-running test. First without a client: random operations on the

@@ -10,7 +10,7 @@ packages nfs git curl python3
 mnt=/mnt/nfs
 mkdir -p $mnt
 mount_nfs() {
-    mount -t nfs4 -o "vers=4.1,port=$NFS_PORT,hard,timeo=600" 10.0.2.2:/ $mnt
+    mount -t nfs4 -o "vers=$NFS_VERS,port=$NFS_PORT,hard,timeo=600" 10.0.2.2:/ $mnt
 }
 mount_nfs
 grep nfs4 /proc/mounts
@@ -101,6 +101,57 @@ echo after >&3
 test "$(cat <&4)" = "$(printf 'before\nafter')"
 exec 3>&- 4<&-
 test -z "$(ls -A $mnt | grep -v -e '^clone$' -e '^many$' -e '^dir$' -e '^private$' -e '^big$' || true)"
+
+# Sparse files, which NFSv4.2 has operations for: a hole is made and found
+# on the server, and the client must have asked the server for it.
+if [ "$NFS_VERS" = 4.2 ]; then
+    dd if=/dev/urandom of=/tmp/sparse bs=1M count=4 status=none
+    cp /tmp/sparse $mnt/sparse
+    fallocate --punch-hole --offset 1M --length 2M /tmp/sparse
+    fallocate --punch-hole --offset 1M --length 2M $mnt/sparse
+    cmp /tmp/sparse $mnt/sparse
+    test "$(stat -c %s $mnt/sparse)" = $((4 << 20))
+    fallocate --length 8M $mnt/sparse
+    test "$(stat -c %s $mnt/sparse)" = $((8 << 20))
+    truncate -s 1G $mnt/hole
+    python3 - $mnt <<'PY'
+import errno, os, sys
+mnt = sys.argv[1]
+M = 1 << 20
+fd = os.open(mnt + "/sparse", os.O_RDONLY)
+assert os.lseek(fd, 0, os.SEEK_DATA) == 0
+assert os.lseek(fd, 0, os.SEEK_HOLE) == M
+assert os.lseek(fd, M, os.SEEK_DATA) == 3 * M
+assert os.lseek(fd, 3 * M, os.SEEK_HOLE) == 4 * M
+assert os.lseek(fd, 5 * M, os.SEEK_HOLE) == 5 * M
+os.close(fd)
+fd = os.open(mnt + "/hole", os.O_RDONLY)
+assert os.lseek(fd, 0, os.SEEK_HOLE) == 0
+try:
+    os.lseek(fd, 0, os.SEEK_DATA)
+    raise SystemExit("data in a file that is one hole")
+except OSError as e:
+    assert e.errno == errno.ENXIO, e
+assert os.pread(fd, 4096, 512 * M) == bytes(4096)
+os.close(fd)
+PY
+    # The holes take no space: 2 MiB of data in 8 MiB, none in 1 GiB.
+    # The client may show the space of a moment ago.
+    used() { du --block-size=1 "$1" | cut -f 1; }
+    for _ in $(seq 20); do
+        [ "$(used $mnt/sparse)" = $((2 << 20)) ] && break
+        sleep 1
+    done
+    test "$(used $mnt/sparse)" = $((2 << 20))
+    test "$(used $mnt/hole)" = 0
+    # A copy that keeps the holes reads only the data.
+    cp --sparse=always $mnt/sparse /tmp/sparse-copy
+    cmp /tmp/sparse-copy $mnt/sparse
+    for op in SEEK ALLOCATE DEALLOCATE; do
+        awk -v op="$op:" '$1 == op { n += $2 } END { if (n == 0) { print "the client sent no " op; exit 1 } }' /proc/self/mountstats
+    done
+    rm $mnt/sparse $mnt/hole
+fi
 
 # An open file and a lock on it survive a restart of the server: the client
 # reclaims both, and the process that holds them notices nothing.

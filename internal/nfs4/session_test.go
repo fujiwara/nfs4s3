@@ -27,12 +27,21 @@ func TestNullAndUnknownProcedure(t *testing.T) {
 func TestMinorVersion(t *testing.T) {
 	s := newTestServer(t)
 	c := s.dial(t, alice)
-	for _, minor := range []uint32{0, 2} {
+	for _, minor := range []uint32{0, 3} {
 		r := c.raw(minor, putrootfh())
 		if r.status != ErrMinorVersMismatch || len(r.statuses) != 0 {
 			t.Errorf("minor version %d: status %d with %d results", minor, r.status, len(r.statuses))
 		}
 	}
+	// The operations of 4.2 are illegal in 4.1, and those of 4.2 that the
+	// server does not have are not supported.
+	c = s.connect(t, alice)
+	c.fail(ErrOpIllegal, putrootfh(), op{num: opSeek})
+	c.fail(ErrOpIllegal, putrootfh(), op{num: opLast42 + 1})
+	c.minor = 2
+	c.ok(putrootfh())
+	c.fail(ErrNotsupp, putrootfh(), op{num: 60}) // COPY
+	c.fail(ErrOpIllegal, putrootfh(), op{num: opLast42 + 1})
 }
 
 func TestOperationsOutsideSession(t *testing.T) {

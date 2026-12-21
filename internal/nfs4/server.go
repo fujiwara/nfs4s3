@@ -439,7 +439,14 @@ func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.Acce
 	e.Opaque(tag)
 	countAt := e.Len()
 	e.Uint32(0)
-	if minor != 1 {
+	// The operations a minor version has: those of 4.1, and with 4.2 the
+	// ones it adds.
+	last := uint32(opLast)
+	switch minor {
+	case 1:
+	case 2:
+		last = opLast42
+	default:
 		e.SetUint32(0, ErrMinorVersMismatch)
 		return e.Bytes(), rpc.Success
 	}
@@ -463,7 +470,7 @@ func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.Acce
 		}
 		handler, known := handlers[op]
 		resultOp := op
-		if !known && (op < opFirst || op > opLast) {
+		if op < opFirst || op > last {
 			resultOp = opIllegal
 		}
 		e.Uint32(resultOp)
@@ -638,6 +645,8 @@ func (c *compound) status(err error) uint32 {
 		return ErrMlink
 	case errors.Is(err, vfs.ErrFileTooBig):
 		return ErrFbig
+	case errors.Is(err, vfs.ErrNoSpace):
+		return ErrNospc
 	case errors.Is(err, vfs.ErrStale):
 		return ErrStale
 	case errors.Is(err, vfs.ErrBadHandle):
@@ -646,6 +655,8 @@ func (c *compound) status(err error) uint32 {
 		return ErrWrongType
 	case errors.Is(err, vfs.ErrBadCookie):
 		return ErrBadCookie
+	case errors.Is(err, vfs.ErrNoData):
+		return ErrNxio
 	case errors.Is(err, vfs.ErrBusy):
 		return ErrDelay
 	case errors.Is(err, vfs.ErrUnavailable):
@@ -704,6 +715,10 @@ func init() {
 		opRead:          (*compound).opRead,
 		opWrite:         (*compound).opWrite,
 		opCommit:        (*compound).opCommit,
+		opAllocate:      (*compound).opAllocate,
+		opDeallocate:    (*compound).opDeallocate,
+		opReadPlus:      (*compound).opReadPlus,
+		opSeek:          (*compound).opSeek,
 
 		opVerify:      (*compound).opVerify,
 		opNverify:     (*compound).opNverify,

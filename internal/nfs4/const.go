@@ -56,6 +56,24 @@ const (
 	opIllegal = 10044
 )
 
+// Operations of NFSv4.2 (RFC 7862, section 15). The numbers up to
+// opLast42 are operations of that minor version, also those that are not
+// implemented: the extended attributes of RFC 8276 end at 75.
+const (
+	opAllocate   = 59
+	opDeallocate = 62
+	opReadPlus   = 68
+	opSeek       = 69
+
+	opLast42 = 75
+)
+
+// data_content4, what SEEK looks for and what READ_PLUS returns.
+const (
+	contentData = 0
+	contentHole = 1
+)
+
 var opNames = map[uint32]string{
 	opAccess: "ACCESS", opClose: "CLOSE", opCommit: "COMMIT", opCreate: "CREATE",
 	opGetattr: "GETATTR", opGetfh: "GETFH", opLink: "LINK", opLookup: "LOOKUP",
@@ -69,6 +87,7 @@ var opNames = map[uint32]string{
 	opDestroyClientid: "DESTROY_CLIENTID", opReclaimComplete: "RECLAIM_COMPLETE",
 	opNverify: "NVERIFY", opVerify: "VERIFY", opFreeStateid: "FREE_STATEID", opTestStateid: "TEST_STATEID",
 	opLock: "LOCK", opLockt: "LOCKT", opLocku: "LOCKU",
+	opAllocate: "ALLOCATE", opDeallocate: "DEALLOCATE", opReadPlus: "READ_PLUS", opSeek: "SEEK",
 	opIllegal: "ILLEGAL",
 }
 
@@ -78,6 +97,7 @@ const (
 	ErrPerm                 uint32 = 1
 	ErrNoent                uint32 = 2
 	ErrIO                   uint32 = 5
+	ErrNxio                 uint32 = 6
 	ErrAccess               uint32 = 13
 	ErrExist                uint32 = 17
 	ErrXdev                 uint32 = 18
@@ -132,6 +152,7 @@ const (
 	ErrClidInuse            uint32 = 10017
 	ErrLocksHeld            uint32 = 10037
 	ErrCompleteAlready      uint32 = 10054
+	ErrUnionNotsupp         uint32 = 10090
 	ErrReqTooBig            uint32 = 10065
 	ErrRepTooBig            uint32 = 10066
 	ErrRepTooBigToCache     uint32 = 10067

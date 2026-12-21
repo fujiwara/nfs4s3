@@ -127,6 +127,9 @@ type testClient struct {
 	seq      uint32 // of the last request on slot 0
 	// cache is the value of sa_cachethis.
 	cache bool
+	// minor is the minor version of the requests behind a SEQUENCE; 0
+	// stands for 1.
+	minor uint32
 	// lastRequest is the encoded arguments of the last COMPOUND.
 	lastRequest []byte
 	// tolerant makes a failure of the connection end up in broken, and
@@ -276,7 +279,7 @@ func (c *testClient) sequence(seq, slot uint32) op {
 func (c *testClient) run(ops ...op) *result {
 	c.t.Helper()
 	c.seq++
-	r := c.raw(1, append([]op{c.sequence(c.seq, 0)}, ops...)...)
+	r := c.raw(max(c.minor, 1), append([]op{c.sequence(c.seq, 0)}, ops...)...)
 	if c.broken != nil {
 		return r
 	}

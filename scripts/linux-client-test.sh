@@ -11,6 +11,7 @@
 #                 default), ubuntu-26.04, alma-9, alma-10 or al2023
 #   IMAGE_URL     a cloud image to boot instead of that of CLIENT
 #   GUEST_SCRIPT  script to run in the guest (default: scripts/linux-client-guest.sh)
+#   NFS_VERS      the version the guest mounts with: 4.1 (the default) or 4.2
 #   SERVE_ARGS    more arguments for the serve command
 #   GUEST_ENV     variable assignments for the guest script, such as "SOAK_SECONDS=600"
 #   S3_BUCKET     use this bucket of a real S3 instead of an S3 server in a container
@@ -89,7 +90,7 @@ write_files:
     encoding: b64
     content: $(base64 --wrap=0 "$root/scripts/linux-client-lib.sh")
 runcmd:
-  - [bash, -c, "NFS_PORT=$nfs_port HTTP_PORT=$http_port ${GUEST_ENV:-} /root/guest.sh >/root/guest.log 2>&1; rc=\$?; (cat /root/guest.log; dmesg | grep -i nfs | tail -n 20; echo NFS4S3-TEST-EXIT=\$rc) >/dev/ttyS0; poweroff -f"]
+  - [bash, -c, "NFS_PORT=$nfs_port HTTP_PORT=$http_port NFS_VERS=${NFS_VERS:-4.1} ${GUEST_ENV:-} /root/guest.sh >/root/guest.log 2>&1; rc=\$?; (cat /root/guest.log; dmesg | grep -i nfs | tail -n 20; echo NFS4S3-TEST-EXIT=\$rc) >/dev/ttyS0; poweroff -f"]
 YAML
 } >"$seed/user-data"
 touch "$seed/vendor-data"
