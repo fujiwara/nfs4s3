@@ -191,7 +191,10 @@ import errno, os, sys
 mnt = sys.argv[1]
 f = mnt + "/xattr"
 open(f, "w").close()
-assert os.listxattr(f) == [], os.listxattr(f)
+# A client with SELinux adds security.selinux, which is not the server's.
+def names(path):
+    return sorted(n for n in os.listxattr(path) if n.startswith("user."))
+assert names(f) == [], names(f)
 os.setxattr(f, "user.a", b"one", os.XATTR_CREATE)
 try:
     os.setxattr(f, "user.a", b"two", os.XATTR_CREATE)
@@ -210,7 +213,7 @@ os.setxattr(f, "user.empty", b"")
 assert os.getxattr(f, "user.a") == b"two"
 assert os.getxattr(f, "user.big") == big
 assert os.getxattr(f, "user.empty") == b""
-assert sorted(os.listxattr(f)) == ["user.a", "user.big", "user.empty"], os.listxattr(f)
+assert names(f) == ["user.a", "user.big", "user.empty"], names(f)
 os.removexattr(f, "user.empty")
 try:
     os.getxattr(f, "user.empty")
@@ -222,11 +225,11 @@ os.rename(f, f + "2")
 assert os.getxattr(f + "2", "user.a") == b"two"
 os.mkdir(mnt + "/xattrdir")
 os.setxattr(mnt + "/xattrdir", "user.d", b"dir")
-assert os.listxattr(mnt + "/xattrdir") == ["user.d"]
+assert names(mnt + "/xattrdir") == ["user.d"]
 # Many names: the list comes in several replies.
 for i in range(200):
     os.setxattr(mnt + "/xattrdir", "user.name-%03d-%s" % (i, "x" * 200), b"v")
-assert len(os.listxattr(mnt + "/xattrdir")) == 201
+assert len(names(mnt + "/xattrdir")) == 201
 os.rmdir(mnt + "/xattrdir")
 os.remove(f + "2")
 PY
