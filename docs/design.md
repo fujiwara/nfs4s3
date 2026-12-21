@@ -290,7 +290,7 @@ The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](
 - The mandatory attributes, and the recommended ones a client needs for POSIX semantics and to describe the file system. Attributes that are not supported are left out of a reply.
 - File handles are persistent.
 - `owner` and `owner_group` are numeric strings in both directions.
-- Settable: size, mode, owner, group, access time and modification time.
+- Settable: size, mode, owner, group, access time and modification time. The bits of the file type in a mode, which the client of macOS sends, are dropped ([ADR 0034](ADR/0034-permissions-found-by-xfstests.md)).
 - Operations that change a directory return its change attribute before and after, atomically, so that a client keeps its cache of the directory across its own changes.
 - The space and the number of files that are reported as free are fixed values. S3 has no limit.
 
