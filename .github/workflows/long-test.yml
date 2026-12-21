@@ -103,15 +103,50 @@ jobs:
             id: nfstest
             target: test-nfstest
             timeout: 100
-          - name: xfstests
-            id: xfstests
+          - name: xfstests (1/4)
+            id: xfstests-1
             target: test-xfstests
-            timeout: 180
-          - name: xfstests (NFSv4.2)
-            id: xfstests-nfs42
+            shard: 1/4
+            timeout: 120
+          - name: xfstests (2/4)
+            id: xfstests-2
             target: test-xfstests
+            shard: 2/4
+            timeout: 120
+          - name: xfstests (3/4)
+            id: xfstests-3
+            target: test-xfstests
+            shard: 3/4
+            timeout: 120
+          - name: xfstests (4/4)
+            id: xfstests-4
+            target: test-xfstests
+            shard: 4/4
+            timeout: 120
+          - name: xfstests (1/4, NFSv4.2)
+            id: xfstests-nfs42-1
+            target: test-xfstests
+            shard: 1/4
             vers: "4.2"
-            timeout: 240
+            timeout: 120
+          - name: xfstests (2/4, NFSv4.2)
+            id: xfstests-nfs42-2
+            target: test-xfstests
+            shard: 2/4
+            vers: "4.2"
+            timeout: 120
+          - name: xfstests (3/4, NFSv4.2)
+            id: xfstests-nfs42-3
+            target: test-xfstests
+            shard: 3/4
+            vers: "4.2"
+            timeout: 120
+          - name: xfstests (4/4, NFSv4.2)
+            id: xfstests-nfs42-4
+            target: test-xfstests
+            shard: 4/4
+            vers: "4.2"
+            timeout: 120
           - name: soak
             id: soak
             target: test-soak
@@ -125,6 +160,8 @@ jobs:
       NFS_VERS: ${{ matrix.vers || '4.1' }}
       SOAK_SECONDS: ${{ inputs.soak_seconds || 600 }}
       XFSTESTS_ARGS: ${{ inputs.xfstests_args }}
+      # The group of xfstests is shared between jobs, unless tests are named.
+      XFSTESTS_SHARD: ${{ inputs.xfstests_args == '' && matrix.shard || '' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 

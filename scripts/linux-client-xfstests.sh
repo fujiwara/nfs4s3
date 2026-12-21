@@ -8,8 +8,12 @@
 # XFSTESTS_ARGS replaces the selection of the tests, such as
 # "generic/013 generic/126"; the failures are then only reported.
 #
+# XFSTESTS_SHARD runs a part of the group, so that several virtual machines
+# share it: "2/4" is the second of four parts. Every fourth test goes to a
+# part, as the slow tests are next to each other.
+#
 # The script passes when exactly the tests named in the list of expected
-# failures at its end fail.
+# failures at its end fail; a part passes when no other test fails.
 set -euxo pipefail
 echo NFS4S3-TEST-BEGIN
 uname -r
@@ -55,8 +59,20 @@ CONFIG
 
 set +x
 sed -n '/^# NOT RUN$/,/^# EXPECTED FAILURES$/p' /root/guest.sh | sed -n 's/^# \([a-z]*\/[0-9]*\)$/\1/p' >/root/exclude.txt
+selection=${XFSTESTS_ARGS:--g quick}
+if [ -n "${XFSTESTS_SHARD:-}" ]; then
+    # The tests of the group, from the lists that the build made.
+    part=${XFSTESTS_SHARD%/*} parts=${XFSTESTS_SHARD#*/}
+    for dir in generic nfs; do
+        awk -v dir="$dir" '/^[0-9]/ && / quick( |$)/ { print dir "/" $1 }' "tests/$dir/group.list"
+    done >/root/group.txt
+    awk -v part="$part" -v parts="$parts" 'NR % parts == part - 1' /root/group.txt >/root/part.txt
+    echo "part $XFSTESTS_SHARD: $(wc -l </root/part.txt) of $(wc -l </root/group.txt) tests"
+    test -s /root/part.txt
+    selection=$(tr '\n' ' ' </root/part.txt)
+fi
 # shellcheck disable=SC2086
-./check --fs nfs -E /root/exclude.txt ${XFSTESTS_ARGS:--g quick} >/root/check.log 2>&1 || true
+./check --fs nfs -E /root/exclude.txt $selection >/root/check.log 2>&1 || true
 # What did not pass, and the summary.
 grep -v -e '^[a-z]*/[0-9]* *[0-9]*s' -e '^[a-z]*/[0-9]* *$' /root/check.log | grep -v 'not run' | tail -n 200
 echo "--- not run: $(grep -c 'not run' /root/check.log || true) tests, for these reasons ---"
@@ -75,7 +91,12 @@ if ! grep -q '^Ran: ' /root/check.log; then
     tail -n 30 /root/check.log
     exit 1
 fi
-if [ -z "${XFSTESTS_ARGS:-}" ] && ! diff /root/expected.txt /root/failed.txt; then
+if [ -n "${XFSTESTS_SHARD:-}" ]; then
+    if [ -n "$(comm -13 /root/expected.txt /root/failed.txt)" ]; then
+        echo "tests failed that are not expected to"
+        exit 1
+    fi
+elif [ -z "${XFSTESTS_ARGS:-}" ] && ! diff /root/expected.txt /root/failed.txt; then
     echo "the failures differ from the expected ones"
     exit 1
 fi
