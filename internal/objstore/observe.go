@@ -92,6 +92,13 @@ func (o *Observed) Head(ctx context.Context, key string) (ObjectInfo, error) {
 	return info, err
 }
 
+func (o *Observed) Copy(ctx context.Context, src, dst string) error {
+	start := time.Now()
+	err := o.store.Copy(ctx, src, dst)
+	o.observe(Request{OpCopy, -1, time.Since(start), err})
+	return err
+}
+
 func (o *Observed) Delete(ctx context.Context, key string) error {
 	start := time.Now()
 	err := o.store.Delete(ctx, key)

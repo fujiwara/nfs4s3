@@ -89,6 +89,37 @@ func testStore(t *testing.T, store objstore.Store) {
 		}
 	})
 
+	t.Run("Copy", func(t *testing.T) {
+		if _, err := put(t, "c/src 1", "copied", objstore.PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := put(t, "c/dst", "old", objstore.PutOptions{}); err != nil {
+			t.Fatal(err)
+		}
+		for _, dst := range []string{"c/new", "c/dst"} {
+			if err := store.Copy(ctx, "c/src 1", dst); err != nil {
+				t.Fatalf("Copy to %s: %v", dst, err)
+			}
+			rc, _, err := store.Get(ctx, dst)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, _ := io.ReadAll(rc)
+			rc.Close()
+			if string(data) != "copied" {
+				t.Errorf("%s holds %q", dst, data)
+			}
+		}
+		if err := store.Copy(ctx, "c/missing", "c/x"); !errors.Is(err, objstore.ErrNotFound) {
+			t.Errorf("Copy of a missing object = %v, want ErrNotFound", err)
+		}
+		for _, key := range []string{"c/src 1", "c/dst", "c/new"} {
+			if err := store.Delete(ctx, key); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+
 	t.Run("NotFound", func(t *testing.T) {
 		if _, _, err := store.Get(ctx, "missing"); !errors.Is(err, objstore.ErrNotFound) {
 			t.Errorf("Get: got %v, want ErrNotFound", err)

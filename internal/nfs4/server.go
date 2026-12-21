@@ -716,6 +716,7 @@ func init() {
 		opWrite:         (*compound).opWrite,
 		opCommit:        (*compound).opCommit,
 		opAllocate:      (*compound).opAllocate,
+		opCopy:          (*compound).opCopy,
 		opDeallocate:    (*compound).opDeallocate,
 		opReadPlus:      (*compound).opReadPlus,
 		opSeek:          (*compound).opSeek,

@@ -19,11 +19,12 @@ const (
 	OpHead
 	OpDelete
 	OpList
+	OpCopy
 	numOps
 )
 
 func (o Op) String() string {
-	return [...]string{"put", "get", "get-range", "head", "delete", "list"}[o]
+	return [...]string{"put", "get", "get-range", "head", "delete", "list", "copy"}[o]
 }
 
 // ErrLostReply, when a hook of Inject returns an error that wraps it, makes
@@ -107,6 +108,18 @@ func (s *Inject) Head(ctx context.Context, key string) (ObjectInfo, error) {
 		return ObjectInfo{}, err
 	}
 	return s.Store.Head(ctx, key)
+}
+
+// Copy is injected by the key of the copy.
+func (s *Inject) Copy(ctx context.Context, src, dst string) error {
+	run, injected := s.before(OpCopy, dst)
+	if !run {
+		return injected
+	}
+	if err := s.Store.Copy(ctx, src, dst); err != nil {
+		return err
+	}
+	return injected
 }
 
 func (s *Inject) Delete(ctx context.Context, key string) error {

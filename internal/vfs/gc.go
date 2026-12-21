@@ -300,10 +300,11 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 		}
 		var id segment.ID
 		copy(id[:], kv.Key[1:])
-		if len(kv.Value) != 17 || kv.Value[0] != 1 {
+		total, _, _, ok := decodeSegmentInfo(kv.Value)
+		if !ok {
 			return false, fmt.Errorf("%w: record of segment %s", ErrCorrupt, id)
 		}
-		segments[id] = &gcSegment{id: id, total: binary.BigEndian.Uint64(kv.Value[1:])}
+		segments[id] = &gcSegment{id: id, total: total}
 		return true, nil
 	})
 	if err != nil {

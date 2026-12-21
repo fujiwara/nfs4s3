@@ -143,6 +143,9 @@ type segmentUse struct {
 	total uint64 // from the S record
 	freed uint64 // sum of the free records
 	live  uint64 // referenced by extents
+	// header is the segment ID that the object must hold: its own, or
+	// for a copy the one it was copied from.
+	header segment.ID
 	// The records that extents refer to: where their data starts, and
 	// its length and checksum.
 	records map[uint64][2]uint32
@@ -422,7 +425,7 @@ func (c *checker) checkExtents(inodes map[uint64]*checkInode) (map[segment.ID]*s
 		}
 		use := segments[e.Segment]
 		if use == nil {
-			use = &segmentUse{records: make(map[uint64][2]uint32)}
+			use = &segmentUse{header: e.Segment, records: make(map[uint64][2]uint32)}
 			segments[e.Segment] = use
 		}
 		use.live += uint64(e.Length)
@@ -455,15 +458,21 @@ func (c *checker) checkSegments(segments map[segment.ID]*segmentUse) error {
 		copy(id[:], kv.Key[1:17])
 		use := segments[id]
 		if use == nil {
-			use = &segmentUse{}
+			use = &segmentUse{header: id}
 			segments[id] = use
 		}
 		if len(kv.Key) == 17 {
-			if len(kv.Value) != 17 || kv.Value[0] != 1 {
+			total, origin, copied, ok := decodeSegmentInfo(kv.Value)
+			if !ok {
 				return c.problemf("the record of segment %s cannot be decoded", id)
 			}
 			use.known = true
-			use.total = binary.BigEndian.Uint64(kv.Value[1:])
+			use.total = total
+			// The object of a copy says it is the segment it was
+			// copied from.
+			if copied {
+				use.header = origin
+			}
 			return nil
 		}
 		if len(kv.Value) != 9 || kv.Value[0] != 1 {
@@ -572,7 +581,7 @@ func (c *checker) checkObject(id segment.ID, use *segmentUse) error {
 	if err != nil {
 		return c.problemf("segment %s is damaged: %v", id, err)
 	}
-	if hdr.ID != id || hdr.FSID != c.opts.FSID {
+	if hdr.ID != use.header || hdr.FSID != c.opts.FSID {
 		if err := c.problemf("object %s says it is segment %s of file system %q", key, hdr.ID, hdr.FSID); err != nil {
 			return err
 		}

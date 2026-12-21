@@ -61,6 +61,7 @@ const (
 // implemented: the extended attributes of RFC 8276 end at 75.
 const (
 	opAllocate   = 59
+	opCopy       = 60
 	opDeallocate = 62
 	opReadPlus   = 68
 	opSeek       = 69
@@ -87,7 +88,7 @@ var opNames = map[uint32]string{
 	opDestroyClientid: "DESTROY_CLIENTID", opReclaimComplete: "RECLAIM_COMPLETE",
 	opNverify: "NVERIFY", opVerify: "VERIFY", opFreeStateid: "FREE_STATEID", opTestStateid: "TEST_STATEID",
 	opLock: "LOCK", opLockt: "LOCKT", opLocku: "LOCKU",
-	opAllocate: "ALLOCATE", opDeallocate: "DEALLOCATE", opReadPlus: "READ_PLUS", opSeek: "SEEK",
+	opCopy: "COPY", opAllocate: "ALLOCATE", opDeallocate: "DEALLOCATE", opReadPlus: "READ_PLUS", opSeek: "SEEK",
 	opIllegal: "ILLEGAL",
 }
 
