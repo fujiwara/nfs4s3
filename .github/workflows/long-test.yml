@@ -1,5 +1,6 @@
-# The tests that take long or need a virtual machine: a Linux client on a
-# mount, pjdfstest, pynfs, and the soak test. They run once a week on main,
+# The tests that take long or need a virtual machine: clients of several
+# Linux distributions, of FreeBSD and of macOS on a mount, pjdfstest, Connectathon,
+# NFStest, xfstests, pynfs, and the soak test. They run once a week on main,
 # and when started by hand.
 name: long test
 on:
@@ -12,6 +13,11 @@ on:
         required: false
         type: number
         default: 600
+      xfstests_args:
+        description: "The tests of xfstests to run instead of the group quick, such as generic/126"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -26,13 +32,53 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: Linux client
+          - name: Linux client (Ubuntu 24.04)
+            id: ubuntu-24.04
             target: test-linux-client
+            client: ubuntu-24.04
             timeout: 30
+          - name: Linux client (Ubuntu 26.04)
+            id: ubuntu-26.04
+            target: test-linux-client
+            client: ubuntu-26.04
+            timeout: 30
+          - name: Linux client (AlmaLinux 9)
+            id: alma-9
+            target: test-linux-client
+            client: alma-9
+            timeout: 30
+          - name: Linux client (AlmaLinux 10)
+            id: alma-10
+            target: test-linux-client
+            client: alma-10
+            timeout: 30
+          - name: Linux client (Amazon Linux 2023)
+            id: al2023
+            target: test-linux-client
+            client: al2023
+            timeout: 30
+          - name: FreeBSD client
+            id: freebsd
+            target: test-freebsd-client
+            timeout: 40
           - name: pjdfstest
+            id: pjdfstest
             target: test-pjdfstest
             timeout: 75
+          - name: Connectathon
+            id: cthon
+            target: test-cthon
+            timeout: 45
+          - name: NFStest
+            id: nfstest
+            target: test-nfstest
+            timeout: 100
+          - name: xfstests
+            id: xfstests
+            target: test-xfstests
+            timeout: 180
           - name: soak
+            id: soak
             target: test-soak
             timeout: 120
     name: ${{ matrix.name }}
@@ -40,7 +86,9 @@ jobs:
     timeout-minutes: ${{ matrix.timeout }}
     env:
       TARGET: ${{ matrix.target }}
+      CLIENT: ${{ matrix.client || 'ubuntu-24.04' }}
       SOAK_SECONDS: ${{ inputs.soak_seconds || 600 }}
+      XFSTESTS_ARGS: ${{ inputs.xfstests_args }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -60,14 +108,36 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils
 
       - name: Run the test
-        run: make "$TARGET" SOAK_SECONDS="$SOAK_SECONDS"
+        run: make "$TARGET" SOAK_SECONDS="$SOAK_SECONDS" XFSTESTS_ARGS="$XFSTESTS_ARGS"
 
       - name: Keep the logs
         if: ${{ failure() || cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: logs-${{ matrix.target }}
+          name: logs-${{ matrix.id }}
           path: .cache/linux-client/last-*
+          if-no-files-found: ignore
+
+  macos:
+    name: macOS client
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run the test
+        run: make test-macos-client
+
+      - name: Keep the logs
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-macos
+          path: .cache/macos-client/
           if-no-files-found: ignore
 
   pynfs:

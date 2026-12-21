@@ -233,6 +233,10 @@ func decodeFattr(d *xdr.Decoder) (newAttrs, uint32) {
 			a.Size = new(vals.Uint64())
 		case attrMode:
 			mode := vals.Uint32()
+			// The client of macOS sends the bits of the file type
+			// with the mode, as stat gives it. Those are dropped, as
+			// the Linux server does; other bits are refused.
+			mode &^= 0o170000
 			if mode&^0o7777 != 0 {
 				return a, ErrInval
 			}

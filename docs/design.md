@@ -290,7 +290,7 @@ The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](
 - The mandatory attributes, and the recommended ones a client needs for POSIX semantics and to describe the file system. Attributes that are not supported are left out of a reply.
 - File handles are persistent.
 - `owner` and `owner_group` are numeric strings in both directions.
-- Settable: size, mode, owner, group, access time and modification time.
+- Settable: size, mode, owner, group, access time and modification time. The bits of the file type in a mode, which the client of macOS sends, are dropped ([ADR 0034](ADR/0034-permissions-found-by-xfstests.md)).
 - Operations that change a directory return its change attribute before and after, atomically, so that a client keeps its cache of the directory across its own changes.
 - The space and the number of files that are reported as free are fixed values. S3 has no limit.
 
@@ -360,7 +360,7 @@ A file handle holds a version, the ID of the file system, the inode number, the 
 - A rename replaces an existing target of a fitting type, within a directory and across directories. A directory cannot be moved below itself.
 - Names are up to 255 bytes.
 - Permissions are checked against the mode bits with the credentials of the request, after root squash: UID 0 and GID 0 become 65534 unless `--no-root-squash` is given.
-- The owner of a file may always read and write it, because NFS clients check permissions at open. Sticky directories, set-group-ID directories, and the rules for changing owner, group, mode and times follow Linux. A write by anyone but root clears the set-ID bits ([ADR 0003](ADR/0003-m1-vfs.md)).
+- The owner of a file may always read and write it, because NFS clients check permissions at open. Whoever may execute a file may read it, because a client reads a program to run it and the server cannot tell that from another read. Sticky directories, set-group-ID directories, and the rules for changing owner, group, mode and times follow Linux. A write by anyone but root clears the set-ID bits, and so does a request that sets the owner or the group of a file, also to what they are ([ADR 0003](ADR/0003-m1-vfs.md), [ADR 0034](ADR/0034-permissions-found-by-xfstests.md)).
 
 ### Locking inside the server
 

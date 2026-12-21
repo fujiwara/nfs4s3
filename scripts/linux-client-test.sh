@@ -7,6 +7,9 @@
 # QEMU's user-mode network.
 #
 # Environment:
+#   CLIENT        the distribution of the virtual machine: ubuntu-24.04 (the
+#                 default), ubuntu-26.04, alma-9, alma-10 or al2023
+#   IMAGE_URL     a cloud image to boot instead of that of CLIENT
 #   GUEST_SCRIPT  script to run in the guest (default: scripts/linux-client-guest.sh)
 #   SERVE_ARGS    more arguments for the serve command
 #   GUEST_ENV     variable assignments for the guest script, such as "SOAK_SECONDS=600"
@@ -19,7 +22,19 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root=$PWD
 cache=$root/.cache/linux-client
-image_url=${IMAGE_URL:-https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img}
+client=${CLIENT:-ubuntu-24.04}
+case $client in
+ubuntu-24.04) image_url=https://cloud-images.ubuntu.com/minimal/releases/noble/release/ubuntu-24.04-minimal-cloudimg-amd64.img ;;
+ubuntu-26.04) image_url=https://cloud-images.ubuntu.com/minimal/releases/resolute/release/ubuntu-26.04-minimal-cloudimg-amd64.img ;;
+alma-9) image_url=https://repo.almalinux.org/almalinux/9/cloud/x86_64/images/AlmaLinux-9-GenericCloud-latest.x86_64.qcow2 ;;
+alma-10) image_url=https://repo.almalinux.org/almalinux/10/cloud/x86_64/images/AlmaLinux-10-GenericCloud-latest.x86_64.qcow2 ;;
+al2023) image_url=https://cdn.amazonlinux.com/al2023/os-images/2023.12.20261219.0/kvm/al2023-kvm-2023.12.20261219.0-kernel-6.1-x86_64.xfs.gpt.qcow2 ;;
+*)
+    echo "unknown CLIENT $client" >&2
+    exit 1
+    ;;
+esac
+image_url=${IMAGE_URL:-$image_url}
 image=$cache/$(basename "$image_url")
 guest_script=${GUEST_SCRIPT:-$root/scripts/linux-client-guest.sh}
 timeout=${TIMEOUT:-900}
@@ -70,6 +85,9 @@ write_files:
     permissions: "0755"
     encoding: b64
     content: $(base64 --wrap=0 "$guest_script")
+  - path: /root/lib.sh
+    encoding: b64
+    content: $(base64 --wrap=0 "$root/scripts/linux-client-lib.sh")
 runcmd:
   - [bash, -c, "NFS_PORT=$nfs_port HTTP_PORT=$http_port ${GUEST_ENV:-} /root/guest.sh >/root/guest.log 2>&1; rc=\$?; (cat /root/guest.log; dmesg | grep -i nfs | tail -n 20; echo NFS4S3-TEST-EXIT=\$rc) >/dev/ttyS0; poweroff -f"]
 YAML
@@ -83,13 +101,17 @@ pids+=($!)
 serve_restarts &
 pids+=($!)
 
-qemu-img create -q -f qcow2 -b "$image" -F qcow2 "$work/disk.qcow2" 8G
+# A disk of 8 GiB, or of the size of the image when that is larger.
+qemu-img create -q -f qcow2 -b "$image" -F qcow2 "$work/disk.qcow2"
+if [ "$(qemu-img info --output=json "$work/disk.qcow2" | python3 -c 'import json, sys; print(json.load(sys.stdin)["virtual-size"])')" -lt $((8 << 30)) ]; then
+    qemu-img resize -q "$work/disk.qcow2" 8G
+fi
 echo "booting the virtual machine (log: $work/console.log)"
 timeout "$timeout" qemu-system-x86_64 -enable-kvm -cpu host -m 2048 -smp 2 \
     -display none -serial "file:$work/console.log" \
     -drive "file=$work/disk.qcow2,if=virtio" \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
-    -smbios "type=1,serial=ds=nocloud;s=http://10.0.2.2:$http_port/" \
+    -smbios "type=1,serial=ds=nocloud-net;s=http://10.0.2.2:$http_port/" \
     || echo "qemu ended with status $?"
 
 sed -n '/NFS4S3-TEST-BEGIN/,$p' "$work/console.log" | tr -d '\r'

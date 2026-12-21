@@ -212,11 +212,16 @@ func (c *compound) opOpen() uint32 {
 		if share&shareAccessWrite != 0 {
 			need |= vfs.AccessWrite
 		}
-		perm, err := c.fs.Access(c.ctx, c.cred, a.Ino, need)
+		perm, err := c.fs.Access(c.ctx, c.cred, a.Ino, need|vfs.AccessExecute)
 		if err != nil {
 			return c.status(err)
 		}
-		if perm != need {
+		// A client reads a program to run it, so whoever may execute
+		// a file may read it, as with other NFS servers.
+		if perm&vfs.AccessExecute != 0 {
+			perm |= vfs.AccessRead
+		}
+		if perm&need != need {
 			return ErrAccess
 		}
 		// Truncation waits until the share reservations allow the

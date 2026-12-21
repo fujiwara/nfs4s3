@@ -211,7 +211,14 @@ func TestSetattr(t *testing.T) {
 
 	c.fail(ErrPerm, putfh(fh), setattr(anonymousStateid, setAttrs{owner: "0"}))
 	c.fail(ErrBadowner, putfh(fh), setattr(anonymousStateid, setAttrs{owner: "alice"}))
-	c.fail(ErrInval, putfh(fh), setattr(anonymousStateid, modeAttr(0o10644)))
+	c.fail(ErrInval, putfh(fh), setattr(anonymousStateid, modeAttr(0o1000644)))
+	// The bits of the file type, which the client of macOS sends, are
+	// dropped.
+	var typed attrs
+	c.ok(putfh(fh), setattr(anonymousStateid, modeAttr(0o100640)), c.getattr(&typed))
+	if typed.mode != 0o640 {
+		t.Errorf("mode set with the bits of the type = %o", typed.mode)
+	}
 	c.fail(ErrInval, putfh(fh), setattr(anonymousStateid, setAttrs{rawAttr: attrMaxlink, rawValue: make([]byte, 4)}))
 	c.fail(ErrAttrnotsupp, putfh(fh), setattr(anonymousStateid, setAttrs{rawAttr: 50, rawValue: make([]byte, 12)}))
 	c.fail(ErrNofilehandle, setattr(anonymousStateid, modeAttr(0o600)))

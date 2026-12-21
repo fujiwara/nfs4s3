@@ -1,4 +1,4 @@
-.PHONY: clean test test-linux-client test-pjdfstest test-pynfs test-soak test-tla bench install dist
+.PHONY: clean test test-linux-client test-freebsd-client test-macos-client test-pjdfstest test-cthon test-nfstest test-xfstests test-pynfs test-soak test-tla bench install dist
 
 nfs4s3: go.* *.go
 	go build -o $@ ./cmd/nfs4s3
@@ -13,12 +13,38 @@ bench:
 	go test -run '^$$' -bench . -benchtime 3s ./internal/metastore/sqlitestore/
 
 # Mounts the server from a Linux virtual machine. Needs docker and QEMU with KVM.
+# CLIENT chooses the distribution: ubuntu-24.04 (the default), ubuntu-26.04,
+# alma-9, alma-10 or al2023.
 test-linux-client:
 	scripts/linux-client-test.sh
+
+# The same from a FreeBSD virtual machine.
+test-freebsd-client:
+	scripts/freebsd-client-test.sh
 
 # Runs pjdfstest on a mount in the Linux virtual machine.
 test-pjdfstest:
 	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-pjdfstest.sh TIMEOUT=3000 scripts/linux-client-test.sh
+
+# Runs the Connectathon suite (cthon04) on a mount in the Linux virtual machine.
+test-cthon:
+	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-cthon.sh TIMEOUT=1800 scripts/linux-client-test.sh
+
+# The same with the client of macOS. Runs on a Mac, without a virtual
+# machine and without docker.
+test-macos-client:
+	scripts/macos-client-test.sh
+
+# Runs NFStest (nfstest_posix and nfstest_lock) in the Linux virtual machine.
+test-nfstest:
+	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-nfstest.sh TIMEOUT=5400 scripts/linux-client-test.sh
+
+# Runs the tests of xfstests for NFS on mounts in the Linux virtual machine:
+# those of the group "quick", or the ones named in XFSTESTS_ARGS.
+XFSTESTS_ARGS ?=
+test-xfstests:
+	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-xfstests.sh GUEST_ENV="XFSTESTS_ARGS='$(XFSTESTS_ARGS)'" \
+		TIMEOUT=9000 scripts/linux-client-test.sh
 
 # The long-running test. First without a client: random operations on the
 # VFS with failures of the object store, an eager garbage collection and

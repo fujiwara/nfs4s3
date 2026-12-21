@@ -200,16 +200,22 @@ $ make test
 $ make bench         # commit benchmark of the metadata store
 $ make test-linux-client  # mount the server from a Linux VM and run git on it
 $ make test-pynfs         # run the pynfs NFSv4.1 protocol tests against the server
+$ make test-linux-client CLIENT=alma-9  # the same with another distribution
+$ make test-freebsd-client  # the same from a FreeBSD VM
+$ make test-macos-client  # the same on a Mac, with its own client
 $ make test-pjdfstest     # run pjdfstest (POSIX semantics) on a mount in the Linux VM
+$ make test-cthon         # run the Connectathon suite on a mount in the Linux VM
+$ make test-nfstest       # run NFStest (posix, lock) in the Linux VM
+$ make test-xfstests      # run xfstests on mounts in the Linux VM
 $ make test-soak          # the long-running test, SOAK_SECONDS (default 600) for each of its two parts
 $ make test-tla           # model-check the TLA+ specifications in tla/ (needs Java)
 ```
 
 CI runs `make test` and `make test-tla` on every push. The tests with a client and the soak test run in the `long test` workflow: once a week on `main`, and when started by hand (`gh workflow run "long test"`, with `-f soak_seconds=N` for another duration).
 
-`make test-linux-client` boots an Ubuntu cloud image in QEMU, which it downloads into `.cache/` the first time. It needs `docker`, `qemu-system-x86_64` with KVM, `curl` and `python3`, and no root.
+`make test-linux-client` boots an Ubuntu 24.04 cloud image in QEMU, which it downloads into `.cache/` the first time. It needs `docker`, `qemu-system-x86_64` with KVM, `curl` and `python3`, and no root. `CLIENT` chooses another distribution, and with it another kernel: `ubuntu-26.04`, `alma-9`, `alma-10` (AlmaLinux, for the kernels of RHEL) or `al2023` (Amazon Linux 2023). `make test-freebsd-client` does the same from FreeBSD 15, whose NFSv4.1 client was written independently of the one of Linux; it also needs `xz`.
 
-`make test-linux-client` also kills and restarts the server while a process in the VM holds a file open and locked, and checks that the client reclaims both. `make test-pjdfstest` runs [pjdfstest](https://github.com/pjd/pjdfstest) in the same VM.
+`make test-linux-client` also kills and restarts the server while a process in the VM holds a file open and locked, and checks that the client reclaims both. `make test-pjdfstest` runs [pjdfstest](https://github.com/pjd/pjdfstest) in the same VM, `make test-cthon` the Connectathon suite (cthon04: its basic, general, special and lock tests), and `make test-xfstests` the tests of [xfstests](https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git) for NFS in the group `quick`, and `make test-nfstest` the POSIX and lock tests of [NFStest](https://wiki.linux-nfs.org/wiki/index.php/NFStest). pjdfstest, NFStest and xfstests pass when exactly the tests listed at the end of their scripts fail. `make test-macos-client` runs on a Mac, without a virtual machine and without docker: it starts the S3 server and the server there and mounts `127.0.0.1`. `scripts/macos-client-check.sh SERVER` does the checks alone, against a server that is running elsewhere. What macOS does not get through is in the [known issues](docs/known-issues.md).
 
 Every test in the VM ends with `nfs4s3 fsck --verify-data`, a `nfs4s3 gc`, and the check again; a problem fails the test.
 

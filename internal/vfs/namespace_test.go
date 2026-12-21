@@ -382,6 +382,18 @@ func TestPermissions(t *testing.T) {
 	}
 	_, _, err = fs.Read(ctx, bob, f.Ino, 0, 1)
 	wantErr(t, err, ErrAccess)
+	// Whoever may execute a file may read it: a client reads a program
+	// to run it. That does not let them write it.
+	exec := uint32(0o710)
+	if _, err := fs.SetAttr(ctx, alice, f.Ino, SetAttr{Mode: &exec}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := fs.Read(ctx, group, f.Ino, 0, 1); err != nil {
+		t.Errorf("Read of an execute-only file: %v", err)
+	}
+	wantErr(t, fs.Write(ctx, group, f.Ino, 0, []byte("x"), false), ErrAccess)
+	_, _, err = fs.Read(ctx, bob, f.Ino, 0, 1)
+	wantErr(t, err, ErrAccess)
 	zero := uint32(0)
 	if _, err := fs.SetAttr(ctx, alice, f.Ino, SetAttr{Mode: &zero}); err != nil {
 		t.Fatal(err)
@@ -520,6 +532,13 @@ func TestSetAttr(t *testing.T) {
 	}
 	if a, err := fs.SetAttr(ctx, root, f.Ino, SetAttr{UID: u32(1001)}); err != nil || a.UID != 1001 || a.Mode != 0o755 {
 		t.Errorf("chown by root = %+v, %v", a, err)
+	}
+	// Also when the owner stays who it is, as on Linux.
+	if _, err := fs.SetAttr(ctx, root, f.Ino, SetAttr{Mode: u32(0o6755)}); err != nil {
+		t.Fatal(err)
+	}
+	if a, err := fs.SetAttr(ctx, root, f.Ino, SetAttr{UID: u32(1001)}); err != nil || a.Mode != 0o755 {
+		t.Errorf("chown to the same owner = %+v, %v", a, err)
 	}
 	d := env.mkdir(alice, RootIno, "d", 0o2755)
 	if a, err := fs.SetAttr(ctx, root, d.Ino, SetAttr{UID: u32(1001)}); err != nil || a.Mode != 0o2755 {
