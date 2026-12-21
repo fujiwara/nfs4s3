@@ -32,6 +32,9 @@ const (
 // the object store, and the new file points into the copy. The rest is
 // read and written like a write. It is a copy of tla/Gc.tla.
 //
+// A range that reaches beyond the end of src is cut there, as the server of
+// Linux does, though RFC 7862 would have it refused.
+//
 // The copy is of what src held when it was read. It is not atomic: the
 // range of dst changes in one commit, but writes to src in the meantime
 // may or may not be in it.
@@ -146,6 +149,7 @@ func (fs *FS) copyOnce(ctx context.Context, cred Cred, src, srcOff, dst, dstOff,
 		g      errgroup.Group
 		mu     sync.Mutex
 		failed []segment.ID
+		reason error
 	)
 	g.SetLimit(copyRequests)
 	for id, c := range copies {
@@ -156,15 +160,18 @@ func (fs *FS) copyOnce(ctx context.Context, cred Cred, src, srcOff, dst, dstOff,
 			}
 			// A store that cannot copy, or not now: the segment is
 			// read and written with the rest.
-			fs.opts.Logger.Warn("the object store did not copy a segment; its data is read and written", "segment", id.String(), "error", err)
 			mu.Lock()
 			failed = append(failed, id)
+			reason = err
 			mu.Unlock()
 			return nil
 		})
 	}
 	if err := g.Wait(); err != nil {
 		return 0, storeError(err)
+	}
+	if len(failed) > 0 {
+		fs.opts.Logger.Warn("the object store did not copy segments; their data is read and written", "segments", len(failed), "error", reason)
 	}
 	for _, id := range failed {
 		delete(copies, id)

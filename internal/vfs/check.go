@@ -425,7 +425,7 @@ func (c *checker) checkExtents(inodes map[uint64]*checkInode) (map[segment.ID]*s
 		}
 		use := segments[e.Segment]
 		if use == nil {
-			use = &segmentUse{records: make(map[uint64][2]uint32)}
+			use = &segmentUse{header: e.Segment, records: make(map[uint64][2]uint32)}
 			segments[e.Segment] = use
 		}
 		use.live += uint64(e.Length)
@@ -458,7 +458,7 @@ func (c *checker) checkSegments(segments map[segment.ID]*segmentUse) error {
 		copy(id[:], kv.Key[1:17])
 		use := segments[id]
 		if use == nil {
-			use = &segmentUse{}
+			use = &segmentUse{header: id}
 			segments[id] = use
 		}
 		if len(kv.Key) == 17 {
@@ -470,7 +470,6 @@ func (c *checker) checkSegments(segments map[segment.ID]*segmentUse) error {
 			use.total = total
 			// The object of a copy says it is the segment it was
 			// copied from.
-			use.header = id
 			if copied {
 				use.header = origin
 			}
