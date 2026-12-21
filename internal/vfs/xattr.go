@@ -78,7 +78,7 @@ func (fs *FS) GetXattr(ctx context.Context, cred Cred, ino uint64, name string) 
 	if v == nil {
 		return nil, ErrNoXattr
 	}
-	if v[0] != xattrVersion {
+	if len(v) == 0 || v[0] != xattrVersion {
 		return nil, ErrCorrupt
 	}
 	return v[1:], nil
