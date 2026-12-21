@@ -64,6 +64,7 @@ const (
 	opCopy       = 60
 	opDeallocate = 62
 	opReadPlus   = 68
+	opClone      = 71
 	opSeek       = 69
 
 	opLast42 = 75
@@ -88,7 +89,7 @@ var opNames = map[uint32]string{
 	opDestroyClientid: "DESTROY_CLIENTID", opReclaimComplete: "RECLAIM_COMPLETE",
 	opNverify: "NVERIFY", opVerify: "VERIFY", opFreeStateid: "FREE_STATEID", opTestStateid: "TEST_STATEID",
 	opLock: "LOCK", opLockt: "LOCKT", opLocku: "LOCKU",
-	opCopy: "COPY", opAllocate: "ALLOCATE", opDeallocate: "DEALLOCATE", opReadPlus: "READ_PLUS", opSeek: "SEEK",
+	opCopy: "COPY", opClone: "CLONE", opAllocate: "ALLOCATE", opDeallocate: "DEALLOCATE", opReadPlus: "READ_PLUS", opSeek: "SEEK",
 	opIllegal: "ILLEGAL",
 }
 

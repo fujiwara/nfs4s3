@@ -181,3 +181,27 @@ func (c *compound) opCopy() uint32 {
 	c.e.Bool(true) // synchronous
 	return OK
 }
+
+// opClone makes a range of the current file handle's file the same as a
+// range of the saved one's, at once (RFC 7862, section 15.13). The server
+// has no block size that the ranges must be aligned to.
+func (c *compound) opClone() uint32 {
+	srcID := decodeStateid(c.d)
+	dstID := decodeStateid(c.d)
+	srcOff := c.d.Uint64()
+	dstOff := c.d.Uint64()
+	count := c.d.Uint64()
+	if c.d.Err() != nil {
+		return ErrBadxdr
+	}
+	if !c.fh.set || !c.savedFH.set {
+		return ErrNofilehandle
+	}
+	if st := c.checkStateid(srcID, c.savedFH.ino, shareAccessRead); st != OK {
+		return st
+	}
+	if st := c.checkStateid(dstID, c.fh.ino, shareAccessWrite); st != OK {
+		return st
+	}
+	return c.status(c.fs.Clone(c.ctx, c.cred, c.savedFH.ino, srcOff, c.fh.ino, dstOff, count))
+}

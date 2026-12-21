@@ -35,7 +35,7 @@ $ nfs4s3 --bucket my-bucket --fs-id fs1 serve --listen 0.0.0.0:2049
 
 `init` creates an empty file system under the key prefix `fs1/` of the bucket. `serve` serves it until it gets SIGINT or SIGTERM, and then uploads what clients wrote but did not commit. Every flag can also be set by an environment variable; see `nfs4s3 --help`. `--endpoint` and `--path-style` select an S3 compatible server.
 
-Mount it from Linux with NFS version 4.1 or 4.2. With 4.2 the client can make and find holes in files (`fallocate --punch-hole`, `lseek` with `SEEK_HOLE` and `SEEK_DATA`), and a copy within the mount (`cp`, `copy_file_range`) is made by the server, for large files by S3 itself:
+Mount it from Linux with NFS version 4.1 or 4.2. With 4.2 the client can make and find holes in files (`fallocate --punch-hole`, `lseek` with `SEEK_HOLE` and `SEEK_DATA`), a copy within the mount (`copy_file_range`) is made by the server, for large files by S3 itself, and a clone (`cp --reflink`, which `cp` of a current Linux tries first) shares the data and copies nothing:
 
 ```console
 # mount -t nfs4 -o vers=4.2 server:/ /mnt

@@ -66,6 +66,19 @@
 (* that is copied may be gone by then, deleted by a run after the other    *)
 (* file was removed; the copy then fails and ends.                         *)
 (*                                                                         *)
+(* Some of the flushes are clones (Clones): CLONE of NFSv4.2.  A clone     *)
+(* uploads nothing: under the locks of both files it reads what the other  *)
+(* file holds and points its own file to the same place of the same        *)
+(* segment.  So a reference to a segment that is long settled appears at   *)
+(* a file that had none, and the other file can lose its own right after.  *)
+(* The run reads the extents file by file (ScanByFile), not at once: it    *)
+(* can pass the one file before the clone and the other after its removal  *)
+(* and see no reference at all.  So a clone is a flight too, and notes     *)
+(* the segment it is about to refer to before its commit (NoteClones):     *)
+(* the segment is in flight until the clone ends, and the run, after it    *)
+(* has read the extents, leaves alone the segments that were noted since   *)
+(* it asked for those in flight (AskAgain).  Either alone is wrong.        *)
+(*                                                                         *)
 (* Not in the model: time, and so the readers, and the age below which a   *)
 (* stray is kept, which guards against the uploads of a server that was    *)
 (* taken over and still runs.                                              *)
@@ -85,6 +98,10 @@ CONSTANTS Files,
           CheckMove,     \* a move commits only when the file holds what it read
           Copies,        \* the flushes that copy what another file holds
           CopyFlight,    \* the segment of a copy is in flight until the copy ends
+          Clones,        \* the flushes that point a file to what another file holds
+          NoteClones,    \* a clone notes the segment before its commit
+          AskAgain,      \* the run leaves alone what was noted while it read the extents
+          ScanByFile,    \* the run reads the extents of one file at a time
           None
 
 VARIABLES extent,     \* per file, the segment its data is in: metadata, as applied
@@ -106,8 +123,12 @@ VARIABLES extent,     \* per file, the segment its data is in: metadata, as appl
 
 vars == <<extent, src, latest, records, durable, changes, objects, created, uploaded, flush, born, next, gc, seenDead, runs, restarts>>
 
-Idle == [pc |-> "idle", unsettled |-> {}, judged |-> {}, dead |-> {}, listed |-> {}, stray |-> None, read |-> 0]
-NewFlush == [pc |-> "new", file |-> None, seg |-> None, seq |-> 0, from |-> None, data |-> None]
+\* noted: the segments that clones noted since the run asked which are in
+\* flight.  scanned and live: the files whose extents the run has read, and
+\* the segments they pointed to.
+Idle == [pc |-> "idle", unsettled |-> {}, judged |-> {}, dead |-> {}, listed |-> {}, stray |-> None, read |-> 0,
+         noted |-> {}, scanned |-> {}, live |-> {}]
+NewFlush == [pc |-> "new", file |-> None, seg |-> None, seq |-> 0, from |-> None, data |-> None, other |-> None]
 
 Init ==
     /\ extent = [f \in Files |-> None]
@@ -128,10 +149,13 @@ Init ==
     /\ restarts = 0
 
 \* The flights that have not ended.
-Active == {flush[x].seq : x \in {y \in Flushes : flush[y].pc \in {"begun", "packed", "committed"}}}
+Active == {flush[x].seq : x \in {y \in Flushes : flush[y].pc \in {"begun", "packed", "noted", "committed"}}}
 
 \* A segment that may still gain references.
 InFlight(s) == UseFlights /\ born[s] # None /\ \E q \in Active : q < born[s]
+
+\* A clone holds the locks of its two files from its note to its commit.
+Locked(f) == \E x \in Clones : flush[x].pc = "noted" /\ f \in {flush[x].file, flush[x].other}
 
 (***************************************************************************)
 (* Flushes                                                                 *)
@@ -139,11 +163,11 @@ InFlight(s) == UseFlights /\ born[s] # None /\ \E q \in Active : q < born[s]
 \* A write has its own data.  A move reads what the file holds.
 Begin(x, f) ==
     /\ flush[x].pc = "new"
-    /\ x \notin Copies
+    /\ x \notin Copies \cup Clones
     /\ x \in Moves => extent[f] # None
     /\ flush' = [flush EXCEPT ![x] = [pc |-> "begun", file |-> f, seg |-> None, seq |-> next,
                                       from |-> IF x \in Moves THEN extent[f] ELSE None,
-                                      data |-> IF x \in Moves THEN src[f] ELSE x]]
+                                      data |-> IF x \in Moves THEN src[f] ELSE x, other |-> None]]
     /\ next' = next + 1
     /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, born, gc, runs, restarts, seenDead>>
 
@@ -154,7 +178,7 @@ BeginCopy(x, f, g) ==
     /\ f # g
     /\ extent[g] # None
     /\ flush' = [flush EXCEPT ![x] = [pc |-> "begun", file |-> f, seg |-> None, seq |-> next,
-                                      from |-> extent[g], data |-> src[g]]]
+                                      from |-> extent[g], data |-> src[g], other |-> None]]
     /\ next' = next + 1
     /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, born, gc, runs, restarts, seenDead>>
 
@@ -171,11 +195,47 @@ CopyObject(x, s) ==
     /\ flush' = [flush EXCEPT ![x].pc = "packed", ![x].seg = s]
     /\ UNCHANGED <<extent, src, latest, records, durable, changes, next, gc, seenDead, runs, restarts>>
 
+\* A clone of the file g to the file f begins: a flight, and nothing else.
+BeginClone(x, f, g) ==
+    /\ flush[x].pc = "new"
+    /\ x \in Clones
+    /\ f # g
+    /\ flush' = [flush EXCEPT ![x] = [pc |-> "begun", file |-> f, seg |-> None, seq |-> next,
+                                      from |-> None, data |-> None, other |-> g]]
+    /\ next' = next + 1
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, born, gc, runs, restarts, seenDead>>
+
+\* Under the locks of both files, the clone reads what the other file
+\* holds and notes the segment.
+NoteClone(x) ==
+    /\ x \in Clones
+    /\ flush[x].pc = "begun"
+    /\ LET s == extent[flush[x].other]
+       IN /\ s # None
+          /\ flush' = [flush EXCEPT ![x].pc = "noted", ![x].seg = s, ![x].from = s, ![x].data = src[flush[x].other]]
+          /\ born' = IF NoteClones THEN [born EXCEPT ![s] = next] ELSE born
+          /\ gc' = IF NoteClones THEN [gc EXCEPT !.noted = @ \cup {s}] ELSE gc
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, next, seenDead, runs, restarts>>
+
+\* The commit of a clone, still under the locks: the other file holds what
+\* was read.
+CommitClone(x) ==
+    /\ x \in Clones
+    /\ flush[x].pc = "noted"
+    /\ extent[flush[x].other] = flush[x].from
+    /\ src[flush[x].other] = flush[x].data
+    /\ extent' = [extent EXCEPT ![flush[x].file] = flush[x].seg]
+    /\ src' = [src EXCEPT ![flush[x].file] = flush[x].data]
+    /\ latest' = [latest EXCEPT ![flush[x].file] = flush[x].data]
+    /\ flush' = [flush EXCEPT ![x].pc = "committed"]
+    /\ changes' = changes + 1
+    /\ UNCHANGED <<records, durable, objects, created, uploaded, born, next, gc, seenDead, runs, restarts>>
+
 \* The packer puts the data of the flushes that wait into a new segment.
 Pack(s, xs) ==
     /\ s \notin created
     /\ xs # {}
-    /\ xs \cap Copies = {}
+    /\ xs \cap (Copies \cup Clones) = {}
     /\ \A x \in xs : flush[x].pc = "begun"
     /\ created' = created \cup {s}
     /\ born' = [born EXCEPT ![s] = next]
@@ -193,6 +253,7 @@ Upload(s) ==
 Commit(x) ==
     /\ flush[x].pc = "packed"
     /\ flush[x].seg \in uploaded
+    /\ ~Locked(flush[x].file)
     /\ LET f == flush[x].file
            \* The file holds what the move read.
            same == extent[f] = flush[x].from /\ src[f] = flush[x].data
@@ -208,13 +269,14 @@ Commit(x) ==
 
 \* The flight ends, after the commit or without one.
 End(x) ==
-    /\ flush[x].pc \in {"begun", "packed", "committed"}
+    /\ flush[x].pc \in {"begun", "packed", "noted", "committed"}
     /\ flush' = [flush EXCEPT ![x].pc = "done"]
     /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, born, next, gc, seenDead, runs, restarts>>
 
 \* A file is removed or truncated.
 Drop(f) ==
     /\ extent[f] # None
+    /\ ~Locked(f)
     /\ extent' = [extent EXCEPT ![f] = None]
     /\ src' = [src EXCEPT ![f] = None]
     /\ latest' = [latest EXCEPT ![f] = None]
@@ -234,17 +296,28 @@ GcStart ==
 
 GcRecords ==
     /\ gc.pc = "records"
-    /\ gc' = [gc EXCEPT !.pc = IF SettleLate THEN "settle" ELSE "extents", !.judged = records \ gc.unsettled]
+    /\ gc' = [gc EXCEPT !.pc = IF SettleLate THEN "settle" ELSE "extents", !.judged = records \ gc.unsettled,
+                        !.noted = IF SettleLate THEN @ ELSE {}]
     /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
 
 GcSettle ==
     /\ gc.pc = "settle"
-    /\ gc' = [gc EXCEPT !.pc = "extents", !.judged = {s \in gc.judged : ~InFlight(s)}]
+    /\ gc' = [gc EXCEPT !.pc = "extents", !.judged = {s \in gc.judged : ~InFlight(s)}, !.noted = {}]
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
+
+\* The extents of one file.
+GcScan(f) ==
+    /\ ScanByFile
+    /\ gc.pc = "extents"
+    /\ f \notin gc.scanned
+    /\ gc' = [gc EXCEPT !.scanned = @ \cup {f}, !.live = @ \cup {extent[f]}]
     /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, flush, born, next, seenDead, runs, restarts>>
 
 GcExtents ==
     /\ gc.pc = "extents"
-    /\ LET dead == gc.judged \ {extent[f] : f \in Files}
+    /\ ScanByFile => gc.scanned = Files
+    /\ LET live == IF ScanByFile THEN gc.live ELSE {extent[f] : f \in Files}
+           dead == (gc.judged \ live) \ (IF AskAgain THEN gc.noted ELSE {})
        IN /\ gc' = [gc EXCEPT !.pc = "delete", !.dead = IF Grace THEN dead \cap seenDead ELSE dead,
                              !.read = changes]
           /\ seenDead' = dead
@@ -330,7 +403,9 @@ Next ==
     \/ \E s \in Segments, xs \in SUBSET Flushes : Pack(s, xs)
     \/ \E s \in Segments : Upload(s) \/ GcDeleteObject(s) \/ GcStrayFlight(s)
     \/ \E x \in Flushes : Commit(x) \/ End(x)
-    \/ \E f \in Files : Drop(f)
+    \/ \E x \in Flushes, f \in Files, g \in Files : BeginClone(x, f, g)
+    \/ \E x \in Flushes : NoteClone(x) \/ CommitClone(x)
+    \/ \E f \in Files : Drop(f) \/ GcScan(f)
     \/ GcStart \/ GcRecords \/ GcSettle \/ GcExtents \/ GcDeleteRecord \/ GcList
     \/ GcStrayRecord \/ GcStrayDelete \/ GcEnd
     \/ Restart
