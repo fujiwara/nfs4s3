@@ -176,7 +176,7 @@ func (c *compound) opAccess() uint32 {
 	}
 	var supported, granted uint32
 	if a.Type == vfs.TypeDirectory {
-		supported = access4Read | access4Lookup | access4Modify | access4Extend | access4Delete
+		supported = access4Read | access4Lookup | access4Modify | access4Extend | access4Delete | xattrAccess
 		if perm&vfs.AccessRead != 0 {
 			granted |= access4Read
 		}
@@ -189,6 +189,9 @@ func (c *compound) opAccess() uint32 {
 	} else {
 		// Whether a file may be deleted depends on its directory.
 		supported = access4Read | access4Modify | access4Extend | access4Execute
+		if a.Type == vfs.TypeRegular {
+			supported |= xattrAccess
+		}
 		if perm&vfs.AccessRead != 0 {
 			granted |= access4Read
 		}
@@ -199,6 +202,15 @@ func (c *compound) opAccess() uint32 {
 			granted |= access4Execute
 		}
 	}
+	// Extended attributes are read with the right to read and changed
+	// with the right to write.
+	if perm&vfs.AccessRead != 0 {
+		granted |= access4Xaread | access4Xalist
+	}
+	if perm&vfs.AccessWrite != 0 {
+		granted |= access4Xawrite
+	}
+	granted &= supported
 	c.e.Uint32(supported & request)
 	c.e.Uint32(granted & request)
 	return OK

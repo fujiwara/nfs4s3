@@ -80,6 +80,7 @@ var replayable = map[uint32]bool{
 	opSecinfo: true, opSecinfoNoName: true, opReaddir: true, opReadlink: true,
 	opVerify: true, opNverify: true,
 	opCreate: true, opRemove: true, opRename: true, opLink: true,
+	opGetxattr: true, opSetxattr: true, opListxattrs: true, opRemovexattr: true,
 }
 
 // loadReplays reads the stored results of the sessions of earlier instances.

@@ -185,7 +185,52 @@ assert got == want, (len(got), len(want))
 os.close(src)
 os.close(dst)
 PY
-    for op in SEEK ALLOCATE DEALLOCATE COPY CLONE; do
+    # Extended attributes: the client has them as user.<name>.
+    python3 - $mnt <<'PY'
+import errno, os, sys
+mnt = sys.argv[1]
+f = mnt + "/xattr"
+open(f, "w").close()
+assert os.listxattr(f) == [], os.listxattr(f)
+os.setxattr(f, "user.a", b"one", os.XATTR_CREATE)
+try:
+    os.setxattr(f, "user.a", b"two", os.XATTR_CREATE)
+    raise AssertionError("created twice")
+except FileExistsError:
+    pass
+os.setxattr(f, "user.a", b"two", os.XATTR_REPLACE)
+try:
+    os.setxattr(f, "user.none", b"", os.XATTR_REPLACE)
+    raise AssertionError("replaced what is not there")
+except OSError as e:
+    assert e.errno == errno.ENODATA, e
+big = os.urandom(64 << 10)
+os.setxattr(f, "user.big", big)
+os.setxattr(f, "user.empty", b"")
+assert os.getxattr(f, "user.a") == b"two"
+assert os.getxattr(f, "user.big") == big
+assert os.getxattr(f, "user.empty") == b""
+assert sorted(os.listxattr(f)) == ["user.a", "user.big", "user.empty"], os.listxattr(f)
+os.removexattr(f, "user.empty")
+try:
+    os.getxattr(f, "user.empty")
+    raise AssertionError("read what was removed")
+except OSError as e:
+    assert e.errno == errno.ENODATA, e
+# They stay with the file when it is renamed, and a directory has them too.
+os.rename(f, f + "2")
+assert os.getxattr(f + "2", "user.a") == b"two"
+os.mkdir(mnt + "/xattrdir")
+os.setxattr(mnt + "/xattrdir", "user.d", b"dir")
+assert os.listxattr(mnt + "/xattrdir") == ["user.d"]
+# Many names: the list comes in several replies.
+for i in range(200):
+    os.setxattr(mnt + "/xattrdir", "user.name-%03d-%s" % (i, "x" * 200), b"v")
+assert len(os.listxattr(mnt + "/xattrdir")) == 201
+os.rmdir(mnt + "/xattrdir")
+os.remove(f + "2")
+PY
+    for op in SEEK ALLOCATE DEALLOCATE COPY CLONE GETXATTR SETXATTR LISTXATTRS REMOVEXATTR; do
         awk -v op="$op:" '$1 == op { n += $2 } END { if (n == 0) { print "the client sent no " op; exit 1 } }' /proc/self/mountstats
     done
     rm $mnt/sparse $mnt/hole $mnt/copysrc $mnt/copydst $mnt/copypart $mnt/sparse-copy $mnt/copyclone

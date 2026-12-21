@@ -75,7 +75,7 @@ var (
 		attrMaxwrite, attrMode, attrNoTrunc, attrNumlinks, attrOwner, attrOwnerGroup, attrRawdev,
 		attrSpaceAvail, attrSpaceFree, attrSpaceTotal, attrSpaceUsed, attrTimeAccess,
 		attrTimeAccessSet, attrTimeDelta, attrTimeMetadata, attrTimeModify, attrTimeModifySet,
-		attrMountedOnFileid, attrSuppattrExclcreat,
+		attrMountedOnFileid, attrSuppattrExclcreat, attrXattrSupport,
 	)
 	// settableAttrs are the attributes SETATTR, CREATE and OPEN accept.
 	// An exclusive create accepts them all, because the server does not
@@ -193,6 +193,8 @@ func (s *Server) encodeFattr(e *xdr.Encoder, request bitmap, a *vfs.Attr, statfs
 			encodeTime(e, a.Mtime)
 		case attrSuppattrExclcreat:
 			encodeBitmap(e, settableAttrs)
+		case attrXattrSupport:
+			e.Bool(true)
 		}
 	}
 	e.SetUint32(lenAt, uint32(e.Len()-lenAt-4))
