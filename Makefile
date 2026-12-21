@@ -1,4 +1,4 @@
-.PHONY: clean test test-linux-client test-freebsd-client test-pjdfstest test-cthon test-nfstest test-xfstests test-pynfs test-soak test-tla bench install dist
+.PHONY: clean test test-linux-client test-freebsd-client test-macos-client test-pjdfstest test-cthon test-nfstest test-xfstests test-pynfs test-soak test-tla bench install dist
 
 nfs4s3: go.* *.go
 	go build -o $@ ./cmd/nfs4s3
@@ -29,6 +29,11 @@ test-pjdfstest:
 # Runs the Connectathon suite (cthon04) on a mount in the Linux virtual machine.
 test-cthon:
 	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-cthon.sh TIMEOUT=1800 scripts/linux-client-test.sh
+
+# The same with the client of macOS. Runs on a Mac, without a virtual
+# machine and without docker.
+test-macos-client:
+	scripts/macos-client-test.sh
 
 # Runs NFStest (nfstest_posix and nfstest_lock) in the Linux virtual machine.
 test-nfstest:
