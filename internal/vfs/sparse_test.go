@@ -331,3 +331,51 @@ func TestCapacity(t *testing.T) {
 		t.Errorf("StatFS by default = %+v, %v", st, err)
 	}
 }
+
+// TestSparseSetID: making a hole and allocating take the set-ID bits from
+// a file as a write does, also an allocation that changes nothing else.
+// Root keeps them (xfstests generic/683 and 684).
+func TestSparseSetID(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	f := env.create(alice, RootIno, "f", 0o666)
+	env.write(alice, f.Ino, 0, pattern(8192, 1))
+	env.commit(f.Ino)
+	ops := map[string]func(cred Cred) error{
+		"Deallocate":           func(cred Cred) error { return env.fs.Deallocate(ctx, cred, f.Ino, 0, 100) },
+		"Allocate":             func(cred Cred) error { return env.fs.Allocate(ctx, cred, f.Ino, 0, 1<<20) },
+		"Allocate in the file": func(cred Cred) error { return env.fs.Allocate(ctx, cred, f.Ino, 0, 100) },
+	}
+	for name, op := range ops {
+		for _, tc := range []struct {
+			cred       Cred
+			mode, want uint32
+		}{
+			// bob is not in the group of the file.
+			{bob, 0o6666, 0o666},
+			{bob, 0o6676, 0o676},
+			{bob, 0o2777, 0o777},
+			// alice is: the set-group-ID bit goes only with group-execute.
+			{alice, 0o6666, 0o2666},
+			{alice, 0o6676, 0o676},
+			{root, 0o6777, 0o6777},
+			{bob, 0o666, 0o666},
+		} {
+			mode := tc.mode
+			if _, err := env.fs.SetAttr(ctx, alice, f.Ino, SetAttr{Mode: &mode}); err != nil {
+				t.Fatal(err)
+			}
+			before := env.attr(f.Ino)
+			if err := op(tc.cred); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			after := env.attr(f.Ino)
+			if after.Mode != tc.want {
+				t.Errorf("%s by uid %d on mode %o: mode %o, want %o", name, tc.cred.UID, tc.mode, after.Mode, tc.want)
+			}
+			if tc.mode != tc.want && after.Change == before.Change {
+				t.Errorf("%s by uid %d on mode %o: the change attribute stayed", name, tc.cred.UID, tc.mode)
+			}
+		}
+	}
+}

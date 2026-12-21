@@ -96,9 +96,7 @@ func (fs *FS) Deallocate(ctx context.Context, cred Cred, ino, offset, length uin
 	}
 	n.Size = size
 	fs.touchModified(n)
-	if !cred.isRoot() {
-		n.Mode = clearSetID(n.Mode)
-	}
+	n.Mode = dropSetID(cred, n)
 	putInode(&b, n)
 	return fs.commitLazy(ctx, &b)
 }
@@ -127,32 +125,53 @@ func (fs *FS) Allocate(ctx context.Context, cred Cred, ino, offset, length uint6
 	if err := checkFileInode(cred, n, AccessWrite); err != nil {
 		return err
 	}
-	if end <= n.Size {
-		return nil
-	}
+	grows := end > n.Size
 	// More than the file system says it has free cannot be promised,
 	// though nothing is reserved for less either.
-	if end-n.Size > fs.bytesFree() {
+	if grows && end-n.Size > fs.bytesFree() {
 		return ErrNoSpace
 	}
-	if buf != nil {
+	if grows && buf != nil {
 		buf.mu.Lock()
-		grows := end > chunksEnd(buf.dirty)
+		// The buffered writes may reach as far already; their flush
+		// then sets the size.
+		grows = end > chunksEnd(buf.dirty)
 		if grows {
 			buf.mtime = false
 		}
 		buf.mu.Unlock()
-		if !grows {
-			// The buffered writes reach as far already, and their
-			// flush sets the size.
-			return nil
-		}
 	}
-	n.Size = end
-	fs.touchModified(n)
+	// Like a write, it takes the set-ID bits from a file, also when the
+	// file is as long already.
+	mode := dropSetID(cred, n)
+	if !grows && mode == n.Mode {
+		return nil
+	}
+	n.Mode = mode
+	if grows {
+		n.Size = end
+		fs.touchModified(n)
+	} else {
+		fs.touch(n)
+	}
 	var b metastore.Batch
 	putInode(&b, n)
 	return fs.commitLazy(ctx, &b)
+}
+
+// dropSetID returns the mode of a file without the set-ID bits that a
+// change of its content by this user takes away: none for root; for others
+// the set-user-ID bit, and the set-group-ID bit if the file is executable
+// for its group or the user is not in that group.
+func dropSetID(cred Cred, n *inode) uint32 {
+	if cred.isRoot() {
+		return n.Mode
+	}
+	mode := n.Mode &^ ModeSetUID
+	if mode&0o010 != 0 || !cred.inGroup(n.GID) {
+		mode &^= ModeSetGID
+	}
+	return mode
 }
 
 // seekWindow is how much of a file Seek asks the extents of at a time

@@ -79,7 +79,12 @@ echo "--- not run: $(grep -c 'not run' /root/check.log || true) tests, for these
 grep -o '\[not run\].*' /root/check.log | sed -e 's/^\[not run\] *//' -e 's/[0-9][0-9]*/N/g' | cut -c 1-100 | sort | uniq -c | sort -rn | head -n 40 || true
 
 sed -n 's/^Failures: //p' /root/check.log | tr ' ' '\n' | grep . | sort >/root/failed.txt || true
-sed -n '/^# EXPECTED FAILURES$/,$p' /root/guest.sh | sed -n 's/^# \([a-z]*\/[0-9]*\)$/\1/p' | sort >/root/expected.txt
+{
+    sed -n '/^# EXPECTED FAILURES$/,/^# EXPECTED FAILURES WITH NFSv4.2$/p' /root/guest.sh
+    if [ "$NFS_VERS" = 4.2 ]; then
+        sed -n '/^# EXPECTED FAILURES WITH NFSv4.2$/,$p' /root/guest.sh
+    fi
+} | sed -n 's/^# \([a-z]*\/[0-9]*\)$/\1/p' | sort >/root/expected.txt
 echo "--- failed ---"
 cat /root/failed.txt
 for t in $(cat /root/failed.txt); do
@@ -107,3 +112,8 @@ exit 0
 #
 # EXPECTED FAILURES
 #
+# EXPECTED FAILURES WITH NFSv4.2
+#
+# A write into a range that was allocated must not make the file take more
+# space. ALLOCATE reserves nothing, so the range takes space when written.
+# generic/568

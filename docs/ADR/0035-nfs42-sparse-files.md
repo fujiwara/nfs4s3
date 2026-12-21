@@ -17,6 +17,7 @@ NFSv4.2 has more: copies on the server (`COPY`, `CLONE`) and, with RFC 8276, ext
 - **The space the file system reports is an option**, `--capacity`, 1 PiB as before by default. A store behind an S3 compatible server is often smaller than that, and the server cannot ask it. What is used of it is the data in the segments as the last run of the garbage collection counted it, so `df` shows a use, some minutes old; before, the free space was always all of it. The option limits nothing: writes are not refused by it, only `ALLOCATE`.
 - **`READ_PLUS`** names a hole of 4 KiB or more instead of sending it; a shorter one goes as zeros with the data around it. It reads no more than a `READ` does.
 - **The space a file uses is what its extents hold.** Until now it was reported as the size. The inode keeps the number of bytes, changed in the same commit as the extents; `fsck` compares it with the extents. Buffered writes are added to what is reported.
+- **`DEALLOCATE` and `ALLOCATE` take the set-ID bits from a file as Linux does for a change of its content**: none when root asks; otherwise the set-user-ID bit, and the set-group-ID bit if the file is executable for its group or the user is not in that group. `ALLOCATE` does so also when the file is as long already.
 - A read that runs while a hole is made starts over, as during a truncation, so that it does not lay buffered writes from before over the extents from after.
 
 ## Why the space had to change
@@ -63,7 +64,7 @@ xfstests, 22 tests chosen for holes, `SEEK` and preallocation, with `vers=4.2`:
 
 - Before the space of a file was reported, generic/130 was not run ("Sparse files are not supported"), and generic/213 failed: an allocation of twice the free space succeeded.
 - `fsck` after the run, with the data read: 0 problems.
-- The group `quick` as a whole was run with 4.1 only ([ADR 0034](0034-permissions-found-by-xfstests.md)); with 4.2 it is a job of the `long test` workflow from now on.
+- The group `quick` as a whole, 657 tests, with 4.2 in the `long test` workflow, in four parts: three tests failed that are not run with 4.1. generic/683 and 684 expect the set-ID bits to go on `fallocate` and on a hole; the server kept them on an allocation, and kept the set-group-ID bit of a file without group-execute for a user outside the group. Corrected as above. generic/568 expects a write into an allocated range to take no more space; it fails as long as `ALLOCATE` reserves nothing, and is listed as expected.
 - A run of the groups `punch`, `seek`, `prealloc` and `rw` without the restriction to `quick` did not finish in 150 minutes (generic/127 alone took 31), and is where the memory was seen.
 
 ## Not verified
