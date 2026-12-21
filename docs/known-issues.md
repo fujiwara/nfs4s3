@@ -19,7 +19,8 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 - **`ALLOCATE` reserves nothing.** `fallocate` makes a file longer and returns; a later write can still fail, though not for lack of space. A program that preallocates to be sure of the space is not sure of it.
 - **A range written with zeros is data.** `SEEK` and the space a file uses go by what was written, not by what it contains, and there is no operation that turns zeros into a hole other than `DEALLOCATE` (`WRITE_SAME` and zero-range are not supported).
 - **The space a file uses can be too high until its buffered writes are stored**: an overwrite that is still buffered is counted in addition to what it will replace.
-- **The memory of the server went up to 2 GB under concurrent reads and writes of one file** (xfstests generic/133), with 256 MiB each for the cache and the write buffer. Not investigated ([ADR 0035](ADR/0035-nfs42-sparse-files.md)).
+- **The server takes more memory than `--buffer-limit` and `--cache-memory` together**: 0.6 to 0.7 GB with the defaults under concurrent reads and writes of one file, and up to 1.5 GB for moments (xfstests generic/133, [ADR 0035](ADR/0035-nfs42-sparse-files.md)). Segments on their way up are in memory a second time, and the Go runtime lets the heap grow to twice what is in use before it frees. `GOMEMLIMIT` in the environment bounds the latter.
+- **Litestream lists the directory of its local files at every sync of the metadata**, to update a metric: half of all the memory the server allocated in that test. It costs CPU time, not memory that stays.
 - **The check keeps every inode in memory**; see [ADR 0010](ADR/0010-fsck.md).
 
 ## NFS server

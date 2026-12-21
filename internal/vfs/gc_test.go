@@ -1012,3 +1012,32 @@ func TestGCMergeRace(t *testing.T) {
 	wantContent(t, env.readAll(alice, inos["rewritten"]), want)
 	wantContent(t, env.readAll(alice, inos["kept"]), pattern(10_000, 0))
 }
+
+// TestRepackBatch: what moves together is bounded, also when it is all of
+// one file.
+func TestRepackBatch(t *testing.T) {
+	const target = 1000
+	extents := func(files ...int) []repackExtent {
+		var out []repackExtent
+		for ino, pieces := range files {
+			for range pieces {
+				out = append(out, repackExtent{ino: uint64(ino + 2), ext: &extent{Length: 100}})
+			}
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name  string
+		files []int
+		want  int
+	}{
+		{"small files fill one segment", []int{3, 3, 3, 3, 3}, 12},
+		{"a file is finished within a second segment", []int{8, 7, 5}, 15},
+		{"one large file is cut", []int{100}, 20},
+		{"what is left", []int{4}, 4},
+	} {
+		if got := repackBatch(extents(tc.files...), target); got != tc.want {
+			t.Errorf("%s: %d extents, want %d", tc.name, got, tc.want)
+		}
+	}
+}

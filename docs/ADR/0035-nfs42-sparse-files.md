@@ -29,10 +29,19 @@ The tests ran the server out of memory: 9.3 GB on the first run, where `--cache-
 
 - A block shorter than a whole one is now copied into memory of its length, and the buffer goes back into a pool for the next fetch.
 - Fetching a 4 KiB object (`BenchmarkFetchShort`, memory store): 200 to 295 µs and 1.06 MB allocated before the pool, 10.7 µs and 14 KB with it.
-- With the fix the same run stayed below 2.0 GB; see below.
+- With the copy alone, before the pool, the same run stayed below 2.0 GB; the rest is below.
 - This is not from this change: every server that read many small segments was affected. Earlier measurements of memory (`docs/sizing.md`) were made with workloads of larger segments and are not repeated here.
 
 The profiles came from an endpoint added for the purpose, which stays: `--admin-pprof` puts the profiles of the Go runtime on the admin endpoint.
+
+## The garbage collection held a whole file while merging
+
+With the cache fixed, xfstests generic/133 (processes that read and write one file at the same time, 26 minutes) still took the server to 1.72 GB and 1.48 GB for a moment, ten minutes apart: at the runs of the garbage collection. Merging small segments moved one segment's worth of extents at a time, but never cut inside a file, so the pieces of one fragmented file were all read into memory before they were written, up to the 1 GiB a run may copy. The profile had 208 MB there at the moment it was taken.
+
+- A batch now ends after two segments' worth at the latest, also inside a file. The file is then pointed to its copies in more than one commit; each commit checks its own extents, as before.
+- The same test afterwards: 1.0 GB and 1.1 GB at the runs of the garbage collection, 0.6 to 0.7 GB between them, and once 1.49 GB five minutes after the start, outside a run. The profile of that moment has 650 MB in use, all of it accounted for: 297 MB in the block cache, 141 MB of buffered writes, 205 MB in segments being put together for upload. The rest of the process was heap that the Go runtime had freed and not yet given back (1.04 GB idle of 1.66 GB): by default it lets the heap grow to twice what is in use.
+- So the server takes more than `--buffer-limit` plus `--cache-memory`: a segment on its way up is in memory twice (a known issue), and the runtime adds its share. `GOMEMLIMIT` bounds the latter; a default for it was not tried.
+- Half of everything the server allocated during that test (38.8 of 75.5 GB) was Litestream listing the directory of its local files to update a metric, at every sync of the metadata. It does not stay in memory, but it is work for the garbage collector of Go. Not looked into further.
 
 ## Measured
 
@@ -61,5 +70,5 @@ xfstests, 22 tests chosen for holes, `SEEK` and preallocation, with `vers=4.2`:
 
 - Whether the Linux client used `READ_PLUS`. It depends on how the kernel was built (`CONFIG_NFS_V4_2_READ_PLUS`); the operation is covered by the Go tests only.
 - Clients other than Linux 6.8 with 4.2. The `long test` workflow runs the Linux clients and xfstests with both versions from now on. FreeBSD and macOS mount with 4.1 as before.
-- The memory of the server under xfstests generic/133 (concurrent reads and writes of one file) reached 2.0 GB, with 256 MiB each for the cache and the write buffer. What holds the rest was not looked at.
+- A limit for the memory of the Go runtime (`GOMEMLIMIT`), and what it costs in CPU time.
 - Performance. No benchmark was run; the benchmarks of `docs/bench-results.md` are from before the change of the block cache.

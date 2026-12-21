@@ -641,13 +641,7 @@ func (fs *FS) merge(ctx context.Context, opts GCOptions, small []*gcSegment, sta
 		return err
 	}
 	for len(extents) > 0 {
-		// One segment's worth at a time, cut between files.
-		var size int64
-		n := 0
-		for n < len(extents) && (size < fs.opts.SegmentTargetSize || extents[n].ino == extents[n-1].ino) {
-			size += int64(extents[n].ext.Length)
-			n++
-		}
+		n := repackBatch(extents, fs.opts.SegmentTargetSize)
 		moved, skipped, err := fs.repackExtents(ctx, extents[:n])
 		stats.MergedBytes += moved
 		stats.SkippedBytes += skipped
@@ -658,6 +652,21 @@ func (fs *FS) merge(ctx context.Context, opts GCOptions, small []*gcSegment, sta
 	}
 	stats.MergedSegments += len(chosen)
 	return nil
+}
+
+// repackBatch returns how many of the extents, which are in the order of
+// their files, move together: one segment's worth, cut between files where
+// that does not take more than a second one. A batch is in memory as a
+// whole, so a file of many small pieces must not make it as long as the
+// file.
+func repackBatch(extents []repackExtent, target int64) int {
+	var size int64
+	n := 0
+	for n < len(extents) && (size < target || size < 2*target && extents[n].ino == extents[n-1].ino) {
+		size += int64(extents[n].ext.Length)
+		n++
+	}
+	return n
 }
 
 // repackReaders is how many extents are read at a time for a move, and

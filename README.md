@@ -170,7 +170,9 @@ $ curl -X POST http://127.0.0.1:9090/promote    # or: kill -USR1 <pid>
 | `--inline-limit` | `1MiB` | How much data of one file may gather with the metadata before it is moved to a segment in the background. `0` never moves it |
 | `--read-ahead` | `32MiB` | How far ahead of a sequential read data is fetched from S3. `0` disables it |
 
-Sizes take the units `KiB`, `MiB`, `GiB` and `TiB`.
+Sizes take the units `KiB`, `MiB`, `GiB`, `TiB` and `PiB`.
+
+The process takes more memory than `--buffer-limit` and `--cache-memory` together: data on its way to S3 is in memory a second time, and the Go runtime lets its heap grow to twice what is in use. With the defaults, expect 0.6 to 0.7 GB under load and more for moments. `GOMEMLIMIT` in the environment (`GOMEMLIMIT=1GiB`) makes the runtime free memory earlier. To see where the memory of a server goes, see `--admin-pprof` under [Monitoring](#monitoring).
 
 #### The size of the metadata
 
