@@ -50,7 +50,11 @@ func (fs *FS) Release(ctx context.Context, ino uint64) error {
 		return nil
 	}
 
-	defer fs.lock(ino)()
+	unlock, err := fs.lockWithNamedAttrs(ctx, ino)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if fs.held(ino) {
 		// Opened again meanwhile.
 		return nil
@@ -99,7 +103,11 @@ func (fs *FS) ReclaimOrphans(ctx context.Context) error {
 }
 
 func (fs *FS) reclaimOrphan(ctx context.Context, ino uint64) error {
-	defer fs.lock(ino)()
+	unlock, err := fs.lockWithNamedAttrs(ctx, ino)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if fs.held(ino) {
 		return nil
 	}

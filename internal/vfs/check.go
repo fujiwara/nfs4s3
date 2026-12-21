@@ -52,6 +52,7 @@ type CheckReport struct {
 	MaxExtents    uint64 // of one file
 	MaxExtentsIno uint64
 	Xattrs        uint64 // extended attributes
+	NamedAttrs    uint64 // named attributes, which are not counted as files
 
 	Segments     uint64 // known to the metadata
 	SegmentBytes uint64 // data bytes in them
@@ -79,8 +80,8 @@ func (r *CheckReport) String() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d directories, %d files, %d other inodes, %d unlinked files waiting to be deleted\n",
 		r.Directories, r.Files, r.Others, r.Unlinked)
-	fmt.Fprintf(&b, "%d extents, %d bytes inline, at most %d extents in a file (inode %d), %d extended attributes\n",
-		r.Extents, r.InlineBytes, r.MaxExtents, r.MaxExtentsIno, r.Xattrs)
+	fmt.Fprintf(&b, "%d extents, %d bytes inline, at most %d extents in a file (inode %d), %d extended attributes, %d named attributes\n",
+		r.Extents, r.InlineBytes, r.MaxExtents, r.MaxExtentsIno, r.Xattrs, r.NamedAttrs)
 	fmt.Fprintf(&b, "%d segments with %d bytes, %d of them referenced, %d unaccounted; %d segments are dead\n",
 		r.Segments, r.SegmentBytes, r.LiveBytes, r.UnaccountedBytes, r.DeadSegments)
 	fmt.Fprintf(&b, "%d objects with %d bytes are unknown to the metadata\n", r.StrayObjects, r.StrayBytes)
@@ -139,6 +140,9 @@ type checkInode struct {
 	// xattrs is how many extended attributes the inode says it has, and
 	// xattrKeys how many there are.
 	xattrs, xattrKeys uint32
+	// role and attrDir are those of the inode: see Role.
+	role    Role
+	attrDir uint64
 }
 
 // segmentUse is what the check learns about a segment.
@@ -236,7 +240,7 @@ func (c *checker) checkXattrs(inodes map[uint64]*checkInode) error {
 		switch {
 		case n == nil:
 			return c.problemf("extended attribute %q of inode %d, which does not exist", name, ino)
-		case n.typ != TypeRegular && n.typ != TypeDirectory:
+		case n.typ != TypeRegular && n.typ != TypeDirectory || n.role != RolePlain:
 			return c.problemf("extended attribute %q of inode %d, which is neither a file nor a directory", name, ino)
 		case len(name) > MaxXattrName || len(kv.Value) < 1 || kv.Value[0] != xattrVersion || len(kv.Value) > 1+MaxXattrValue:
 			return c.problemf("extended attribute %q of inode %d cannot be decoded", name, ino)
@@ -269,9 +273,12 @@ func (c *checker) checkInodes() (map[uint64]*checkInode, error) {
 		if err != nil {
 			return c.problemf("inode %d cannot be decoded", ino)
 		}
-		inodes[ino] = &checkInode{typ: n.Type, nlink: n.Nlink, size: n.Size, parent: n.Parent, used: n.Used, xattrs: n.Xattrs}
+		inodes[ino] = &checkInode{typ: n.Type, nlink: n.Nlink, size: n.Size, parent: n.Parent, used: n.Used, xattrs: n.Xattrs, role: n.Role, attrDir: n.AttrDir}
 		maxIno = max(maxIno, ino)
 		switch {
+		case n.Role == RoleAttrDir:
+		case n.Role == RoleNamedAttr:
+			c.report.NamedAttrs++
 		case n.Type == TypeDirectory:
 			c.report.Directories++
 		case n.Type == TypeRegular:
@@ -330,6 +337,12 @@ func (c *checker) checkDirents(inodes map[uint64]*checkInode) error {
 			err = c.problemf("entry %q in inode %d says type %d, but inode %d has type %d", name, parent, d.Type, d.Ino, child.typ)
 		case child.typ == TypeDirectory && child.parent != parent:
 			err = c.problemf("directory %q (inode %d) is in inode %d, but says its parent is %d", name, d.Ino, parent, child.parent)
+		case dir.role == RolePlain && child.role != RolePlain:
+			err = c.problemf("entry %q in inode %d names inode %d, which belongs to named attributes", name, parent, d.Ino)
+		case dir.role == RoleAttrDir && child.role != RoleNamedAttr:
+			err = c.problemf("entry %q in the attribute directory %d names inode %d, which is not a named attribute", name, parent, d.Ino)
+		case dir.role == RoleAttrDir && child.parent != dir.parent:
+			err = c.problemf("named attribute %q (inode %d) of inode %d says it belongs to inode %d", name, d.Ino, dir.parent, child.parent)
 		}
 		if err != nil {
 			return err
@@ -366,8 +379,38 @@ func (c *checker) checkOrphans(inodes map[uint64]*checkInode) (map[uint64]bool, 
 
 func (c *checker) checkLinks(inodes map[uint64]*checkInode, orphans map[uint64]bool) error {
 	for ino, n := range inodes {
+		if n.attrDir != 0 {
+			if d := inodes[n.attrDir]; d == nil || d.role != RoleAttrDir || d.parent != ino {
+				if err := c.problemf("inode %d names inode %d as its attribute directory, which is not that", ino, n.attrDir); err != nil {
+					return err
+				}
+			}
+		}
 		want := n.names
-		if n.typ == TypeDirectory {
+		if n.role == RoleAttrDir {
+			// It has no name: the inode it belongs to names it.
+			owner := inodes[n.parent]
+			switch {
+			case owner == nil || owner.attrDir != ino || owner.role != RolePlain:
+				err := c.problemf("attribute directory %d belongs to inode %d, which does not name it", ino, n.parent)
+				if err != nil {
+					return err
+				}
+				continue
+			case n.names != 0 || n.subdirs != 0:
+				if err := c.problemf("attribute directory %d has %d names and %d directories in it", ino, n.names, n.subdirs); err != nil {
+					return err
+				}
+				continue
+			}
+			want = 2
+		} else if n.role == RoleNamedAttr && n.names != 1 {
+			// It is deleted with its name, also while it is open.
+			if err := c.problemf("named attribute %d has %d names", ino, n.names); err != nil {
+				return err
+			}
+			continue
+		} else if n.typ == TypeDirectory {
 			want = 2 + n.subdirs
 			if ino != RootIno && n.names != 1 {
 				if err := c.problemf("directory inode %d has %d names", ino, n.names); err != nil {
@@ -397,7 +440,7 @@ func (c *checker) checkLinks(inodes map[uint64]*checkInode, orphans map[uint64]b
 	state := make(map[uint64]bool) // true: reaches the root
 	state[RootIno] = true
 	for ino, n := range inodes {
-		if n.typ != TypeDirectory {
+		if n.typ != TypeDirectory || n.role == RoleAttrDir {
 			continue
 		}
 		var path []uint64

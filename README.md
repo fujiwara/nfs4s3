@@ -20,7 +20,7 @@ Work in progress. The server can be mounted, clients keep their open files and l
 | `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles, the consistency check, and the garbage collection |
 | `internal/xdr` | XDR encoder and decoder |
 | `internal/rpc` | ONC RPC server over TCP with AUTH_SYS |
-| `internal/nfs4` | NFSv4.1 server, with the operations of NFSv4.2 for sparse files, copies and extended attributes: COMPOUND, sessions with a reply cache, attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
+| `internal/nfs4` | NFSv4.1 server, with the operations of NFSv4.2 for sparse files, copies and extended attributes: COMPOUND, sessions with a reply cache, attributes, named attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
 
 What the system is and how its parts fit is in [docs/design.md](docs/design.md); why each thing was decided, and what was measured, in the ADRs of [docs/ADR/](docs/ADR/).
 
@@ -39,6 +39,12 @@ Mount it from Linux with NFS version 4.1 or 4.2. With 4.2 the client can make an
 
 ```console
 # mount -t nfs4 -o vers=4.2 server:/ /mnt
+```
+
+From macOS, mount with `namedattr`. macOS sets extended attributes on the files it creates, and without that option its client keeps them in a file `._name` next to each file; with it they are named attributes on the server. FreeBSD reaches them with `runat`.
+
+```console
+$ sudo mount -t nfs -o vers=4.1,namedattr server:/ /mnt
 ```
 
 Clients keep their open files and locks across a restart of the server: after a start, the server waits for the clients it knew to reclaim them, for up to the lease time (`--lease-time`, default 90s), and does not grant new opens and locks meanwhile. A client that is silent for longer than the lease time loses its state.

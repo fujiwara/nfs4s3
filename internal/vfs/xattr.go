@@ -52,7 +52,8 @@ func (fs *FS) xattrInode(ctx context.Context, cred Cred, ino uint64, mask uint32
 	}
 	// As Linux has it for attributes of users: on other kinds of files
 	// the mode says nothing about who may change the file.
-	if n.Type != TypeRegular && n.Type != TypeDirectory {
+	// A named attribute has none of its own.
+	if n.Type != TypeRegular && n.Type != TypeDirectory || n.Role != RolePlain {
 		return nil, ErrPerm
 	}
 	if err := checkAccess(cred, n, mask); err != nil {

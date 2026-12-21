@@ -2,7 +2,26 @@ package vfs
 
 // permits reports which of the access bits in mask the credentials have on
 // an inode, going by its owner, group and mode.
+//
+// A directory of named attributes and what is in it have no say of their
+// own: whoever may read the file they belong to may look them up, list and
+// read them, and whoever may write it, or owns it, may change them. So the
+// attributes follow a change of the mode or of the owner of the file.
 func permits(cred Cred, n *inode, mask uint32) uint32 {
+	if file := n.governs; file != nil {
+		got := permits(cred, file, AccessRead|AccessWrite)
+		if cred.UID == file.UID {
+			got = AccessRead | AccessWrite
+		}
+		var granted uint32
+		if got&AccessRead != 0 {
+			granted |= mask & (AccessRead | AccessExecute)
+		}
+		if got&AccessWrite != 0 {
+			granted |= mask & AccessWrite
+		}
+		return granted
+	}
 	if cred.isRoot() {
 		granted := mask
 		// Even root may only execute a file that somebody may execute.
