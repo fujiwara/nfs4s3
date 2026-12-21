@@ -474,7 +474,7 @@ func (fs *FS) deleteInode(ctx context.Context, b *metastore.Batch, n *inode) err
 	if n.Type == TypeRegular {
 		// Writes still buffered for the file are discarded by their
 		// flush, which finds the inode gone.
-		return fs.removeExtents(ctx, b, n.Ino, 0)
+		return fs.removeExtents(ctx, b, n, 0)
 	}
 	return nil
 }
@@ -719,7 +719,7 @@ func (fs *FS) SetAttr(ctx context.Context, cred Cred, ino uint64, sa SetAttr) (A
 		// data from before the truncation over the file after it.
 		fs.truncations.Add(1)
 		if *sa.Size < n.Size {
-			if err := fs.removeExtents(ctx, &b, ino, *sa.Size); err != nil {
+			if err := fs.removeExtents(ctx, &b, n, *sa.Size); err != nil {
 				return Attr{}, err
 			}
 		}
@@ -839,19 +839,30 @@ func (fs *FS) ReadDir(ctx context.Context, cred Cred, dir uint64, cookie uint64,
 }
 
 // removeExtents adds to the batch the removal of everything a file holds
-// from offset on, and the accounting of the segment bytes that frees.
-func (fs *FS) removeExtents(ctx context.Context, b *metastore.Batch, ino, offset uint64) error {
-	old, err := fs.extentsFrom(ctx, ino, offset, MaxFileSize)
+// from offset on, and the accounting of the segment bytes that frees. The
+// caller puts the inode, if it stays.
+func (fs *FS) removeExtents(ctx context.Context, b *metastore.Batch, n *inode, offset uint64) error {
+	old, err := fs.extentsFrom(ctx, n.Ino, offset, MaxFileSize)
 	if err != nil {
 		return err
 	}
-	fs.replaceExtents(b, ino, old, cutExtents(old, []byteRange{{offset, MaxFileSize}}))
+	n.addUsed(fs.replaceExtents(b, n.Ino, old, cutExtents(old, []byteRange{{offset, MaxFileSize}})))
 	return nil
 }
 
 // replaceExtents adds to the batch the replacement of the extents old by the
-// extents kept, which are what is left of them, plus new ones.
-func (fs *FS) replaceExtents(b *metastore.Batch, ino uint64, old, kept []*extent, added ...*extent) {
+// extents kept, which are what is left of them, plus new ones. It returns
+// by how many bytes that changes what the file holds, for its inode.
+func (fs *FS) replaceExtents(b *metastore.Batch, ino uint64, old, kept []*extent, added ...*extent) (used int64) {
+	for _, e := range old {
+		used -= int64(e.Length)
+	}
+	for _, e := range kept {
+		used += int64(e.Length)
+	}
+	for _, e := range added {
+		used += int64(e.Length)
+	}
 	// An extent that is kept whole is left as it is in the store: kept
 	// then holds the extent of old itself.
 	whole := make(map[*extent]struct{})
@@ -887,6 +898,7 @@ func (fs *FS) replaceExtents(b *metastore.Batch, ino uint64, old, kept []*extent
 			b.Put(segmentFreeKey(id, freeID), encodeSegmentFree(freed))
 		}
 	}
+	return used
 }
 
 // extentScanPage is the first page of a scan for the extents of a range: a

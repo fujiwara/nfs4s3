@@ -19,7 +19,7 @@ packages nfs git build acl attr autoconf automake pkg-config bc dbench dump e2fs
     libacl1-dev libaio-dev libcap-dev libgdbm-dev libtool-bin liburing-dev libuuid1 \
     psmisc python3 quota sed uuid-dev uuid-runtime xfsprogs xfslibs-dev sqlite3 libattr1-dev
 
-git clone -q https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git /root/xfstests
+clone https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git /root/xfstests
 cd /root/xfstests
 # v2026.12.07
 git checkout -q 51346b3cce8c5a8b60b1ad890fa8773b558d0369
@@ -38,7 +38,7 @@ useradd --badname 123456-fsgqa
 # would use one superblock for the two mounts, so that a test that remounts
 # one of them read-only (generic/306) does that to the other as well:
 # nosharecache gives each mount its own.
-opts="vers=4.1,port=$NFS_PORT,hard,timeo=600,nosharecache"
+opts="vers=$NFS_VERS,port=$NFS_PORT,hard,timeo=600,nosharecache"
 mkdir -p /mnt/nfs /mnt/test /mnt/scratch
 mount -t nfs4 -o "$opts" 10.0.2.2:/ /mnt/nfs
 mkdir /mnt/nfs/test /mnt/nfs/scratch

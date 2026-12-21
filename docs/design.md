@@ -16,7 +16,7 @@ nfs4s3 is an NFSv4.1 server, written in Go, that runs as a single process and ke
 
 ### Scope
 
-- NFSv4.1 only. Linux clients mount with `vers=4.1`.
+- NFSv4.1, and of NFSv4.2 the operations for sparse files ([ADR 0035](ADR/0035-nfs42-sparse-files.md)). A Linux client that names no version mounts with 4.2.
 - Reads, writes and POSIX semantics with mode bits.
 - Share reservations and byte-range locks.
 - One file system per process. Several file systems are several processes, each with its own key prefix.
@@ -146,6 +146,7 @@ Keys are binary: one byte for the kind, then big-endian integers, so that the by
 ### Extents
 
 - An extent maps a range of a file to a record of a segment, or to a part of one: an overwrite or a truncation cuts extents and rewrites no data. An extent is at most 4 MiB long, so the extents of a range are found with one scan.
+- A range without an extent is a hole and reads as zeros. A file that is made longer gets one, and `DEALLOCATE` makes one by cutting the extents of its range, as a truncation does at the end of a file. `SEEK` finds data and holes by the extents and the buffered writes, so a range that was written with zeros is data. `ALLOCATE` only makes a file longer: there is no space to reserve. A hole shorter than 4 KiB is sent as zeros by `READ_PLUS`.
 - A read of a whole record verifies its checksum. A read of a part of a record does not.
 - A write up to `--inline-threshold` (4 KiB) is stored in the extent itself, in the metadata. It saves a writer that waits for S3 one of two uploads. Once a file has gathered `--inline-limit` (1 MiB) of inline data, the data is moved to a segment in the background ([ADR 0026](ADR/0026-read-path-and-flush-cost.md)).
 - Bytes that a commit frees in a segment are recorded as a key of their own, not as a counter, because operations on different files free bytes of one segment at the same time. The garbage collection does not decide by these records.
@@ -229,7 +230,7 @@ The write verifier is random at every start. A client that sees it change sends 
 3. Data in segments is read through the block cache.
 
 - A read that finds a segment missing reads the extents again and starts over, twice at most: the garbage collection may have moved the data. Data that is really gone fails the read with an I/O error ([ADR 0011](ADR/0011-garbage-collection.md)).
-- **Block cache.** Segments are cached in blocks of 1 MiB, in memory (`--cache-memory`, 256 MiB) and, for what falls out of memory, on the local disk (`--cache-disk`, 1 GiB). Segments never change, so nothing is invalidated. The disk tier is emptied at every start and checks what it reads ([ADR 0007](ADR/0007-m5-data-path.md)).
+- **Block cache.** Segments are cached in blocks of 1 MiB, in memory (`--cache-memory`, 256 MiB) and, for what falls out of memory, on the local disk (`--cache-disk`, 1 GiB). A block that is shorter than 1 MiB, the last of a segment or a small segment, takes its own length of the memory. Segments never change, so nothing is invalidated. The disk tier is emptied at every start and checks what it reads ([ADR 0007](ADR/0007-m5-data-path.md)).
 - **Read-ahead.** The server follows the furthest read of a file. A read near it counts as sequential, and the next window (`--read-ahead`, 32 MiB) is fetched in the background, several blocks per request. Read-ahead is a hint: its errors are left to the read that needs the data ([ADR 0026](ADR/0026-read-path-and-flush-cost.md)).
 
 ### Backpressure and failures
@@ -266,7 +267,7 @@ The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](
 
 ### COMPOUND and sessions
 
-- Minor versions other than 1 get `NFS4ERR_MINOR_VERS_MISMATCH`. An operation that is not implemented ends the request with `NFS4ERR_NOTSUPP`.
+- Minor versions 1 and 2 are accepted; others get `NFS4ERR_MINOR_VERS_MISMATCH`. An operation that is not implemented ends the request with `NFS4ERR_NOTSUPP`, and an operation of 4.2 in a request of 4.1 with `NFS4ERR_OP_ILLEGAL`. Nothing else depends on the minor version: a client and a session are the same in both.
 - `SEQUENCE` comes first, except for the operations that set up clients and sessions.
 - A session has 64 slots. A slot keeps its last reply, and a retransmission gets it back without anything being run. The negotiated sizes of requests and replies are enforced.
 - No state protection (`SP4_NONE`). The backchannel is accepted and never used.
@@ -282,6 +283,7 @@ The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](
 | File handles and lookup | `PUTROOTFH`, `PUTFH`, `GETFH`, `SAVEFH`, `RESTOREFH`, `LOOKUP`, `LOOKUPP`, `GETATTR`, `ACCESS`, `SECINFO`, `SECINFO_NO_NAME`, `VERIFY`, `NVERIFY` |
 | Namespace | `CREATE`, `REMOVE`, `RENAME`, `LINK`, `READDIR`, `READLINK`, `SETATTR` |
 | Files | `OPEN`, `OPEN_DOWNGRADE`, `CLOSE`, `READ`, `WRITE`, `COMMIT` |
+| Sparse files (4.2) | `SEEK`, `DEALLOCATE`, `ALLOCATE`, `READ_PLUS` |
 | State | `TEST_STATEID`, `FREE_STATEID` |
 | Locks | `LOCK`, `LOCKT`, `LOCKU` |
 
@@ -292,7 +294,8 @@ The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](
 - `owner` and `owner_group` are numeric strings in both directions.
 - Settable: size, mode, owner, group, access time and modification time. The bits of the file type in a mode, which the client of macOS sends, are dropped ([ADR 0034](ADR/0034-permissions-found-by-xfstests.md)).
 - Operations that change a directory return its change attribute before and after, atomically, so that a client keeps its cache of the directory across its own changes.
-- The space and the number of files that are reported as free are fixed values. S3 has no limit.
+- The space the file system reports in all is an option (`--capacity`, 1 PiB): S3 has no limit, and a compatible store does not tell its own. What is reported as used is the data in the segments as the last run of the garbage collection found it. Neither limits what is written. `ALLOCATE` that would make a file grow by more than is reported as free fails with `NFS4ERR_NOSPC`. The number of files is a fixed value.
+- The space a file uses is the bytes its extents hold, so holes take none. The inode keeps the number, and every change of the extents changes it in the same commit. Writes that are still buffered are added, which can count bytes twice until they are stored; never more than the size.
 
 ### A request that is sent again after a restart
 
@@ -459,6 +462,7 @@ Every setting is a flag with an environment variable. There is no configuration 
 | `--commit-pipeline`, `--group-commit-window` | 1, 0 | Latency of commits against requests to S3 |
 | `--segment-size` | 32 MiB | Size at which a segment is closed |
 | `--inline-threshold`, `--inline-limit` | 4 KiB, 1 MiB | What is stored with the metadata, and for how long |
+| `--capacity` | 1 PiB | The space reported to clients |
 | `--buffer-limit`, `--cache-memory`, `--cache-disk` | 256 MiB, 256 MiB, 1 GiB | Memory and disk for data |
 | `--gc-interval`, `--gc-grace`, `--gc-stray-age` | 10 min, 1 h, 24 h | The garbage collection |
 | `--standby` | off | Follow and wait instead of serving |
@@ -479,7 +483,7 @@ The inline threshold decides the size of the metadata database, and with it the 
 ### Monitoring
 
 - **Health.** With `--admin-listen`, the server answers `GET /healthz`. Healthy means that changes can be persisted: it reports failure when a commit has been waiting for S3 for longer than `--health-stall` (30 s). A failing check makes the server do nothing; what to do is for whoever watches ([ADR 0012](ADR/0012-metrics-and-health.md)).
-- **Admin endpoint.** The same endpoint takes `POST /gc`, which runs the garbage collection now, and `POST /promote`, which tells a standby to take over. It has no authentication and is off by default.
+- **Admin endpoint.** The same endpoint takes `POST /gc`, which runs the garbage collection now, and `POST /promote`, which tells a standby to take over. It has no authentication and is off by default. On request it also gives the profiles of the Go runtime.
 - **Metrics** are sent with OpenTelemetry, OTLP over HTTP, when the environment names a collector, and not measured otherwise ([ADR 0014](ADR/0014-opentelemetry-metrics.md)). They cover the NFS operations with their latency and status, the state held for clients, the requests to S3 as the server makes them and as S3 bills them, the commits of the metadata, the write buffer, the cache, the garbage collection and what it saw of the segments, and the standby. The list is in the [README](../README.md).
 - **Logs** are structured and go to the standard error output.
 

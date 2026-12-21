@@ -109,6 +109,24 @@ func newAdminCLI(t *testing.T, fsID string) CLI {
 	return cli
 }
 
+// TestAdminProfiles: the profiles are there only when asked for.
+func TestAdminProfiles(t *testing.T) {
+	for _, profiling := range []bool{false, true} {
+		a := &admin{profiling: profiling}
+		for _, path := range []string{"/debug/pprof/", "/debug/pprof/heap?debug=1", "/debug/pprof/cmdline"} {
+			rec := httptest.NewRecorder()
+			a.handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+			want := http.StatusNotFound
+			if profiling {
+				want = http.StatusOK
+			}
+			if rec.Code != want {
+				t.Errorf("profiling %v: GET %s = %d, want %d", profiling, path, rec.Code, want)
+			}
+		}
+	}
+}
+
 // TestAdmin checks the HTTP endpoint of a running server, and the metrics
 // that are read from its parts.
 func TestAdmin(t *testing.T) {

@@ -42,3 +42,18 @@ install_retry() {
     echo "could not install the packages" >&2
     return 1
 }
+
+# clone URL DIR clones a repository of a test suite, and tries again when
+# the server it comes from fails for a moment.
+clone() {
+    local try
+    for try in 1 2 3 4 5; do
+        if git clone -q "$1" "$2"; then
+            return 0
+        fi
+        rm -rf "$2"
+        sleep 20
+    done
+    echo "could not clone $1" >&2
+    return 1
+}

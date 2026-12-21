@@ -70,6 +70,10 @@ type Options struct {
 	// system in the bucket and is recorded in every segment.
 	FSID string
 
+	// Capacity is the space the file system reports in all. Default
+	// 1 PiB.
+	Capacity uint64
+
 	// InlineThreshold is the size up to which written data is stored in
 	// the metadata store instead of a segment. Default 4 KiB.
 	InlineThreshold int
@@ -139,6 +143,9 @@ type Options struct {
 func (o *Options) setDefaults() error {
 	if o.FSID == "" {
 		return errors.New("vfs: file system ID is required")
+	}
+	if o.Capacity == 0 {
+		o.Capacity = 1 << 50
 	}
 	if o.InlineThreshold == 0 {
 		o.InlineThreshold = 4 << 10
@@ -665,12 +672,19 @@ type StatFS struct {
 	FilesFree  uint64
 }
 
-// StatFS returns the capacity of the file system. The object store has no
-// limit, so the values are fixed.
+// StatFS returns the capacity of the file system. The object store tells
+// no limit, so the space in all is what the options say, and what is used
+// of it is the data in the segments as the last run of the garbage
+// collection found it: nothing before the first.
 func (fs *FS) StatFS(ctx context.Context) (StatFS, error) {
-	const (
-		bytes = 1 << 50 // 1 PiB
-		files = 1 << 32
-	)
-	return StatFS{BytesTotal: bytes, BytesFree: bytes, FilesTotal: files, FilesFree: files}, nil
+	const files = 1 << 32
+	return StatFS{BytesTotal: fs.opts.Capacity, BytesFree: fs.bytesFree(), FilesTotal: files, FilesFree: files}, nil
+}
+
+func (fs *FS) bytesFree() uint64 {
+	free := fs.opts.Capacity
+	if last, ok := fs.LastGC(); ok {
+		free -= min(free, last.SegmentBytes)
+	}
+	return free
 }

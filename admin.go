@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"sync"
 	"time"
 
@@ -21,6 +22,8 @@ type admin struct {
 	// stall is how long a commit may be pending before the server calls
 	// itself unhealthy.
 	stall time.Duration
+	// profiling adds the profiles of the Go runtime below /debug/pprof/.
+	profiling bool
 
 	mu sync.Mutex
 	// pending returns when the metadata commit in progress began, or
@@ -52,6 +55,13 @@ func (a *admin) handler() http.Handler {
 	mux.HandleFunc("GET /healthz", a.healthz)
 	mux.HandleFunc("POST /gc", a.runGC)
 	mux.HandleFunc("POST /promote", a.runPromote)
+	if a.profiling {
+		mux.HandleFunc("/debug/pprof/", pprof.Index)
+		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+	}
 	return mux
 }
 

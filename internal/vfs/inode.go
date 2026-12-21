@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	inodeVersion  = 1
+	inodeVersion  = 2
 	direntVersion = 1
 )
 
@@ -28,7 +28,10 @@ type inode struct {
 	Ctime      int64
 	Change     uint64
 	Parent     uint64 // of a directory
-	Target     string // of a symbolic link
+	// Used is the number of bytes of a regular file that extents hold:
+	// its size less its holes.
+	Used   uint64
+	Target string // of a symbolic link
 	// Verifier is what the client sent with the exclusive create that
 	// made the file, or nil. It is how a repeated request is told from
 	// one that finds a file in its way, also after a restart.
@@ -38,7 +41,7 @@ type inode struct {
 // VerifierSize is the size of the verifier of an exclusive create.
 const VerifierSize = 8
 
-const inodeFixedSize = 1 + 1 + 4*5 + 8*7
+const inodeFixedSize = 1 + 1 + 4*5 + 8*8
 
 func (n *inode) encode() []byte {
 	b := make([]byte, 0, inodeFixedSize+4+len(n.Target))
@@ -55,6 +58,7 @@ func (n *inode) encode() []byte {
 	b = binary.BigEndian.AppendUint64(b, uint64(n.Ctime))
 	b = binary.BigEndian.AppendUint64(b, n.Change)
 	b = binary.BigEndian.AppendUint64(b, n.Parent)
+	b = binary.BigEndian.AppendUint64(b, n.Used)
 	b = binary.BigEndian.AppendUint32(b, uint32(len(n.Target)))
 	b = append(b, n.Target...)
 	// Optional, at the end.
@@ -81,8 +85,9 @@ func decodeInode(ino uint64, b []byte) (*inode, error) {
 		Ctime:      int64(binary.BigEndian.Uint64(b[54:])),
 		Change:     binary.BigEndian.Uint64(b[62:]),
 		Parent:     binary.BigEndian.Uint64(b[70:]),
+		Used:       binary.BigEndian.Uint64(b[78:]),
 	}
-	targetLen := int(binary.BigEndian.Uint32(b[78:]))
+	targetLen := int(binary.BigEndian.Uint32(b[86:]))
 	end := inodeFixedSize + 4 + targetLen
 	if !n.Type.valid() || targetLen < 0 || len(b) != end && len(b) != end+VerifierSize {
 		return nil, fmt.Errorf("%w: inode %d", ErrCorrupt, ino)
@@ -94,8 +99,18 @@ func decodeInode(ino uint64, b []byte) (*inode, error) {
 	return n, nil
 }
 
+// addUsed changes what the file holds by the change of its extents.
+func (n *inode) addUsed(delta int64) {
+	n.Used = uint64(int64(n.Used) + delta)
+}
+
 func (n *inode) attr() Attr {
+	used := n.Size
+	if n.Type == TypeRegular {
+		used = n.Used
+	}
 	return Attr{
+		Used:       used,
 		Ino:        n.Ino,
 		Type:       n.Type,
 		Mode:       n.Mode,

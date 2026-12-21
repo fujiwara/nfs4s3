@@ -16,6 +16,7 @@ var (
 	ErrNameTooLong = errors.New("vfs: file name too long")        // ENAMETOOLONG
 	ErrTooManyLink = errors.New("vfs: too many links")            // EMLINK
 	ErrFileTooBig  = errors.New("vfs: file too large")            // EFBIG
+	ErrNoSpace     = errors.New("vfs: no space left")             // ENOSPC
 	ErrStale       = errors.New("vfs: stale file handle")         // ESTALE
 	ErrBadHandle   = errors.New("vfs: malformed file handle")     // EBADHANDLE
 	ErrNotSymlink  = errors.New("vfs: not a symbolic link")       // EINVAL for readlink

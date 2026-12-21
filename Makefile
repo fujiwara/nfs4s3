@@ -15,6 +15,8 @@ bench:
 # Mounts the server from a Linux virtual machine. Needs docker and QEMU with KVM.
 # CLIENT chooses the distribution: ubuntu-24.04 (the default), ubuntu-26.04,
 # alma-9, alma-10 or al2023.
+# NFS_VERS chooses the version of the mount, here and in the tests below
+# that run in this virtual machine: 4.1 (the default) or 4.2.
 test-linux-client:
 	scripts/linux-client-test.sh
 

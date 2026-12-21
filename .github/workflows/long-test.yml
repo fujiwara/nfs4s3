@@ -57,6 +57,36 @@ jobs:
             target: test-linux-client
             client: al2023
             timeout: 30
+          - name: Linux client (Ubuntu 24.04, NFSv4.2)
+            id: ubuntu-24.04-nfs42
+            target: test-linux-client
+            client: ubuntu-24.04
+            vers: "4.2"
+            timeout: 30
+          - name: Linux client (Ubuntu 26.04, NFSv4.2)
+            id: ubuntu-26.04-nfs42
+            target: test-linux-client
+            client: ubuntu-26.04
+            vers: "4.2"
+            timeout: 30
+          - name: Linux client (AlmaLinux 9, NFSv4.2)
+            id: alma-9-nfs42
+            target: test-linux-client
+            client: alma-9
+            vers: "4.2"
+            timeout: 30
+          - name: Linux client (AlmaLinux 10, NFSv4.2)
+            id: alma-10-nfs42
+            target: test-linux-client
+            client: alma-10
+            vers: "4.2"
+            timeout: 30
+          - name: Linux client (Amazon Linux 2023, NFSv4.2)
+            id: al2023-nfs42
+            target: test-linux-client
+            client: al2023
+            vers: "4.2"
+            timeout: 30
           - name: FreeBSD client
             id: freebsd
             target: test-freebsd-client
@@ -77,6 +107,11 @@ jobs:
             id: xfstests
             target: test-xfstests
             timeout: 180
+          - name: xfstests (NFSv4.2)
+            id: xfstests-nfs42
+            target: test-xfstests
+            vers: "4.2"
+            timeout: 240
           - name: soak
             id: soak
             target: test-soak
@@ -87,6 +122,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       CLIENT: ${{ matrix.client || 'ubuntu-24.04' }}
+      NFS_VERS: ${{ matrix.vers || '4.1' }}
       SOAK_SECONDS: ${{ inputs.soak_seconds || 600 }}
       XFSTESTS_ARGS: ${{ inputs.xfstests_args }}
     steps:

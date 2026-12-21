@@ -193,6 +193,9 @@ func (fs *FS) visibleAttr(n *inode) Attr {
 		return attr
 	}
 	attr.Size = max(attr.Size, chunksEnd(b.dirty), chunksEnd(b.flushing))
+	// What is buffered may replace what is stored, so this can count
+	// bytes twice until the flush; never more than the file is long.
+	attr.Used = min(attr.Size, attr.Used+uint64(chunksBytes(b.dirty)+chunksBytes(b.flushing)))
 	attr.Change = max(attr.Change, b.change)
 	if b.wtime > n.Ctime {
 		attr.Ctime = time.Unix(0, b.wtime)
@@ -304,6 +307,12 @@ func checkFileInode(cred Cred, n *inode, mask uint32) error {
 // Read reads up to size bytes of a file from an offset. It returns fewer
 // bytes at the end of the file, and whether the end was reached.
 func (fs *FS) Read(ctx context.Context, cred Cred, ino, offset uint64, size int) ([]byte, bool, error) {
+	return fs.read(ctx, cred, ino, offset, size, nil)
+}
+
+// read is Read. With covered it also says which ranges of the file hold
+// data, in order: the rest of what it returns is holes.
+func (fs *FS) read(ctx context.Context, cred Cred, ino, offset uint64, size int, covered *[]Range) ([]byte, bool, error) {
 	cred = fs.squash(cred)
 	if size < 0 || offset > MaxFileSize {
 		return nil, false, ErrInvalid
@@ -371,6 +380,7 @@ attempts:
 		end := min(end, fileSize)
 		// Ranges that nothing covers are holes and read as zeros.
 		out := make([]byte, end-offset)
+		var ranges []Range
 		for _, e := range extents {
 			if e.Offset >= n.Size {
 				break
@@ -392,14 +402,19 @@ attempts:
 				return nil, false, err
 			}
 			copy(out[from-offset:], data)
+			ranges = append(ranges, Range{from, to})
 		}
 		for _, chunks := range buffered {
 			for _, c := range chunks {
 				from, to := max(c.off, offset), min(c.end(), end)
 				if from < to {
 					copy(out[from-offset:], c.data[from-c.off:to-c.off])
+					ranges = append(ranges, Range{from, to})
 				}
 			}
+		}
+		if covered != nil {
+			*covered = mergeRanges(ranges)
 		}
 		fs.noteRead(ino, offset, end, n.Size)
 		return out, end >= fileSize, nil
@@ -600,7 +615,7 @@ func (fs *FS) commitFlush(ctx, commitCtx context.Context, ino uint64, cuts []byt
 	if err != nil {
 		return false, false, err
 	}
-	fs.replaceExtents(&b, ino, old, cutExtents(old, cuts), added...)
+	n.addUsed(fs.replaceExtents(&b, ino, old, cutExtents(old, cuts), added...))
 	n.Size = max(n.Size, cuts[len(cuts)-1].End)
 	// The times and the change attribute are those of the write, which
 	// clients have already been shown.

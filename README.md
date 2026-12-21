@@ -1,6 +1,6 @@
 # nfs4s3
 
-An NFSv4.1 server that keeps everything in S3: Amazon S3, or a compatible store with conditional writes. A single Go process serves one file system; metadata is a SQLite database replicated to S3, and file data goes to immutable segments in S3. The local disk holds only caches and temporary files, so the machine is disposable.
+An NFSv4.1 server (with the sparse file operations of NFSv4.2) that keeps everything in S3: Amazon S3, or a compatible store with conditional writes. A single Go process serves one file system; metadata is a SQLite database replicated to S3, and file data goes to immutable segments in S3. The local disk holds only caches and temporary files, so the machine is disposable.
 
 The design is described in [docs/design.md](docs/design.md), and the decisions behind it in [docs/ADR/](docs/ADR/). How it compares with EFS, ZeroFS and Mountpoint for Amazon S3 is in [docs/comparison.md](docs/comparison.md).
 
@@ -20,7 +20,7 @@ Work in progress. The server can be mounted, clients keep their open files and l
 | `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles, the consistency check, and the garbage collection |
 | `internal/xdr` | XDR encoder and decoder |
 | `internal/rpc` | ONC RPC server over TCP with AUTH_SYS |
-| `internal/nfs4` | NFSv4.1 server: COMPOUND, sessions with a reply cache, attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
+| `internal/nfs4` | NFSv4.1 server, with the operations of NFSv4.2 for sparse files: COMPOUND, sessions with a reply cache, attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
 
 What the system is and how its parts fit is in [docs/design.md](docs/design.md); why each thing was decided, and what was measured, in the ADRs of [docs/ADR/](docs/ADR/).
 
@@ -35,10 +35,10 @@ $ nfs4s3 --bucket my-bucket --fs-id fs1 serve --listen 0.0.0.0:2049
 
 `init` creates an empty file system under the key prefix `fs1/` of the bucket. `serve` serves it until it gets SIGINT or SIGTERM, and then uploads what clients wrote but did not commit. Every flag can also be set by an environment variable; see `nfs4s3 --help`. `--endpoint` and `--path-style` select an S3 compatible server.
 
-Mount it from Linux with NFS version 4.1:
+Mount it from Linux with NFS version 4.1 or 4.2. With 4.2 the client can make and find holes in files (`fallocate --punch-hole`, `lseek` with `SEEK_HOLE` and `SEEK_DATA`):
 
 ```console
-# mount -t nfs4 -o vers=4.1 server:/ /mnt
+# mount -t nfs4 -o vers=4.2 server:/ /mnt
 ```
 
 Clients keep their open files and locks across a restart of the server: after a start, the server waits for the clients it knew to reclaim them, for up to the lease time (`--lease-time`, default 90s), and does not grant new opens and locks meanwhile. A client that is silent for longer than the lease time loses its state.
@@ -85,6 +85,13 @@ With `--admin-listen 127.0.0.1:9090`, `serve` answers HTTP on that address:
 | `POST /promote` | Tells a [standby](#a-standby) to take over. Answers `202` at once; `/healthz` says `ok` when it serves |
 
 A standby answers `/healthz` with `200` and `standby generation=... restored=... txid=...`.
+
+With `--admin-pprof` the endpoint also has the profiles of the Go runtime below `/debug/pprof/`, to see where the memory or the CPU time of a server goes:
+
+```console
+$ go tool pprof http://127.0.0.1:9090/debug/pprof/heap
+$ go tool pprof http://127.0.0.1:9090/debug/pprof/profile?seconds=30
+```
 
 The endpoint has no authentication. Keep it on an address that only the monitoring can reach.
 
@@ -152,6 +159,7 @@ $ curl -X POST http://127.0.0.1:9090/promote    # or: kill -USR1 <pid>
 | `--async` | `none` | Which changes are acknowledged before they are in S3; see [Acknowledging before S3 has it](#acknowledging-before-s3-has-it) |
 | `--async-interval` | `1s` | With `--async`, how long a change of the namespace may wait for its upload |
 | `--s3-max-connections` | `128` | How many connections to S3 there may be at a time. Requests that find them all in use wait. Lower it for a server that takes fewer; raise it when many clients read at once and the server takes more |
+| `--capacity` | `1PiB` | The size the file system reports to clients (`df`). It limits nothing; set it to what the store behind an S3 compatible server holds |
 | `--buffer-limit` | `256MiB` | Memory for written data that is not uploaded yet. Above half of it uploads start before the flush interval; above all of it clients are told to wait |
 | `--commit-pipeline` | `1` | How many uploads of metadata may be on their way to S3 at a time. With more than one, writers that sync every write no longer wait for the upload that is under way before their own begins; it costs more requests to S3, because fewer changes share an upload |
 | `--group-commit-window` | `0s` | How long to wait for more changes before uploading, so that they share one segment and one upload of metadata. It trades latency for requests to S3. Without it, only changes that arrive while an upload is running share the next one |
@@ -213,7 +221,7 @@ $ make test-tla           # model-check the TLA+ specifications in tla/ (needs J
 
 CI runs `make test` and `make test-tla` on every push. The tests with a client and the soak test run in the `long test` workflow: once a week on `main`, and when started by hand (`gh workflow run "long test"`, with `-f soak_seconds=N` for another duration).
 
-`make test-linux-client` boots an Ubuntu 24.04 cloud image in QEMU, which it downloads into `.cache/` the first time. It needs `docker`, `qemu-system-x86_64` with KVM, `curl` and `python3`, and no root. `CLIENT` chooses another distribution, and with it another kernel: `ubuntu-26.04`, `alma-9`, `alma-10` (AlmaLinux, for the kernels of RHEL) or `al2023` (Amazon Linux 2023). `make test-freebsd-client` does the same from FreeBSD 15, whose NFSv4.1 client was written independently of the one of Linux; it also needs `xz`.
+`make test-linux-client` boots an Ubuntu 24.04 cloud image in QEMU, which it downloads into `.cache/` the first time. It needs `docker`, `qemu-system-x86_64` with KVM, `curl` and `python3`, and no root. `CLIENT` chooses another distribution, and with it another kernel: `ubuntu-26.04`, `alma-9`, `alma-10` (AlmaLinux, for the kernels of RHEL) or `al2023` (Amazon Linux 2023). `NFS_VERS=4.2` mounts with NFSv4.2 instead of 4.1, here and in the other tests that run in this virtual machine, and adds checks of holes in files. `make test-freebsd-client` does the same from FreeBSD 15, whose NFSv4.1 client was written independently of the one of Linux; it also needs `xz`.
 
 `make test-linux-client` also kills and restarts the server while a process in the VM holds a file open and locked, and checks that the client reclaims both. `make test-pjdfstest` runs [pjdfstest](https://github.com/pjd/pjdfstest) in the same VM, `make test-cthon` the Connectathon suite (cthon04: its basic, general, special and lock tests), and `make test-xfstests` the tests of [xfstests](https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git) for NFS in the group `quick`, and `make test-nfstest` the POSIX and lock tests of [NFStest](https://wiki.linux-nfs.org/wiki/index.php/NFStest). pjdfstest, NFStest and xfstests pass when exactly the tests listed at the end of their scripts fail. `make test-macos-client` runs on a Mac, without a virtual machine and without docker: it starts the S3 server and the server there and mounts `127.0.0.1`. `scripts/macos-client-check.sh SERVER` does the checks alone, against a server that is running elsewhere. What macOS does not get through is in the [known issues](docs/known-issues.md).
 

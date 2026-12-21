@@ -14,7 +14,7 @@ uname -r
 . /root/lib.sh
 packages nfs git build autoconf automake perl
 
-git clone -q https://github.com/pjd/pjdfstest /root/pjdfstest
+clone https://github.com/pjd/pjdfstest /root/pjdfstest
 cd /root/pjdfstest
 git checkout -q 85a8aea9e685999ef0540392fd80535f873d7ff7
 autoreconf -ifs >/dev/null 2>&1
@@ -23,7 +23,7 @@ make -s pjdfstest >/dev/null
 
 mnt=/mnt/nfs
 mkdir -p $mnt
-mount -t nfs4 -o "vers=4.1,port=$NFS_PORT,hard,timeo=600" 10.0.2.2:/ $mnt
+mount -t nfs4 -o "vers=$NFS_VERS,port=$NFS_PORT,hard,timeo=600" 10.0.2.2:/ $mnt
 mkdir $mnt/pjdfstest
 cd $mnt/pjdfstest
 
