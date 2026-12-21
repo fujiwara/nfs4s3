@@ -1,6 +1,6 @@
 # nfs4s3
 
-An NFSv4.1 server (with the sparse file operations of NFSv4.2) that keeps everything in S3: Amazon S3, or a compatible store with conditional writes. A single Go process serves one file system; metadata is a SQLite database replicated to S3, and file data goes to immutable segments in S3. The local disk holds only caches and temporary files, so the machine is disposable.
+An NFSv4.1 server (with the operations of NFSv4.2 for sparse files and for copies) that keeps everything in S3: Amazon S3, or a compatible store with conditional writes. A single Go process serves one file system; metadata is a SQLite database replicated to S3, and file data goes to immutable segments in S3. The local disk holds only caches and temporary files, so the machine is disposable.
 
 The design is described in [docs/design.md](docs/design.md), and the decisions behind it in [docs/ADR/](docs/ADR/). How it compares with EFS, ZeroFS and Mountpoint for Amazon S3 is in [docs/comparison.md](docs/comparison.md).
 
@@ -20,13 +20,13 @@ Work in progress. The server can be mounted, clients keep their open files and l
 | `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles, the consistency check, and the garbage collection |
 | `internal/xdr` | XDR encoder and decoder |
 | `internal/rpc` | ONC RPC server over TCP with AUTH_SYS |
-| `internal/nfs4` | NFSv4.1 server, with the operations of NFSv4.2 for sparse files: COMPOUND, sessions with a reply cache, attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
+| `internal/nfs4` | NFSv4.1 server, with the operations of NFSv4.2 for sparse files and copies: COMPOUND, sessions with a reply cache, attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
 
 What the system is and how its parts fit is in [docs/design.md](docs/design.md); why each thing was decided, and what was measured, in the ADRs of [docs/ADR/](docs/ADR/).
 
 ## Usage
 
-The bucket must exist, and the S3 server must support conditional writes (`If-None-Match`, `If-Match`). Credentials come from the usual AWS configuration.
+The bucket must exist, and the S3 server must support conditional writes (`If-None-Match`, `If-Match`). With `CopyObject`, copies of large files are made by S3; without it the server reads and writes them. Credentials come from the usual AWS configuration.
 
 ```console
 $ nfs4s3 --bucket my-bucket --fs-id fs1 init
@@ -35,7 +35,7 @@ $ nfs4s3 --bucket my-bucket --fs-id fs1 serve --listen 0.0.0.0:2049
 
 `init` creates an empty file system under the key prefix `fs1/` of the bucket. `serve` serves it until it gets SIGINT or SIGTERM, and then uploads what clients wrote but did not commit. Every flag can also be set by an environment variable; see `nfs4s3 --help`. `--endpoint` and `--path-style` select an S3 compatible server.
 
-Mount it from Linux with NFS version 4.1 or 4.2. With 4.2 the client can make and find holes in files (`fallocate --punch-hole`, `lseek` with `SEEK_HOLE` and `SEEK_DATA`):
+Mount it from Linux with NFS version 4.1 or 4.2. With 4.2 the client can make and find holes in files (`fallocate --punch-hole`, `lseek` with `SEEK_HOLE` and `SEEK_DATA`), and a copy within the mount (`cp`, `copy_file_range`) is made by the server, for large files by S3 itself:
 
 ```console
 # mount -t nfs4 -o vers=4.2 server:/ /mnt

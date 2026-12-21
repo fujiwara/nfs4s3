@@ -138,3 +138,46 @@ func (c *compound) opReadPlus() uint32 {
 	c.e.SetUint32(countAt, segments)
 	return OK
 }
+
+// opCopy copies a range of the saved file handle's file to the current
+// one's, in the server (RFC 7862, section 15.2). The copy is made before
+// the reply, in the order of the file, whatever the client asks for: both
+// are allowed to a server. A reply can be for fewer bytes than were asked
+// for, and the client asks for the rest.
+func (c *compound) opCopy() uint32 {
+	srcID := decodeStateid(c.d)
+	dstID := decodeStateid(c.d)
+	srcOff := c.d.Uint64()
+	dstOff := c.d.Uint64()
+	count := c.d.Uint64()
+	c.d.Bool() // consecutive
+	c.d.Bool() // synchronous
+	servers := c.d.Uint32()
+	if c.d.Err() != nil {
+		return ErrBadxdr
+	}
+	if !c.fh.set || !c.savedFH.set {
+		return ErrNofilehandle
+	}
+	if servers != 0 {
+		// From another server.
+		return ErrNotsupp
+	}
+	if st := c.checkStateid(srcID, c.savedFH.ino, shareAccessRead); st != OK {
+		return st
+	}
+	if st := c.checkStateid(dstID, c.fh.ino, shareAccessWrite); st != OK {
+		return st
+	}
+	n, err := c.fs.Copy(c.ctx, c.cred, c.savedFH.ino, srcOff, c.fh.ino, dstOff, count)
+	if err != nil {
+		return c.status(err)
+	}
+	c.e.Uint32(0) // no callback: the copy is done
+	c.e.Uint64(n)
+	c.e.Uint32(fileSync4)
+	c.e.Fixed(c.writeVerifier[:])
+	c.e.Bool(true) // consecutive
+	c.e.Bool(true) // synchronous
+	return OK
+}

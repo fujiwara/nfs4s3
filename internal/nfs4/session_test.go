@@ -40,7 +40,7 @@ func TestMinorVersion(t *testing.T) {
 	c.fail(ErrOpIllegal, putrootfh(), op{num: opLast42 + 1})
 	c.minor = 2
 	c.ok(putrootfh())
-	c.fail(ErrNotsupp, putrootfh(), op{num: 60}) // COPY
+	c.fail(ErrNotsupp, putrootfh(), op{num: 71}) // CLONE
 	c.fail(ErrOpIllegal, putrootfh(), op{num: opLast42 + 1})
 }
 

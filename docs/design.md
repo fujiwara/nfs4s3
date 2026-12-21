@@ -33,6 +33,7 @@ nfs4s3 is an NFSv4.1 server, written in Go, that runs as a single process and ke
 ### What it needs from S3
 
 - Conditional writes: `If-None-Match` and `If-Match` on `PutObject`, and on the completion of a multipart upload.
+- `CopyObject` within the bucket, for copies of files. A server that does not have it works: the data of a copy is then read and written.
 - Nothing that only AWS has. The server must run on S3-compatible storage; S3 Express One Zone and directory buckets are not used.
 
 ## Architecture
@@ -87,6 +88,7 @@ There is no other object. The identity of the file system (its numeric ID and th
 - A segment holds records, each the data of one range of one file, with a checksum per record, and an index at its end. The metadata keeps the location and the checksum of each record, so a read is one range request. The index exists for the consistency check.
 - A segment is closed at `--segment-size` (32 MiB). Records of several files share a segment.
 - Segments are neither compressed nor encrypted. The format has a version.
+- The object of a segment can be a copy of the object of another, made by S3. It then names the other segment inside, and so do its records the file they were written for; the metadata says which segment it is a copy of ([ADR 0036](ADR/0036-copy-on-the-s3-side.md)).
 
 ### The replica of the metadata
 
@@ -239,6 +241,17 @@ The write verifier is random at every start. A client that sees it change sends 
 - An upload or a download of a segment that fails is answered with `NFS4ERR_DELAY`, after the retries of the S3 client. A missing segment or a wrong checksum is `NFS4ERR_IO`.
 - Connections to S3 are bounded (`--s3-max-connections`, 128); requests beyond wait. Nothing holds a connection while it waits for another ([ADR 0025](ADR/0025-restore-requests.md)).
 
+### Copies
+
+`COPY` copies a range of a file to another file, or to another place of the same one, without the data passing through the client ([ADR 0036](ADR/0036-copy-on-the-s3-side.md)).
+
+- A segment of which the range needs half or more is copied as an object by S3, under a new ID, and the copy of the file points into the new segment at the same places. No data passes through the server either. What the range does not need of the new segment is unreferenced from the start. A segment that S3 fails to copy is read and written with the rest.
+- The rest, small files and the ends of a range, is read and written by the server like a write. Inline data is copied in the metadata. Holes stay holes.
+- No two files ever point to the same bytes: every copy has its own, so the garbage collection is as before. The price is the capacity, twice.
+- The new objects exist before anything points to them, like an upload: the copy is a flight, and the garbage collection leaves its segments alone until it is over. A crash in between leaves objects without a record, which the garbage collection removes.
+- The range of the destination changes in one commit, which waits for S3 like any other. What was buffered for the source is stored first; writes to the source during the copy may or may not be in it.
+- One request copies at most 1 GiB and answers with what it copied; the client asks for the rest. The copy is made before the answer, whether the client would take one in the background or not. From another server it is refused.
+
 ## Acknowledging before S3 has it
 
 `--async` gives up part of the default promise for speed ([ADR 0024](ADR/0024-async.md)).
@@ -284,6 +297,7 @@ The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](
 | Namespace | `CREATE`, `REMOVE`, `RENAME`, `LINK`, `READDIR`, `READLINK`, `SETATTR` |
 | Files | `OPEN`, `OPEN_DOWNGRADE`, `CLOSE`, `READ`, `WRITE`, `COMMIT` |
 | Sparse files (4.2) | `SEEK`, `DEALLOCATE`, `ALLOCATE`, `READ_PLUS` |
+| Copies (4.2) | `COPY` |
 | State | `TEST_STATEID`, `FREE_STATEID` |
 | Locks | `LOCK`, `LOCKT`, `LOCKU` |
 

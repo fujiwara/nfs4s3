@@ -54,6 +54,18 @@
 (* that wrote it (src), which stands for the place in the segment: two     *)
 (* flushes of a file can share a segment.                                  *)
 (*                                                                         *)
+(* Some of the flushes are copies (Copies): COPY of NFSv4.2.  A copy reads   *)
+(* what another file holds, has S3 copy the object of that segment to a    *)
+(* new segment (CopyObject), and commits the record of the new segment     *)
+(* and the extent of its own file, as a flush does.  It needs no check at  *)
+(* its commit: the file gets what the other file held when the copy read   *)
+(* it.  The new object exists before anything points to it, like an        *)
+(* upload, so the copy is a flight and the new segment remembers the       *)
+(* number of the next one.  CopyFlight = FALSE is a copy that is not,      *)
+(* which is wrong: the run takes the new object for a stray.  The object   *)
+(* that is copied may be gone by then, deleted by a run after the other    *)
+(* file was removed; the copy then fails and ends.                         *)
+(*                                                                         *)
 (* Not in the model: time, and so the readers, and the age below which a   *)
 (* stray is kept, which guards against the uploads of a server that was    *)
 (* taken over and still runs.                                              *)
@@ -71,6 +83,8 @@ CONSTANTS Files,
           WaitDurable,   \* delete an object only when what the run read is in S3
           Moves,         \* the flushes that move what a file holds and write nothing new
           CheckMove,     \* a move commits only when the file holds what it read
+          Copies,        \* the flushes that copy what another file holds
+          CopyFlight,    \* the segment of a copy is in flight until the copy ends
           None
 
 VARIABLES extent,     \* per file, the segment its data is in: metadata, as applied
@@ -125,6 +139,7 @@ InFlight(s) == UseFlights /\ born[s] # None /\ \E q \in Active : q < born[s]
 \* A write has its own data.  A move reads what the file holds.
 Begin(x, f) ==
     /\ flush[x].pc = "new"
+    /\ x \notin Copies
     /\ x \in Moves => extent[f] # None
     /\ flush' = [flush EXCEPT ![x] = [pc |-> "begun", file |-> f, seg |-> None, seq |-> next,
                                       from |-> IF x \in Moves THEN extent[f] ELSE None,
@@ -132,10 +147,35 @@ Begin(x, f) ==
     /\ next' = next + 1
     /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, born, gc, runs, restarts, seenDead>>
 
+\* A copy to the file f reads what the file g holds.
+BeginCopy(x, f, g) ==
+    /\ flush[x].pc = "new"
+    /\ x \in Copies
+    /\ f # g
+    /\ extent[g] # None
+    /\ flush' = [flush EXCEPT ![x] = [pc |-> "begun", file |-> f, seg |-> None, seq |-> next,
+                                      from |-> extent[g], data |-> src[g]]]
+    /\ next' = next + 1
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, born, gc, runs, restarts, seenDead>>
+
+\* S3 copies the object of the segment that was read to a new segment.
+CopyObject(x, s) ==
+    /\ x \in Copies
+    /\ flush[x].pc = "begun"
+    /\ s \notin created
+    /\ flush[x].from \in objects
+    /\ created' = created \cup {s}
+    /\ uploaded' = uploaded \cup {s}
+    /\ objects' = objects \cup {s}
+    /\ born' = [born EXCEPT ![s] = IF CopyFlight THEN next ELSE None]
+    /\ flush' = [flush EXCEPT ![x].pc = "packed", ![x].seg = s]
+    /\ UNCHANGED <<extent, src, latest, records, durable, changes, next, gc, seenDead, runs, restarts>>
+
 \* The packer puts the data of the flushes that wait into a new segment.
 Pack(s, xs) ==
     /\ s \notin created
     /\ xs # {}
+    /\ xs \cap Copies = {}
     /\ \A x \in xs : flush[x].pc = "begun"
     /\ created' = created \cup {s}
     /\ born' = [born EXCEPT ![s] = next]
@@ -161,7 +201,7 @@ Commit(x) ==
                THEN UNCHANGED <<extent, src>>
                ELSE /\ extent' = [extent EXCEPT ![f] = flush[x].seg]
                     /\ src' = [src EXCEPT ![f] = flush[x].data]
-          /\ latest' = IF x \in Moves THEN latest ELSE [latest EXCEPT ![f] = x]
+          /\ latest' = IF x \in Moves THEN latest ELSE [latest EXCEPT ![f] = flush[x].data]
     /\ flush' = [flush EXCEPT ![x].pc = "committed"]
     /\ changes' = changes + 1
     /\ UNCHANGED <<durable, objects, created, uploaded, born, next, gc, seenDead, runs, restarts>>
@@ -285,6 +325,8 @@ Sync ==
 Next ==
     \/ Sync
     \/ \E x \in Flushes, f \in Files : Begin(x, f)
+    \/ \E x \in Flushes, f \in Files, g \in Files : BeginCopy(x, f, g)
+    \/ \E x \in Flushes, s \in Segments : CopyObject(x, s)
     \/ \E s \in Segments, xs \in SUBSET Flushes : Pack(s, xs)
     \/ \E s \in Segments : Upload(s) \/ GcDeleteObject(s) \/ GcStrayFlight(s)
     \/ \E x \in Flushes : Commit(x) \/ End(x)

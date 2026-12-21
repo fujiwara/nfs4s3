@@ -147,3 +147,82 @@ func TestSparseOperations(t *testing.T) {
 	reader.ok(putfh(fh), seek(ro.stateid, 0, contentHole, &pos, &eof))
 	c.fail(ErrIsdir, putrootfh(), rangeOp(opAllocate, anonymousStateid, 0, 1))
 }
+
+type copyResult struct {
+	count                    uint64
+	committed                uint32
+	callbacks                int
+	consecutive, synchronous bool
+}
+
+func copyOp(src, dst stateid, srcOff, dstOff, count uint64, servers uint32, r *copyResult) op {
+	return op{num: opCopy,
+		args: func(e *xdr.Encoder) {
+			encodeStateid(e, src)
+			encodeStateid(e, dst)
+			e.Uint64(srcOff)
+			e.Uint64(dstOff)
+			e.Uint64(count)
+			e.Bool(true)
+			e.Bool(false) // the client would take a copy in the background
+			e.Uint32(servers)
+		},
+		res: func(d *xdr.Decoder) {
+			r.callbacks = d.Count(16)
+			r.count = d.Uint64()
+			r.committed = d.Uint32()
+			decodeVerifier(d)
+			r.consecutive = d.Bool()
+			r.synchronous = d.Bool()
+		},
+	}
+}
+
+func TestCopyOperation(t *testing.T) {
+	s := newTestServer(t)
+	c := s.connect(t, alice)
+	c.minor = 2
+	var src, dst openResult
+	var srcFH, dstFH []byte
+	var w writeResult
+	c.ok(putrootfh(), open(openArgs{access: shareAccessBoth, create: true, name: "src", attrs: modeAttr(0o644)}, &src), getfh(&srcFH))
+	c.ok(putrootfh(), open(openArgs{access: shareAccessBoth, create: true, name: "dst", attrs: modeAttr(0o644)}, &dst), getfh(&dstFH))
+	data := bytes.Repeat([]byte("0123456789abcdef"), 1<<16) // 1 MiB
+	c.ok(putfh(srcFH), write(src.stateid, 0, unstable4, data, &w))
+
+	// The whole file, with what the client has not committed.
+	var r copyResult
+	c.ok(putfh(srcFH), savefh(), putfh(dstFH), copyOp(src.stateid, dst.stateid, 0, 0, 0, 0, &r))
+	if r.count != uint64(len(data)) || r.committed != fileSync4 || r.callbacks != 0 || !r.consecutive || !r.synchronous {
+		t.Errorf("COPY = %+v", r)
+	}
+	var got []byte
+	var eof bool
+	c.ok(putfh(dstFH), read(dst.stateid, 0, 1<<20, &got, &eof))
+	if !bytes.Equal(got, data) || !eof {
+		t.Errorf("the copy has %d bytes, eof %v", len(got), eof)
+	}
+	// A part, to a place further on.
+	c.ok(putfh(srcFH), savefh(), putfh(dstFH), copyOp(src.stateid, dst.stateid, 16, 2<<20, 100, 0, &r))
+	c.ok(putfh(dstFH), read(dst.stateid, 2<<20, 1000, &got, &eof))
+	if r.count != 100 || !bytes.Equal(got, data[16:116]) || !eof {
+		t.Errorf("COPY of a part: %+v, %d bytes read", r, len(got))
+	}
+
+	// What it needs: both file handles, a stateid to read the one and to
+	// write the other, and a source in this server.
+	c.fail(ErrNofilehandle, putfh(dstFH), copyOp(src.stateid, dst.stateid, 0, 0, 0, 0, &r))
+	c.fail(ErrNotsupp, putfh(srcFH), savefh(), putfh(dstFH), copyOp(src.stateid, dst.stateid, 0, 0, 0, 1, &r))
+	c.fail(ErrInval, putfh(srcFH), savefh(), putfh(dstFH), copyOp(src.stateid, dst.stateid, uint64(len(data)), 0, 0, 0, &r))
+	c.fail(ErrInval, putfh(srcFH), savefh(), copyOp(src.stateid, src.stateid, 0, 10, 100, 0, &r))
+	c.fail(ErrBadStateid, putfh(srcFH), savefh(), putfh(dstFH), copyOp(src.stateid, stateid{seqid: 1, other: stateOther{9}}, 0, 0, 0, 0, &r))
+	reader := s.connect(t, alice)
+	reader.minor = 2
+	var ro openResult
+	reader.ok(putrootfh(), open(openArgs{access: shareAccessRead, name: "dst"}, &ro))
+	reader.fail(ErrOpenmode, putfh(srcFH), savefh(), putfh(dstFH), copyOp(anonymousStateid, ro.stateid, 0, 0, 0, 0, &r))
+	reader.ok(putfh(dstFH), savefh(), putfh(srcFH), copyOp(ro.stateid, anonymousStateid, 0, 4<<20, 10, 0, &r))
+	// In a request of 4.1 there is no COPY.
+	c.minor = 1
+	c.fail(ErrOpIllegal, putfh(srcFH), savefh(), putfh(dstFH), copyOp(src.stateid, dst.stateid, 0, 0, 0, 0, &r))
+}

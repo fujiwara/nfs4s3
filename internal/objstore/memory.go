@@ -105,6 +105,21 @@ func (m *Memory) Head(ctx context.Context, key string) (ObjectInfo, error) {
 	return obj.info(key), nil
 }
 
+func (m *Memory) Copy(ctx context.Context, src, dst string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	obj, ok := m.objects[src]
+	if !ok {
+		return fmt.Errorf("copy %s: %w", src, ErrNotFound)
+	}
+	m.seq++
+	m.objects[dst] = memObject{data: obj.data, etag: fmt.Sprintf(`"%016x"`, m.seq), modTime: time.Now()}
+	return nil
+}
+
 func (m *Memory) Delete(ctx context.Context, key string) error {
 	if err := ctx.Err(); err != nil {
 		return err

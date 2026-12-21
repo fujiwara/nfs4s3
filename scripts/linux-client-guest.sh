@@ -147,10 +147,37 @@ PY
     # A copy that keeps the holes reads only the data.
     cp --sparse=always $mnt/sparse /tmp/sparse-copy
     cmp /tmp/sparse-copy $mnt/sparse
-    for op in SEEK ALLOCATE DEALLOCATE; do
+    # A copy from the mount to the mount is made by the server: cp asks
+    # for it with copy_file_range, as does the call itself for a part.
+    dd if=/dev/urandom of=/tmp/copysrc bs=1M count=40 status=none
+    cp /tmp/copysrc $mnt/copysrc
+    cp $mnt/copysrc $mnt/copydst
+    cmp /tmp/copysrc $mnt/copydst
+    cp --sparse=always $mnt/sparse $mnt/sparse-copy
+    cmp $mnt/sparse $mnt/sparse-copy
+    python3 - $mnt <<'PY'
+import os, sys
+mnt = sys.argv[1]
+M = 1 << 20
+src = os.open(mnt + "/copysrc", os.O_RDONLY)
+dst = os.open(mnt + "/copypart", os.O_RDWR | os.O_CREAT, 0o644)
+os.pwrite(dst, b"x" * 100, 0)
+done = 0
+while done < 3 * M:
+    n = os.copy_file_range(src, dst, 3 * M - done, 5 * M + 7 + done, 1000 + done)
+    assert n > 0, n
+    done += n
+os.fsync(dst)
+want = b"x" * 100 + bytes(900) + os.pread(src, 3 * M, 5 * M + 7)
+got = os.pread(dst, 4 * M, 0)
+assert got == want, (len(got), len(want))
+os.close(src)
+os.close(dst)
+PY
+    for op in SEEK ALLOCATE DEALLOCATE COPY; do
         awk -v op="$op:" '$1 == op { n += $2 } END { if (n == 0) { print "the client sent no " op; exit 1 } }' /proc/self/mountstats
     done
-    rm $mnt/sparse $mnt/hole
+    rm $mnt/sparse $mnt/hole $mnt/copysrc $mnt/copydst $mnt/copypart $mnt/sparse-copy
 fi
 
 # An open file and a lock on it survive a restart of the server: the client

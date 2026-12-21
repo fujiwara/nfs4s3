@@ -7,6 +7,7 @@ import (
 	"io"
 	"iter"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -271,6 +272,17 @@ func (s *S3) Head(ctx context.Context, key string) (ObjectInfo, error) {
 		ETag:         aws.ToString(out.ETag),
 		LastModified: aws.ToTime(out.LastModified),
 	}, nil
+}
+
+// Copy is one CopyObject: for objects up to 5 GB, which is far above what
+// a segment is.
+func (s *S3) Copy(ctx context.Context, src, dst string) error {
+	// The source is a path in a header, and must be escaped as one.
+	source := url.PathEscape(s.bucket) + "/" + strings.ReplaceAll(url.PathEscape(src), "%2F", "/")
+	if _, err := s.client.CopyObject(ctx, &s3.CopyObjectInput{Bucket: &s.bucket, Key: &dst, CopySource: &source}); err != nil {
+		return fmt.Errorf("copy %s to %s: %w", src, dst, s3Error(err))
+	}
+	return nil
 }
 
 func (s *S3) Delete(ctx context.Context, key string) error {

@@ -58,6 +58,11 @@ type Store interface {
 	// Head returns the metadata of an object.
 	Head(ctx context.Context, key string) (ObjectInfo, error)
 
+	// Copy makes dst an object with the content of src, in the store
+	// itself: the data does not pass through the caller. It replaces
+	// what dst held. A missing src is ErrNotFound.
+	Copy(ctx context.Context, src, dst string) error
+
 	// Delete removes an object. Deleting a missing object is not an error.
 	Delete(ctx context.Context, key string) error
 

@@ -162,6 +162,25 @@ func encodeSegmentInfo(totalBytes uint64, createdUnixNano int64) []byte {
 	return binary.BigEndian.AppendUint64(b, uint64(createdUnixNano))
 }
 
+// Value of the S key of a segment whose object is a copy of the object of
+// another segment: the header inside the object names that one.
+func encodeSegmentCopyInfo(totalBytes uint64, createdUnixNano int64, origin segment.ID) []byte {
+	return append(encodeSegmentInfo(totalBytes, createdUnixNano), origin[:]...)
+}
+
+// decodeSegmentInfo returns the data bytes of a segment from its S record,
+// and the segment its object is a copy of, if it is one.
+func decodeSegmentInfo(v []byte) (total uint64, origin segment.ID, copied, ok bool) {
+	if len(v) != 17 && len(v) != 33 || v[0] != 1 {
+		return 0, origin, false, false
+	}
+	if len(v) == 33 {
+		copy(origin[:], v[17:])
+		copied = true
+	}
+	return binary.BigEndian.Uint64(v[1:]), origin, copied, true
+}
+
 // Value of an S <segment ID> <free ID> key.
 func encodeSegmentFree(bytes uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte{1}, bytes)
