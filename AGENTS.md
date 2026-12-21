@@ -29,6 +29,17 @@
 - The tests with a client (`make test-linux-client`, `test-freebsd-client`, `test-macos-client`, `test-pjdfstest`, `test-cthon`, `test-nfstest`, `test-xfstests`, `test-pynfs`, `test-soak`) need KVM, or a Mac for `test-macos-client`, and take long. Run the ones a change touches; all of them run weekly in the `long test` workflow.
 - To see the latency of a real S3 locally, put the proxy in front: `S3FAULT_ARGS="-delay-reply 50ms"`.
 
+## Running tests locally
+
+Test runs have filled the memory and the disk of the machine more than once. Every local run of a test that starts a server, a container or a virtual machine is watched:
+
+- Before it starts, say how long it should take and how much memory and disk it should need, from an earlier run or from what the test writes.
+- While it runs, watch the memory of the server and of the machine, the free space of the disk, and the size of the bucket of the test S3 server. Stop the run when one of them is far beyond what was expected, long before the machine runs out, and keep the logs that say which test was running.
+- When it has not finished in the expected time, look at it then: which test it is at, whether it makes progress, and what it has used. Do not wait for it to end by itself.
+- Run it in its own process group, so that the run with its server, its container and its virtual machine can be stopped as one, and check afterwards that none of them is left.
+- One test with a virtual machine at a time.
+- A test suite that is new, or that a change makes run tests it skipped before, is run in a small part first.
+
 ## Do not
 
 - Do not run `terraform apply` in `bench/terraform/`, or anything else that creates AWS resources, without being asked.
