@@ -125,6 +125,9 @@ type Cache struct {
 	diskList  *list.List
 	diskBytes int64
 	flights   map[blockID]*flight
+	// scratch holds buffers of a block that a fetch read a short block
+	// into, for the next fetch.
+	scratch sync.Pool
 
 	spill       chan memEntry
 	prefetchers chan struct{}
@@ -392,19 +395,36 @@ func (c *Cache) fetch(key string, n int64, flights []*flight) {
 	defer rc.Close()
 	for i, f := range flights {
 		id := blockID{key, n + int64(i)}
-		data := make([]byte, bs)
+		// A whole block stays in the cache with the buffer it was read
+		// into; any other outcome gives the buffer back.
+		buf, _ := c.scratch.Get().(*[]byte)
+		if buf == nil {
+			b := make([]byte, bs)
+			buf = &b
+		}
+		data := *buf
 		got, err := io.ReadFull(rc, data)
 		if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+			c.scratch.Put(buf)
 			fail(i, fmt.Errorf("blockcache: read %s at block %d: %w", key, id.n, err))
 			return
 		}
 		if got == 0 {
+			c.scratch.Put(buf)
 			fail(i, fmt.Errorf("blockcache: %s has no block %d", key, id.n))
 			return
 		}
-		// The last block of an object is short.
-		c.land(id, f, data[:got:got], nil)
+		// The last block of an object is short. It gets memory of its
+		// own size: the cache counts the bytes of a block, so a short
+		// block that kept a whole one would cost what is not counted.
 		if got < len(data) {
+			short := make([]byte, got)
+			copy(short, data)
+			data = short
+			c.scratch.Put(buf)
+		}
+		c.land(id, f, data, nil)
+		if int64(got) < bs {
 			fail(i+1, fmt.Errorf("blockcache: %s has no block %d", key, id.n+1))
 			return
 		}

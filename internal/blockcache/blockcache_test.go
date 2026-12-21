@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"os"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -505,5 +506,62 @@ func TestOptions(t *testing.T) {
 	}
 	if _, err := New(objstore.NewMemory(), Options{MemoryBytes: -1}); err == nil {
 		t.Error("a negative size was accepted")
+	}
+}
+
+// TestShortBlocksTakeTheirSize: the memory tier is bounded by the bytes of
+// its blocks, so a block of an object shorter than a block must not hold
+// the memory of a whole one.
+func TestShortBlocksTakeTheirSize(t *testing.T) {
+	const count, block = 200, 1 << 20
+	objects := map[string][]byte{}
+	for i := range count {
+		objects[fmt.Sprintf("small-%d", i)] = testData(100, uint64(i))
+	}
+	c, _ := newTestCache(t, objects, func(o *Options) { o.BlockSize, o.MemoryBytes = block, 16*block })
+	heap := func() uint64 {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return m.HeapAlloc
+	}
+	before := heap()
+	for key, data := range objects {
+		got, err := c.ReadAt(t.Context(), key, 0, int64(len(data)))
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("ReadAt(%s): %v", key, err)
+		}
+	}
+	// All of them fit into the memory tier by their size; as whole
+	// blocks they would be 200 MiB.
+	if grown := int64(heap()) - int64(before); grown > 16*block {
+		t.Errorf("%d blocks of 100 bytes hold %d MiB", count, grown>>20)
+	}
+	if st := c.Stats(); st.Misses != count {
+		t.Errorf("%d fetches, want %d", st.Misses, count)
+	}
+	runtime.KeepAlive(c)
+}
+
+// BenchmarkFetchShort fetches objects that are shorter than a block.
+func BenchmarkFetchShort(b *testing.B) {
+	store := objstore.NewMemory()
+	const keys = 64
+	for i := range keys {
+		if _, err := store.Put(b.Context(), fmt.Sprintf("small-%d", i), bytes.NewReader(testData(4096, uint64(i))), objstore.PutOptions{}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	// A memory tier that keeps one block: every read is a fetch.
+	c, err := New(store, Options{MemoryBytes: 1})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+	b.ReportAllocs()
+	for i := 0; b.Loop(); i++ {
+		if _, err := c.ReadAt(b.Context(), fmt.Sprintf("small-%d", i%keys), 0, 4096); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
