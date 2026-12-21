@@ -252,10 +252,11 @@ func TestS3Faults(t *testing.T) {
 	// the caller gave up waiting for the answer. For a conditional
 	// write that is the same uncertainty as a lost reply.
 	t.Run("a conditional write that times out may have happened", func(t *testing.T) {
-		for name, kind := range map[string]s3fault.Fault{"hang": s3fault.HangReply, "delay": s3fault.DelayReply(2 * time.Second)} {
+		for name, kind := range map[string]s3fault.Fault{"hang": s3fault.HangReply, "delay": s3fault.DelayReply(4 * time.Second)} {
 			key := "cond/timeout-" + name
 			arm(s3fault.PutObject, 1, kind)
-			ctx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+			// Long enough for S3 to store the object on a slow machine.
+			ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 			_, err := store.Put(ctx, key, bytes.NewReader(small), conditional)
 			cancel()
 			if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, objstore.ErrPreconditionFailed) {

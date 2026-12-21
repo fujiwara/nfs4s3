@@ -51,6 +51,7 @@ type CheckReport struct {
 	InlineBytes   uint64
 	MaxExtents    uint64 // of one file
 	MaxExtentsIno uint64
+	Xattrs        uint64 // extended attributes
 
 	Segments     uint64 // known to the metadata
 	SegmentBytes uint64 // data bytes in them
@@ -78,8 +79,8 @@ func (r *CheckReport) String() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d directories, %d files, %d other inodes, %d unlinked files waiting to be deleted\n",
 		r.Directories, r.Files, r.Others, r.Unlinked)
-	fmt.Fprintf(&b, "%d extents, %d bytes inline, at most %d extents in a file (inode %d)\n",
-		r.Extents, r.InlineBytes, r.MaxExtents, r.MaxExtentsIno)
+	fmt.Fprintf(&b, "%d extents, %d bytes inline, at most %d extents in a file (inode %d), %d extended attributes\n",
+		r.Extents, r.InlineBytes, r.MaxExtents, r.MaxExtentsIno, r.Xattrs)
 	fmt.Fprintf(&b, "%d segments with %d bytes, %d of them referenced, %d unaccounted; %d segments are dead\n",
 		r.Segments, r.SegmentBytes, r.LiveBytes, r.UnaccountedBytes, r.DeadSegments)
 	fmt.Fprintf(&b, "%d objects with %d bytes are unknown to the metadata\n", r.StrayObjects, r.StrayBytes)
@@ -135,6 +136,9 @@ type checkInode struct {
 	extents uint64
 	// used is what the inode says its extents hold, and held what they do.
 	used, held uint64
+	// xattrs is how many extended attributes the inode says it has, and
+	// xattrKeys how many there are.
+	xattrs, xattrKeys uint32
 }
 
 // segmentUse is what the check learns about a segment.
@@ -207,11 +211,50 @@ func (c *checker) run() error {
 	if err := c.checkLinks(inodes, orphans); err != nil {
 		return err
 	}
+	if err := c.checkXattrs(inodes); err != nil {
+		return err
+	}
 	segments, err := c.checkExtents(inodes)
 	if err != nil {
 		return err
 	}
 	return c.checkSegments(segments)
+}
+
+// checkXattrs checks that every extended attribute belongs to an inode
+// that can have one, and that the inodes count theirs right: an inode that
+// counts none is deleted without a look for them.
+func (c *checker) checkXattrs(inodes map[uint64]*checkInode) error {
+	err := c.scan([]byte{kindXattr}, func(kv metastore.KV) error {
+		if len(kv.Key) <= 9 {
+			return c.problemf("extended attribute key of %d bytes", len(kv.Key))
+		}
+		ino := binary.BigEndian.Uint64(kv.Key[1:])
+		name := kv.Key[9:]
+		c.report.Xattrs++
+		n := inodes[ino]
+		switch {
+		case n == nil:
+			return c.problemf("extended attribute %q of inode %d, which does not exist", name, ino)
+		case n.typ != TypeRegular && n.typ != TypeDirectory:
+			return c.problemf("extended attribute %q of inode %d, which is neither a file nor a directory", name, ino)
+		case len(name) > MaxXattrName || len(kv.Value) < 1 || kv.Value[0] != xattrVersion || len(kv.Value) > 1+MaxXattrValue:
+			return c.problemf("extended attribute %q of inode %d cannot be decoded", name, ino)
+		}
+		n.xattrKeys++
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for ino, n := range inodes {
+		if n.xattrs != n.xattrKeys {
+			if err := c.problemf("inode %d counts %d extended attributes and has %d", ino, n.xattrs, n.xattrKeys); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 func (c *checker) checkInodes() (map[uint64]*checkInode, error) {
@@ -226,7 +269,7 @@ func (c *checker) checkInodes() (map[uint64]*checkInode, error) {
 		if err != nil {
 			return c.problemf("inode %d cannot be decoded", ino)
 		}
-		inodes[ino] = &checkInode{typ: n.Type, nlink: n.Nlink, size: n.Size, parent: n.Parent, used: n.Used}
+		inodes[ino] = &checkInode{typ: n.Type, nlink: n.Nlink, size: n.Size, parent: n.Parent, used: n.Used, xattrs: n.Xattrs}
 		maxIno = max(maxIno, ino)
 		switch {
 		case n.Type == TypeDirectory:

@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	inodeVersion  = 2
+	inodeVersion  = 3
 	direntVersion = 1
 )
 
@@ -30,7 +30,9 @@ type inode struct {
 	Parent     uint64 // of a directory
 	// Used is the number of bytes of a regular file that extents hold:
 	// its size less its holes.
-	Used   uint64
+	Used uint64
+	// Xattrs is the number of extended attributes of the inode.
+	Xattrs uint32
 	Target string // of a symbolic link
 	// Verifier is what the client sent with the exclusive create that
 	// made the file, or nil. It is how a repeated request is told from
@@ -41,7 +43,7 @@ type inode struct {
 // VerifierSize is the size of the verifier of an exclusive create.
 const VerifierSize = 8
 
-const inodeFixedSize = 1 + 1 + 4*5 + 8*8
+const inodeFixedSize = 1 + 1 + 4*5 + 8*8 + 4
 
 func (n *inode) encode() []byte {
 	b := make([]byte, 0, inodeFixedSize+4+len(n.Target))
@@ -59,6 +61,7 @@ func (n *inode) encode() []byte {
 	b = binary.BigEndian.AppendUint64(b, n.Change)
 	b = binary.BigEndian.AppendUint64(b, n.Parent)
 	b = binary.BigEndian.AppendUint64(b, n.Used)
+	b = binary.BigEndian.AppendUint32(b, n.Xattrs)
 	b = binary.BigEndian.AppendUint32(b, uint32(len(n.Target)))
 	b = append(b, n.Target...)
 	// Optional, at the end.
@@ -86,8 +89,9 @@ func decodeInode(ino uint64, b []byte) (*inode, error) {
 		Change:     binary.BigEndian.Uint64(b[62:]),
 		Parent:     binary.BigEndian.Uint64(b[70:]),
 		Used:       binary.BigEndian.Uint64(b[78:]),
+		Xattrs:     binary.BigEndian.Uint32(b[86:]),
 	}
-	targetLen := int(binary.BigEndian.Uint32(b[86:]))
+	targetLen := int(binary.BigEndian.Uint32(b[90:]))
 	end := inodeFixedSize + 4 + targetLen
 	if !n.Type.valid() || targetLen < 0 || len(b) != end && len(b) != end+VerifierSize {
 		return nil, fmt.Errorf("%w: inode %d", ErrCorrupt, ino)

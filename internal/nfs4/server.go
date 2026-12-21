@@ -647,6 +647,10 @@ func (c *compound) status(err error) uint32 {
 		return ErrFbig
 	case errors.Is(err, vfs.ErrNoSpace):
 		return ErrNospc
+	case errors.Is(err, vfs.ErrNoXattr):
+		return ErrNoxattr
+	case errors.Is(err, vfs.ErrXattrTooBig):
+		return ErrXattr2big
 	case errors.Is(err, vfs.ErrStale):
 		return ErrStale
 	case errors.Is(err, vfs.ErrBadHandle):
@@ -718,6 +722,10 @@ func init() {
 		opAllocate:      (*compound).opAllocate,
 		opCopy:          (*compound).opCopy,
 		opClone:         (*compound).opClone,
+		opGetxattr:      (*compound).opGetxattr,
+		opSetxattr:      (*compound).opSetxattr,
+		opListxattrs:    (*compound).opListxattrs,
+		opRemovexattr:   (*compound).opRemovexattr,
 		opDeallocate:    (*compound).opDeallocate,
 		opReadPlus:      (*compound).opReadPlus,
 		opSeek:          (*compound).opSeek,

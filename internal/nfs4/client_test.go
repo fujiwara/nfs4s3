@@ -522,7 +522,8 @@ func decodeAttrs(t testing.TB, d *xdr.Decoder) attrs {
 		case attrFHExpireType, attrRdattrError, attrMaxlink, attrMaxname:
 			v.Uint32()
 		case attrLinkSupport, attrSymlinkSupport, attrNamedAttr, attrUniqueHandles, attrCansettime,
-			attrCaseInsensitive, attrCasePreserving, attrChownRestricted, attrHomogeneous, attrNoTrunc:
+			attrCaseInsensitive, attrCasePreserving, attrChownRestricted, attrHomogeneous, attrNoTrunc,
+			attrXattrSupport:
 			v.Bool()
 		case attrFilesAvail, attrFilesFree, attrFilesTotal, attrMaxfilesize, attrSpaceAvail,
 			attrSpaceTotal, attrSpaceUsed, attrMountedOnFileid:

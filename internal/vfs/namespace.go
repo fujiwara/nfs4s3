@@ -448,8 +448,7 @@ func (fs *FS) unlink(ctx context.Context, b *metastore.Batch, d, n *inode) error
 			return ErrNotEmpty
 		}
 		d.Nlink--
-		b.Delete(inodeKey(n.Ino))
-		return nil
+		return fs.deleteInode(ctx, b, n)
 	}
 	n.Nlink--
 	if n.Nlink > 0 {
@@ -471,6 +470,9 @@ func (fs *FS) unlink(ctx context.Context, b *metastore.Batch, d, n *inode) error
 // deleteInode adds the removal of an inode and what it holds to the batch.
 func (fs *FS) deleteInode(ctx context.Context, b *metastore.Batch, n *inode) error {
 	b.Delete(inodeKey(n.Ino))
+	if err := fs.removeXattrs(ctx, b, n); err != nil {
+		return err
+	}
 	if n.Type == TypeRegular {
 		// Writes still buffered for the file are discarded by their
 		// flush, which finds the inode gone.

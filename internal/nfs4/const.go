@@ -60,12 +60,16 @@ const (
 // opLast42 are operations of that minor version, also those that are not
 // implemented: the extended attributes of RFC 8276 end at 75.
 const (
-	opAllocate   = 59
-	opCopy       = 60
-	opDeallocate = 62
-	opReadPlus   = 68
-	opClone      = 71
-	opSeek       = 69
+	opAllocate    = 59
+	opCopy        = 60
+	opDeallocate  = 62
+	opReadPlus    = 68
+	opClone       = 71
+	opGetxattr    = 72
+	opSetxattr    = 73
+	opListxattrs  = 74
+	opRemovexattr = 75
+	opSeek        = 69
 
 	opLast42 = 75
 )
@@ -89,7 +93,7 @@ var opNames = map[uint32]string{
 	opDestroyClientid: "DESTROY_CLIENTID", opReclaimComplete: "RECLAIM_COMPLETE",
 	opNverify: "NVERIFY", opVerify: "VERIFY", opFreeStateid: "FREE_STATEID", opTestStateid: "TEST_STATEID",
 	opLock: "LOCK", opLockt: "LOCKT", opLocku: "LOCKU",
-	opCopy: "COPY", opClone: "CLONE", opAllocate: "ALLOCATE", opDeallocate: "DEALLOCATE", opReadPlus: "READ_PLUS", opSeek: "SEEK",
+	opCopy: "COPY", opClone: "CLONE", opGetxattr: "GETXATTR", opSetxattr: "SETXATTR", opListxattrs: "LISTXATTRS", opRemovexattr: "REMOVEXATTR", opAllocate: "ALLOCATE", opDeallocate: "DEALLOCATE", opReadPlus: "READ_PLUS", opSeek: "SEEK",
 	opIllegal: "ILLEGAL",
 }
 
@@ -155,6 +159,8 @@ const (
 	ErrLocksHeld            uint32 = 10037
 	ErrCompleteAlready      uint32 = 10054
 	ErrUnionNotsupp         uint32 = 10090
+	ErrNoxattr              uint32 = 10095
+	ErrXattr2big            uint32 = 10096
 	ErrReqTooBig            uint32 = 10065
 	ErrRepTooBig            uint32 = 10066
 	ErrRepTooBigToCache     uint32 = 10067
@@ -218,6 +224,7 @@ const (
 	attrTimeModifySet     = 54
 	attrMountedOnFileid   = 55
 	attrSuppattrExclcreat = 75
+	attrXattrSupport      = 82
 )
 
 // ACCESS bits.
@@ -228,6 +235,10 @@ const (
 	access4Extend  = 0x08
 	access4Delete  = 0x10
 	access4Execute = 0x20
+	// Of extended attributes (RFC 8276).
+	access4Xaread  = 0x40
+	access4Xawrite = 0x80
+	access4Xalist  = 0x100
 )
 
 // OPEN.

@@ -135,6 +135,7 @@ Keys are binary: one byte for the kind, then big-endian integers, so that the by
 | `C` | name | Format version, inode counter, identity of the file system |
 | `O` | inode | Mark of a file that was removed while open |
 | `L` | hash of the client's owner ID | Record of a client that may reclaim after a restart |
+| `X` | inode, name | Value of an extended attribute |
 | `R` | ID of a request | Result of an operation that is not idempotent |
 
 ### Inodes and directories
@@ -308,6 +309,7 @@ The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](
 | Files | `OPEN`, `OPEN_DOWNGRADE`, `CLOSE`, `READ`, `WRITE`, `COMMIT` |
 | Sparse files (4.2) | `SEEK`, `DEALLOCATE`, `ALLOCATE`, `READ_PLUS` |
 | Copies (4.2) | `COPY`, `CLONE` |
+| Extended attributes (4.2) | `GETXATTR`, `SETXATTR`, `LISTXATTRS`, `REMOVEXATTR` |
 | State | `TEST_STATEID`, `FREE_STATEID` |
 | Locks | `LOCK`, `LOCKT`, `LOCKU` |
 
@@ -321,9 +323,18 @@ The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](
 - The space the file system reports in all is an option (`--capacity`, 1 PiB): S3 has no limit, and a compatible store does not tell its own. What is reported as used is the data in the segments as the last run of the garbage collection found it. Neither limits what is written. `ALLOCATE` that would make a file grow by more than is reported as free fails with `NFS4ERR_NOSPC`. The number of files is a fixed value.
 - The space a file uses is the bytes its extents hold, so holes take none. The inode keeps the number, and every change of the extents changes it in the same commit. Writes that are still buffered are added, which can count bytes twice until they are stored; never more than the size.
 
+### Extended attributes
+
+A regular file and a directory have extended attributes: pairs of a name and a value that the server stores and gives no meaning to ([ADR 0038](ADR/0038-extended-attributes.md)). They are those of NFSv4.2 (RFC 8276), which a client of Linux shows as `user.<name>`; the named attributes of NFSv4 are not there.
+
+- An attribute is a key of the metadata, and its value is in the metadata: no segment, no request to S3 but the commit. A name has up to 255 bytes, a value up to 64 KiB, an inode up to 1024 attributes.
+- Reading and listing take the right to read the file, setting and removing the right to write it. `ACCESS` answers for both.
+- A change of an attribute changes the change attribute and the time of the last change of the inode, not its modification time. The inode counts its attributes, and they are deleted with it in the same commit.
+- A list is returned in the order of the names, in as many replies as the client's limit asks for. A list that changes between two replies can miss or repeat a name.
+
 ### A request that is sent again after a restart
 
-A session does not outlive the server, and with it the reply cache is lost. For `REMOVE`, `RENAME`, `LINK` and `CREATE` the result is stored in the commit of the change, under the session, slot and position of the request, with a digest of the request ([ADR 0018](ADR/0018-repeated-requests.md)).
+A session does not outlive the server, and with it the reply cache is lost. For `REMOVE`, `RENAME`, `LINK`, `CREATE`, `SETXATTR` and `REMOVEXATTR` the result is stored in the commit of the change, under the session, slot and position of the request, with a digest of the request ([ADR 0018](ADR/0018-repeated-requests.md)).
 
 - The next instance answers a retransmission that matches a stored result with that result, and changes nothing. Every other request for a session it does not know gets `NFS4ERR_BADSESSION`.
 - Only an operation that changed something leaves a result. One that failed may run again.

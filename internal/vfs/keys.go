@@ -19,6 +19,7 @@ import (
 //	O <ino>                      file without a name that is still open
 //	L <hash of a name>           client of the server
 //	R <request ID>               result of a request that must not be carried out twice
+//	X <ino> <name>               extended attribute
 const (
 	kindInode   = 'I'
 	kindDirent  = 'D'
@@ -28,6 +29,7 @@ const (
 	kindOrphan  = 'O'
 	kindClient  = 'L'
 	kindOnce    = 'R'
+	kindXattr   = 'X'
 )
 
 var (
@@ -37,6 +39,14 @@ var (
 	// that authenticates its file handles.
 	keyIdentity = []byte{kindConfig, 'i', 'd', 'e', 'n', 't', 'i', 't', 'y'}
 )
+
+func xattrPrefix(ino uint64) []byte {
+	return binary.BigEndian.AppendUint64([]byte{kindXattr}, ino)
+}
+
+func xattrKey(ino uint64, name string) []byte {
+	return append(xattrPrefix(ino), name...)
+}
 
 func inodeKey(ino uint64) []byte {
 	return binary.BigEndian.AppendUint64([]byte{kindInode}, ino)
