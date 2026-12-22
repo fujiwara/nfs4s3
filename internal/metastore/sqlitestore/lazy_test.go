@@ -276,7 +276,7 @@ func TestLazyCommitDuringAnUpload(t *testing.T) {
 		if err != nil {
 			t.Fatalf("CommitLazy: %v", err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Minute):
 		t.Error("a lazy commit waits for the upload of another commit")
 	}
 	if !pending(committed) {

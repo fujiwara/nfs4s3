@@ -29,6 +29,19 @@
 - The tests with a client (`make test-linux-client`, `test-freebsd-client`, `test-macos-client`, `test-pjdfstest`, `test-cthon`, `test-nfstest`, `test-xfstests`, `test-pynfs`, `test-soak`) need KVM, or a Mac for `test-macos-client`, and take long. Run the ones a change touches; all of them run weekly in the `long test` workflow.
 - To see the latency of a real S3 locally, put the proxy in front: `S3FAULT_ARGS="-delay-reply 50ms"`.
 
+## Tests that fail now and then
+
+A test that fails on a busy runner and passes when it runs again hides the failures that mean something. A test must give the same result however late its goroutines get the CPU:
+
+- It waits for a condition, and does not sleep and then expect that something has happened. The deadline of a wait is there to end a test that hangs, so it is long; when it passes, the wait says what it found instead of what it waited for.
+- It does not compare durations, and does not expect something to be done within a time. What a duration was to show is counted: the requests that are under way together, the round trips.
+- It does not read what a goroutine in the background is about to change. The order is fixed first: by holding what the goroutine waits for, or by waiting until it is done.
+- A writer, a server or a client that the test replaced and has no more use for is stopped before the test counts what is left. One that goes on does things whenever it likes.
+- Work that runs on the clock (compaction, the garbage collection, flushes, checks for fencing) is off unless the test is about it, and then the test starts it itself or waits for it.
+- Sleeping to see that something does *not* happen is fine: on a slow machine it sees less, and does not fail.
+
+`make test-stress` runs the tests of every package with the race detector, several copies at once on two CPUs, which makes such a test fail within minutes. Run it for the package of a test that is new or changed and has goroutines, waits or timeouts in it (`STRESS_PACKAGES=./internal/vfs`, `RUN=TestName`, `COUNT=20`). All packages run weekly in the `long test` workflow. When a test fails there or on a runner, do not only run it again: make it fail with the script, find which of the above it does, and fix that.
+
 ## Running tests locally
 
 Test runs have filled the memory and the disk of the machine more than once. Every local run of a test that starts a server, a container or a virtual machine is watched:

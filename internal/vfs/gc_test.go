@@ -588,7 +588,7 @@ func TestGCInBackground(t *testing.T) {
 	env.write(alice, a.Ino, 0, pattern(20_000, 1))
 	env.commit(a.Ino)
 	env.truncate(alice, a.Ino, 5000)
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for {
 		keys := env.segmentObjects()
 		last, _ := env.fs.LastGC()

@@ -66,11 +66,14 @@ func countObjects(t *testing.T, store objstore.Store, prefix string) int {
 	return n
 }
 
-func waitFor(t *testing.T, what string, cond func() bool) {
+func waitFor(t *testing.T, what string, cond func() bool, state ...func() string) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
 	for !cond() {
 		if time.Now().After(deadline) {
+			for _, fn := range state {
+				t.Log(fn())
+			}
 			t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -98,6 +101,11 @@ func TestReopenAfterCompaction(t *testing.T) {
 	// These stay in level 0, on top of the compacted files.
 	for i := range 5 {
 		mustCommit(t, s, fmt.Sprintf("b/%02d", i))
+	}
+	// A writer that goes on removes level 0 files while the next one
+	// reads them.
+	if err := s.Close(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 
 	next := openStore(t, mem, withFastCompaction)

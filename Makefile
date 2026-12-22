@@ -1,4 +1,4 @@
-.PHONY: clean test test-linux-client test-freebsd-client test-macos-client test-pjdfstest test-cthon test-nfstest test-xfstests test-pynfs test-soak test-tla bench install dist
+.PHONY: clean test test-linux-client test-freebsd-client test-macos-client test-pjdfstest test-cthon test-nfstest test-xfstests test-pynfs test-soak test-stress test-tla bench install dist
 
 nfs4s3: go.* *.go
 	go build -o $@ ./cmd/nfs4s3
@@ -67,6 +67,13 @@ test-soak:
 		SERVE_ARGS="--lease-time 15s --flush-interval 2s --segment-size 4MiB --gc-interval 15s --gc-grace 20s --gc-stray-age 30s" \
 		S3FAULT_ARGS="$(SOAK_S3FAULT_ARGS)" \
 		scripts/linux-client-test.sh
+
+# Looks for tests that fail now and then: runs the tests of every package
+# with the race detector, several copies at once on two CPUs. Needs docker.
+# STRESS_PACKAGES names the packages, COPIES, COUNT, CPUS and RUN are in the
+# script.
+test-stress:
+	scripts/stress-tests.sh $(STRESS_PACKAGES)
 
 # Model-checks the TLA+ specifications in tla/. Needs Java.
 test-tla:

@@ -637,7 +637,7 @@ func TestWriteBackpressure(t *testing.T) {
 
 	close(release)
 	// The client tries again, as the status asks it to.
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for {
 		r := c.run(putfh(fh), write(id, 200_000, unstable4, data, &w))
 		if r.status == OK {

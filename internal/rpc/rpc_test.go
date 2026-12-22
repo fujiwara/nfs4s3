@@ -66,7 +66,7 @@ func startServer(t *testing.T, modify ...func(*Server)) string {
 			if err != nil {
 				t.Errorf("Serve: %v", err)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(time.Minute):
 			t.Error("Serve did not return")
 		}
 	})
@@ -241,7 +241,7 @@ func TestRecordLimit(t *testing.T) {
 		if _, err := conn.Write(send); err != nil {
 			t.Fatal(err)
 		}
-		conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		conn.SetReadDeadline(time.Now().Add(time.Minute))
 		if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 			t.Errorf("%s: read after an oversized record: %v, want the connection closed", name, err)
 		}
@@ -280,7 +280,7 @@ func TestConcurrentConnections(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for {
 		mu.Lock()
 		n := len(closed)
@@ -364,7 +364,7 @@ func TestDrain(t *testing.T) {
 			} else {
 				select {
 				case <-canceled:
-				case <-time.After(10 * time.Second):
+				case <-time.After(time.Minute):
 					t.Fatal("the call was not canceled")
 				}
 				if r := <-results; r.err == nil {
@@ -376,7 +376,7 @@ func TestDrain(t *testing.T) {
 				if err != nil {
 					t.Errorf("Serve: %v", err)
 				}
-			case <-time.After(10 * time.Second):
+			case <-time.After(time.Minute):
 				t.Fatal("Serve did not return")
 			}
 			// The connection is closed in the end.

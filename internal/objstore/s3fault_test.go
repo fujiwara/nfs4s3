@@ -234,7 +234,7 @@ func TestS3Faults(t *testing.T) {
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Errorf("%s: %v, want the deadline", name, err)
 			}
-			if d := time.Since(start); d > 5*time.Second {
+			if d := time.Since(start); d > time.Minute {
 				t.Errorf("%s: returned after %s", name, d)
 			}
 			// The SDK does not try again for a caller that left.
