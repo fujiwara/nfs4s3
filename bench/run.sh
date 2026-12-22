@@ -120,12 +120,12 @@ fetch_results() {
     python3 bench/summarize.py "$results" >"$results/summary.md" || true
 }
 
-# session_end says when the newest SSO session of this machine ends, if
-# there is one: the run should fit into it, or someone should be there to
-# log in again.
+# session_end says when the SSO session of this machine ends, where that can
+# be told: a session that is renewed (one with a refresh token) has only the
+# end of its current token in the cache, which says nothing.
 session_end() {
     local newest
-    newest=$(jq -r 'select(.accessToken != null) | .expiresAt' ~/.aws/sso/cache/*.json 2>/dev/null | sort | tail -n 1)
+    newest=$(jq -r 'select(.accessToken != null and .refreshToken == null) | .expiresAt' ~/.aws/sso/cache/*.json 2>/dev/null | sort | tail -n 1)
     test -n "$newest" || return 0
     local left=$((($(date -d "$newest" +%s) - $(date +%s)) / 60))
     echo "the SSO session of this machine ends at $(date -d "$newest" +%H:%M), in $((left / 60)) h $((left % 60)) min"
