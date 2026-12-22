@@ -368,7 +368,33 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 		}
 		if err == nil && !warm {
 			start := time.Now()
-			if err = restore(ctx, opts.Logger, from, dbPath); err == nil {
+			for attempt := 1; ; attempt++ {
+				err = restore(ctx, opts.Logger, from, dbPath)
+				if !errors.Is(err, os.ErrNotExist) || attempt == restoreAttempts {
+					break
+				}
+				// The writer of the directory, as long as it does
+				// not know that it was replaced, compacts what it
+				// wrote and removes the level 0 files that it has
+				// compacted. The directory holds the same
+				// transactions in other files then: list them.
+				opts.Logger.Warn("a file of the sealed directory is gone, listing it again", "error", err)
+				from.final = nil
+				again, lerr := from.list(ctx)
+				if lerr != nil {
+					err = lerr
+					break
+				}
+				if !again.sealed || again.last != held.last {
+					err = fmt.Errorf("sqlitestore: %s was sealed after %d and now ends at %d", from.root, held.last, again.last)
+					break
+				}
+				held, from.final = again, again
+				if chain != nil {
+					chain = nextChain(h, held)
+				}
+			}
+			if err == nil {
 				// The time of a start grows with this.
 				var size int64
 				if info, serr := os.Stat(dbPath); serr == nil {
@@ -474,6 +500,10 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 	go s.settleLoop()
 	return s, nil
 }
+
+// restoreAttempts bounds how often a restore lists the sealed directory
+// again after a file of it was removed.
+const restoreAttempts = 5
 
 // nextChain is the chain of a directory that continues the one a head points
 // to, of which held is the listing after its seal.
