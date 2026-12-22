@@ -46,11 +46,14 @@ Locally, the client of FreeBSD 15.2 in a virtual machine, with `runat`:
 
 The test of the operations sends what the source of the client of macOS shows that it sends (`apple-oss-distributions/NFS`): the check at the mount, `OPENATTR` with `OPEN`, `WRITE`, `LOOKUP`, `READ`, `READDIR` and `REMOVE`. The client test of macOS mounts with `namedattr` and sets, lists, reads, replaces and removes attributes with `xattr`, one of them of 200 kB; it runs in the `long test` workflow.
 
+By hand, a Mac in use mounted with `namedattr` ran `scripts/macos-client-check.sh` against a server on another machine, with no error and no `._name` file. That Mac sets attributes on the files it creates: of 75,696 requests, 1,543 created or opened an attribute for writing, far more than the script sets itself, 746 looked one up, and 1,563 asked for the attributes of a file that had none and got `NFS4ERR_NOENT`, which is what saying `named_attr` of every file costs: 2% of the requests. The server logged no warning.
+
 No timings were taken.
 
 ## Not verified
 
-- A Mac in use with `namedattr`: whether the client then writes no `._name` files for the attributes macOS sets by itself, and how many more requests a file costs. The runner of GitHub Actions sets no such attributes on new files.
+- A Mac in daily use beyond the check script: the Finder, and applications that keep much in attributes.
+- Whether a file costs more or fewer requests with `namedattr` than with `._name` files.
 - Clients other than those of macOS and FreeBSD. Solaris was not tried.
 - Locks and share reservations on attributes, beyond that they are files.
 - What many attributes do to the time of a removal.
