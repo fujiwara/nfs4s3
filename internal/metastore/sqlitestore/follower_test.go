@@ -351,15 +351,15 @@ func TestFollowerReadsAhead(t *testing.T) {
 		}
 		return nil
 	})
-	start := time.Now()
 	s := promote(t, f)
-	took := time.Since(start)
 	slow.SetHook(nil)
 	if !has(t, s, fmt.Sprintf("behind/%03d", behind-1)) {
 		t.Fatal("the promoted follower does not have the last commit")
 	}
-	if most.Load() < 4 || took > behind*delay/2 {
-		t.Errorf("taking over %d commits behind took %v with at most %d requests at a time; one after the other takes %v",
-			behind, took, most.Load(), behind*delay)
+	// The requests that are under way together are counted, and no time
+	// is compared: on a busy machine the rest of a takeover hides what
+	// reading ahead gains.
+	if most.Load() < 4 {
+		t.Errorf("taking over %d commits behind had at most %d requests under way at a time", behind, most.Load())
 	}
 }

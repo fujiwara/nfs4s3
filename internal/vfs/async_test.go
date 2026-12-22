@@ -224,7 +224,7 @@ func TestAsyncAllFlushDoesNotHoldWriters(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Minute):
 		t.Error("a write waits for the flush that waits for S3")
 	}
 	select {

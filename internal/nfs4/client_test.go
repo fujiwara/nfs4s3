@@ -88,7 +88,7 @@ func startTestServer(t *testing.T, fs *vfs.FS, cfg Config) *testServer {
 			if err != nil {
 				t.Errorf("Serve: %v", err)
 			}
-		case <-time.After(10 * time.Second):
+		case <-time.After(time.Minute):
 			t.Error("Serve did not return")
 		}
 	})

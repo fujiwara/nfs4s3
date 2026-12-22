@@ -451,7 +451,7 @@ func TestBackgroundFlush(t *testing.T) {
 	env := newEnv(t, func(o *Options) { o.FlushInterval = 10 * time.Millisecond })
 	f := env.create(alice, RootIno, "f", 0o644)
 	env.write(alice, f.Ino, 0, pattern(10_000, 1))
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for env.fs.buffered.Load() != 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("the write was not flushed in the background")
@@ -487,7 +487,7 @@ func TestBufferLimit(t *testing.T) {
 	wantContent(t, env.readAll(alice, f.Ino), want)
 
 	close(release)
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(time.Minute)
 	for env.fs.buffered.Load() != 0 {
 		if time.Now().After(deadline) {
 			t.Fatal("the buffer was not flushed in the background")
@@ -648,7 +648,7 @@ func TestCachedReads(t *testing.T) {
 	}
 	waitAhead := func(what string, cond func() bool) {
 		t.Helper()
-		deadline := time.Now().Add(10 * time.Second)
+		deadline := time.Now().Add(time.Minute)
 		for !cond() {
 			if time.Now().After(deadline) {
 				t.Fatalf("timed out waiting for %s", what)
@@ -1121,7 +1121,7 @@ func TestInlineDataMovesToSegments(t *testing.T) {
 	}
 	puts := env.puts()
 	put(20000, 1000, 6)
-	for deadline := time.Now().Add(10 * time.Second); env.inlineBytes(f.Ino) != 0; time.Sleep(time.Millisecond) {
+	for deadline := time.Now().Add(time.Minute); env.inlineBytes(f.Ino) != 0; time.Sleep(time.Millisecond) {
 		if time.Now().After(deadline) {
 			t.Fatal("the inline data was not moved")
 		}
@@ -1237,7 +1237,7 @@ func TestInlineMoveMeetsChanges(t *testing.T) {
 // waitMoves waits until no inline data is on its way to a segment.
 func (e *testEnv) waitMoves() {
 	e.t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
 		moving := false
 		e.fs.inlMu.Lock()
 		for _, st := range e.fs.inl {

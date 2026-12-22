@@ -1,6 +1,7 @@
 # The tests that take long or need a virtual machine: clients of several
 # Linux distributions, of FreeBSD and of macOS on a mount, pjdfstest, Connectathon,
-# NFStest, xfstests, pynfs, and the soak test. They run once a week on main,
+# NFStest, xfstests, pynfs, the soak test, and the unit tests under load,
+# which finds the ones that fail now and then. They run once a week on main,
 # and when started by hand.
 name: long test
 on:
@@ -189,6 +190,32 @@ jobs:
         with:
           name: logs-${{ matrix.id }}
           path: .cache/linux-client/last-*
+          if-no-files-found: ignore
+
+  stress:
+    name: unit tests under load
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run the test
+        run: make test-stress
+        env:
+          COUNT: 2
+          KEEP: 1
+          TMPDIR: ${{ runner.temp }}
+
+      - name: Keep the logs
+        if: ${{ failure() || cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-stress
+          path: ${{ runner.temp }}/nfs4s3-stress.*/*.log
           if-no-files-found: ignore
 
   macos:

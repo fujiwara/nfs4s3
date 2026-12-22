@@ -24,6 +24,15 @@ type snapshotHold struct {
 	held chan struct{}
 	// pass is a directory whose snapshots arrive all the same.
 	pass string
+	// refused is a prefix of keys that are not written.
+	refused string
+}
+
+// refuse makes the writes under a prefix fail.
+func (s *snapshotHold) refuse(prefix string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.refused = prefix
 }
 
 func newSnapshotHold() *snapshotHold { return &snapshotHold{reads: newReads()} }
@@ -57,6 +66,12 @@ func (s *snapshotHold) releaseOnly(root string) {
 }
 
 func (s *snapshotHold) Put(ctx context.Context, key string, body io.Reader, opts objstore.PutOptions) (string, error) {
+	s.mu.Lock()
+	refused := s.refused != "" && strings.HasPrefix(key, s.refused)
+	s.mu.Unlock()
+	if refused {
+		return "", fmt.Errorf("the test refuses %s", key)
+	}
 	for strings.Contains(key, "/ltx/9/") {
 		s.mu.Lock()
 		held := s.held
@@ -154,19 +169,36 @@ func TestChain(t *testing.T) {
 		t.Error("the writer that was replaced committed")
 	}
 
+	// The writers that were replaced stop here. One that goes on adds to
+	// its directory whenever it likes, also after the directory was
+	// removed: the first compacts on the clock, the second has a snapshot
+	// and a commit on their way. What they leave then is for the next
+	// writer to remove, and nothing this test can count.
+	for _, replaced := range []*Store{a, b} {
+		_ = replaced.Close(context.Background())
+	}
 	store.release()
 	waitFor(t, "the chain to be cut", func() bool { return len(headOf(t, store).Chain) == 0 })
 	if n := countObjects(t, store, c.root+"/ltx/9/"); n == 0 {
 		t.Error("the chain was cut and the directory of the writer has no snapshot")
 	}
-	// The snapshot of the writer that was replaced can arrive after its
-	// directory was removed. The next writer removes it.
 	waitFor(t, "the directories of the chain to be removed", func() bool {
-		return files(t, store, a.root) == 0 && files(t, store, b.root) <= 1
+		return files(t, store, a.root) == 0 && files(t, store, b.root) == 0
+	}, func() string {
+		var keys []string
+		for obj, err := range store.List(t.Context(), generationsRoot(testPrefix)) {
+			if err == nil {
+				keys = append(keys, obj.Key)
+			}
+		}
+		return fmt.Sprintf("a=%s b=%s c=%s, left: %q", a.root, b.root, c.root, keys)
 	})
 	mustCommit(t, c, "after")
 
-	// Now the directory of the writer alone holds everything.
+	// Now the directory of the writer alone holds everything. The next
+	// writer continues it, and does not come to cut its chain before the
+	// head is read here.
+	store.hold()
 	d := openStore(t, store)
 	if got := headOf(t, store); len(got.Chain) != 1 || got.Chain[0].Generation != 3 {
 		t.Errorf("the head after the cut and a takeover is %+v, want the directory 4 that continues 3", got)
@@ -214,9 +246,10 @@ func TestChainOfAReplacedWriter(t *testing.T) {
 // has the last transaction of the directory before: Litestream reads that
 // one from the file that tells it where the database is.
 func TestChainCompaction(t *testing.T) {
-	// The first writer does not compact by itself: its level 1 runs on
-	// the clock, every 30 s by default, and would make this the other case
-	// when the test happens to run across such a moment.
+	// The first writer does not get to compact: Litestream compacts on
+	// the clock, every 30 s by default, and once when it starts, which on
+	// a busy machine is after the commits. Either would make this the
+	// other case, so the store refuses the files of its level 1.
 	t.Run("the directory before has only level 0 files", func(t *testing.T) {
 		testChainCompaction(t, func(o *Options) {
 			o.Compaction = Compaction{Intervals: []time.Duration{24 * time.Hour}}
@@ -233,6 +266,10 @@ func testChainCompaction(t *testing.T, first func(*Options), compacted bool) {
 	store := newSnapshotHold()
 	t.Cleanup(store.release)
 	a := openStore(t, store, first)
+	if !compacted {
+		// Before its first commit the writer has nothing to compact.
+		store.refuse(a.root + "/ltx/1/")
+	}
 	commitTen(t, a, "a")
 	// The last transaction of the first writer fills pages of its own.
 	big := bytes.Repeat([]byte("0123456789abcdef"), 4096)
@@ -261,6 +298,17 @@ func testChainCompaction(t *testing.T, first func(*Options), compacted bool) {
 		waitFor(t, "the first writer to compact its last transaction", func() bool { return level1(a, covers) })
 	}
 	store.hold()
+	// A writer that goes on after its last commit of this test removes the
+	// level 0 files that it has compacted, also while the next one reads
+	// its directory: that one then begins again, and on a busy machine
+	// gives up.
+	stop := func(s *Store) {
+		t.Helper()
+		if err := s.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stop(a)
 
 	b := openStore(t, store, withFastCompaction)
 	commitTen(t, b, "b")
@@ -271,8 +319,17 @@ func testChainCompaction(t *testing.T, first func(*Options), compacted bool) {
 	} else {
 		waitFor(t, "a compaction over the last transaction of the directory before", func() bool {
 			return level1(b, covers)
+		}, func() string {
+			var keys []string
+			for obj, err := range store.List(t.Context(), generationsRoot(testPrefix)) {
+				if err == nil {
+					keys = append(keys, obj.Key)
+				}
+			}
+			return fmt.Sprintf("the last transaction is %s, the writer has %s, there are: %q", last, b.root, keys)
 		})
 	}
+	stop(b)
 
 	c := openStore(t, store)
 	got, err := c.Get(t.Context(), []byte("big"))
