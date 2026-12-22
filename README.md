@@ -1,6 +1,6 @@
 # nfs4s3
 
-An NFSv4.1 server (with the operations of NFSv4.2 for sparse files, copies and extended attributes) that keeps everything in S3: Amazon S3, or a compatible store with conditional writes. A single Go process serves one file system; metadata is a SQLite database replicated to S3, and file data goes to immutable segments in S3. The local disk holds only caches and temporary files, so the machine is disposable.
+An NFSv4.1 and NFSv4.2 server that keeps everything in S3: Amazon S3, or a compatible store with conditional writes. A single Go process serves one file system; metadata is a SQLite database replicated to S3, and file data goes to immutable segments in S3. The local disk holds only caches and temporary files, so the machine is disposable.
 
 The design is described in [docs/design.md](docs/design.md), and the decisions behind it in [docs/ADR/](docs/ADR/). How it compares with EFS, ZeroFS and Mountpoint for Amazon S3 is in [docs/comparison.md](docs/comparison.md).
 
@@ -20,7 +20,7 @@ Work in progress. The server can be mounted, clients keep their open files and l
 | `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles, the consistency check, and the garbage collection |
 | `internal/xdr` | XDR encoder and decoder |
 | `internal/rpc` | ONC RPC server over TCP with AUTH_SYS |
-| `internal/nfs4` | NFSv4.1 server, with the operations of NFSv4.2 for sparse files, copies and extended attributes: COMPOUND, sessions with a reply cache, attributes, named attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
+| `internal/nfs4` | NFSv4.1 and NFSv4.2 server: COMPOUND, sessions with a reply cache, attributes, named attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
 
 What the system is and how its parts fit is in [docs/design.md](docs/design.md); why each thing was decided, and what was measured, in the ADRs of [docs/ADR/](docs/ADR/).
 
@@ -115,7 +115,7 @@ The metrics, all prefixed `nfs4s3.`:
 
 | Metric | |
 | --- | --- |
-| `nfs.operations{op,status}`, `nfs.operation.duration{op}` | NFSv4.1 operations. `status` is the number of the NFS status: `0` is success, `10008` (`NFS4ERR_DELAY`) is what clients get while S3 fails or the write buffer is full. The duration of `WRITE` also has `stable`: `unstable` writes only fill the buffer, `file_sync` and `data_sync` ones wait for S3 |
+| `nfs.operations{op,status}`, `nfs.operation.duration{op}` | NFSv4 operations. `status` is the number of the NFS status: `0` is success, `10008` (`NFS4ERR_DELAY`) is what clients get while S3 fails or the write buffer is full. The duration of `WRITE` also has `stable`: `unstable` writes only fill the buffer, `file_sync` and `data_sync` ones wait for S3 |
 | `lock.wait.duration{lock}` | Time operations waited for a lock inside the server: `inode_read`, `inode_write` (a flush holds it while it waits for S3) and `file_flush` |
 | `nfs.clients`, `nfs.sessions`, `nfs.opens`, `nfs.locks`, `nfs.grace` | State held for clients, and whether the grace period after a start is on |
 | `s3.requests{op,result}`, `s3.request.duration{op,size}` | Requests to S3 as the server makes them: a multipart upload is one `put`, and the retries of the SDK are not counted. `size` is the bound the uploaded or downloaded bytes are under: `64KiB`, `1MiB`, `16MiB` or `more` |

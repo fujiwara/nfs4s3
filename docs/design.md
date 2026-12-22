@@ -4,7 +4,7 @@ This document describes the current design of nfs4s3. The decisions and their re
 
 ## Overview
 
-nfs4s3 is an NFSv4.1 server, written in Go, that runs as a single process and keeps a file system in an S3 bucket. S3 is the only durable store. Metadata is an ordered key-value store, held in a SQLite database that is replicated to S3; file data is in immutable segments in S3. The local disk holds a working copy of the metadata and caches, all of which are rebuilt from S3, so the machine is disposable.
+nfs4s3 is an NFSv4.1 and NFSv4.2 server, written in Go, that runs as a single process and keeps a file system in an S3 bucket. S3 is the only durable store. Metadata is an ordered key-value store, held in a SQLite database that is replicated to S3; file data is in immutable segments in S3. The local disk holds a working copy of the metadata and caches, all of which are rebuilt from S3, so the machine is disposable.
 
 ### What it promises
 
@@ -16,7 +16,7 @@ nfs4s3 is an NFSv4.1 server, written in Go, that runs as a single process and ke
 
 ### Scope
 
-- NFSv4.1, and of NFSv4.2 the operations for sparse files ([ADR 0035](ADR/0035-nfs42-sparse-files.md)). A Linux client that names no version mounts with 4.2.
+- NFSv4.1 and NFSv4.2. Of what 4.2 adds: the operations for sparse files ([ADR 0035](ADR/0035-nfs42-sparse-files.md)), copies and clones within the server ([ADR 0036](ADR/0036-copy-on-the-s3-side.md), [ADR 0037](ADR/0037-clone-shares-segments.md)) and extended attributes ([ADR 0038](ADR/0038-extended-attributes.md)). A Linux client that names no version mounts with 4.2.
 - Reads, writes and POSIX semantics with mode bits.
 - Share reservations and byte-range locks.
 - One file system per process. Several file systems are several processes, each with its own key prefix.
@@ -39,12 +39,12 @@ nfs4s3 is an NFSv4.1 server, written in Go, that runs as a single process and ke
 ## Architecture
 
 ```
-  NFS clients (Linux, NFSv4.1)
+  NFS clients (NFSv4.1, NFSv4.2)
         |
 +-------|----------------------------------------------------------+
 |  Transport: TCP, ONC RPC, XDR, AUTH_SYS                          |
 |       |                                                          |
-|  NFSv4.1: COMPOUND, sessions, reply cache                        |
+|  NFSv4: COMPOUND, sessions, reply cache                          |
 |       |                    |                                     |
 |  Client state              |                                     |
 |  (clients, leases,         |                                     |
@@ -278,7 +278,7 @@ The write verifier is random at every start. A client that sees it change sends 
 - Unchanged in every mode: data is uploaded before the metadata that refers to it; inode numbers are reserved with a commit that waits; the records of clients and of repeated requests are committed as in the default mode; the garbage collection waits until what it read is in S3.
 - A client that holds a file open across a crash that took the file back gets `ESTALE`.
 
-## NFSv4.1
+## NFSv4.1 and NFSv4.2
 
 The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](ADR/0004-m2-nfs41-protocol.md)). The XDR code is written by hand, with a limit on every variable-length item, and the decoders are fuzzed.
 

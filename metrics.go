@@ -128,9 +128,9 @@ func newMetrics(provider metric.MeterProvider) (*metrics, error) {
 		return h
 	}
 	m.nfsOps = counter("nfs4s3.nfs.operations",
-		"NFSv4.1 operations, by operation and status (nfsstat4; 0 is success, 10008 is NFS4ERR_DELAY).", "{operation}")
+		"NFSv4 operations, by operation and status (nfsstat4; 0 is success, 10008 is NFS4ERR_DELAY).", "{operation}")
 	m.nfsDuration = duration("nfs4s3.nfs.operation.duration",
-		"Time to execute an NFSv4.1 operation. COMMIT, and the operations that change metadata, include the wait for S3.")
+		"Time to execute an NFSv4 operation. COMMIT, and the operations that change metadata, include the wait for S3.")
 	m.s3Requests = counter("nfs4s3.s3.requests",
 		"Requests to the object store as the server makes them, by operation and result. Retries inside the SDK are not counted, and a multipart upload counts as one put.", "{request}")
 	m.s3Duration = duration("nfs4s3.s3.request.duration",
