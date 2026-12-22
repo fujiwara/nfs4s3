@@ -24,6 +24,7 @@ const (
 	opLookup            = 15
 	opLookupp           = 16
 	opOpen              = 18
+	opOpenattr          = 19
 	opNverify           = 17
 	opOpenDowngrade     = 21
 	opPutfh             = 22
@@ -83,7 +84,7 @@ const (
 var opNames = map[uint32]string{
 	opAccess: "ACCESS", opClose: "CLOSE", opCommit: "COMMIT", opCreate: "CREATE",
 	opGetattr: "GETATTR", opGetfh: "GETFH", opLink: "LINK", opLookup: "LOOKUP",
-	opLookupp: "LOOKUPP", opOpen: "OPEN", opOpenDowngrade: "OPEN_DOWNGRADE",
+	opLookupp: "LOOKUPP", opOpen: "OPEN", opOpenattr: "OPENATTR", opOpenDowngrade: "OPEN_DOWNGRADE",
 	opPutfh: "PUTFH", opPutpubfh: "PUTPUBFH", opPutrootfh: "PUTROOTFH", opRead: "READ",
 	opReaddir: "READDIR", opReadlink: "READLINK", opRemove: "REMOVE", opRename: "RENAME",
 	opRestorefh: "RESTOREFH", opSavefh: "SAVEFH", opSecinfo: "SECINFO", opSetattr: "SETATTR",
@@ -175,6 +176,9 @@ const (
 	nf4Lnk  = 5
 	nf4Sock = 6
 	nf4Fifo = 7
+	// A directory of named attributes, and a named attribute.
+	nf4Attrdir   = 8
+	nf4Namedattr = 9
 )
 
 // Attribute numbers (RFC 8881, section 5).

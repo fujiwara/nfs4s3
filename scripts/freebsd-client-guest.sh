@@ -147,6 +147,26 @@ test "$(cat $mnt/locked)" = "$(printf 'before\nafter')"
 ls -la $mnt
 rm $mnt/locked
 
+# Named attributes: runat runs a command in the directory of the named
+# attributes of a file, where each attribute is a file.
+echo x >$mnt/attr
+runat -- $mnt/attr cp /etc/services services
+runat -- $mnt/attr cp /tmp/big large
+runat -- $mnt/attr ls -la
+test "$(runat -- $mnt/attr ls | sort | tr '\n' ' ')" = "large services "
+runat -- $mnt/attr cat services | cmp - /etc/services
+runat -- $mnt/attr cat large | cmp - /tmp/big
+runat -- $mnt/attr rm services
+test "$(runat -- $mnt/attr ls)" = large
+# No listing of the directory of the file shows them, and they move with it.
+test -z "$(ls -A $mnt | grep -v -x -e attr -e big -e clone -e many -e dir -e private)"
+mv $mnt/attr $mnt/attr-moved
+runat -- $mnt/attr-moved cat large | cmp - /tmp/big
+mkdir $mnt/attr-dir
+runat -- $mnt/attr-dir cp /etc/services services
+runat -- $mnt/attr-dir cat services | cmp - /etc/services
+rmdir $mnt/attr-dir
+
 # Everything is still there after the cache of the client is gone.
 sum_before=$(cd $mnt && find . -type f -print0 | sort -z | xargs -0 sha256 -q | sha256 -q)
 umount $mnt
@@ -154,7 +174,8 @@ mount_nfs
 sum_after=$(cd $mnt && find . -type f -print0 | sort -z | xargs -0 sha256 -q | sha256 -q)
 test "$sum_before" = "$sum_after"
 cmp /tmp/big $mnt/big
-rm -rf $mnt/clone $mnt/many $mnt/dir $mnt/private $mnt/big
+runat -- $mnt/attr-moved cat large | cmp - /tmp/big
+rm -rf $mnt/clone $mnt/many $mnt/dir $mnt/private $mnt/big $mnt/attr-moved
 test -z "$(ls -A $mnt)"
 umount $mnt
 echo NFS4S3-TEST-DONE

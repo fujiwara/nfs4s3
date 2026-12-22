@@ -83,8 +83,14 @@ var (
 	settableAttrs = newBitmap(attrSize, attrMode, attrOwner, attrOwnerGroup, attrTimeAccessSet, attrTimeModifySet)
 )
 
-func fileType(t vfs.FileType) uint32 {
-	switch t {
+func fileType(a *vfs.Attr) uint32 {
+	switch a.Role {
+	case vfs.RoleAttrDir:
+		return nf4Attrdir
+	case vfs.RoleNamedAttr:
+		return nf4Namedattr
+	}
+	switch a.Type {
 	case vfs.TypeRegular:
 		return nf4Reg
 	case vfs.TypeDirectory:
@@ -128,7 +134,7 @@ func (s *Server) encodeFattr(e *xdr.Encoder, request bitmap, a *vfs.Attr, statfs
 		case attrSupportedAttrs:
 			encodeBitmap(e, supportedAttrs)
 		case attrType:
-			e.Uint32(fileType(a.Type))
+			e.Uint32(fileType(a))
 		case attrFHExpireType:
 			e.Uint32(0) // FH4_PERSISTENT
 		case attrChange:
@@ -140,7 +146,14 @@ func (s *Server) encodeFattr(e *xdr.Encoder, request bitmap, a *vfs.Attr, statfs
 		case attrLinkSupport, attrSymlinkSupport, attrUniqueHandles, attrCansettime,
 			attrCasePreserving, attrChownRestricted, attrHomogeneous, attrNoTrunc:
 			e.Bool(true)
-		case attrNamedAttr, attrCaseInsensitive:
+		case attrNamedAttr:
+			// "It may have": true for everything that can have named
+			// attributes, whether it has any. The client of macOS
+			// keeps a "no" for up to a minute and answers from it
+			// that there is no attribute, also right after it set the
+			// first one. With "yes" it asks, and finds none.
+			e.Bool(a.Role == vfs.RolePlain)
+		case attrCaseInsensitive:
 			e.Bool(false)
 		case attrFSID:
 			e.Uint64(s.fs.ID())

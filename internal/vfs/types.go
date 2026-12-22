@@ -33,6 +33,27 @@ func (t FileType) valid() bool {
 	return t >= TypeRegular && t <= TypeBlockDevice
 }
 
+// Role is what an inode is among the named attributes of a file.
+type Role uint8
+
+const (
+	RolePlain     Role = iota // a file, a directory or another object with a name
+	RoleAttrDir               // the directory of the named attributes of an inode
+	RoleNamedAttr             // a named attribute
+)
+
+func (r Role) valid(t FileType) bool {
+	switch r {
+	case RolePlain:
+		return true
+	case RoleAttrDir:
+		return t == TypeDirectory
+	case RoleNamedAttr:
+		return t == TypeRegular
+	}
+	return false
+}
+
 // Permission and mode bits, as in POSIX.
 const (
 	ModeSetUID uint32 = 0o4000
@@ -83,6 +104,7 @@ type Attr struct {
 	Ctime      time.Time
 	Change     uint64 // grows whenever the content or the attributes change
 	Generation uint32
+	Role       Role
 }
 
 // SetAttr lists the attributes FS.SetAttr changes. Nil fields are left

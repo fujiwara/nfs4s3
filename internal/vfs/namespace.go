@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/segment"
@@ -212,6 +213,14 @@ func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n 
 	if err := checkAccess(cred, d, AccessWrite); err != nil {
 		return Attr{}, false, ChangeInfo{}, err
 	}
+	switch d.Role {
+	case RoleAttrDir:
+		if err := fs.newNamedAttr(ctx, d, n); err != nil {
+			return Attr{}, false, ChangeInfo{}, err
+		}
+	case RoleNamedAttr:
+		return Attr{}, false, ChangeInfo{}, ErrNotDir
+	}
 
 	now := fs.now()
 	n.Ino = ino
@@ -240,6 +249,9 @@ func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n 
 		n.Nlink = 2
 		n.Parent = dir
 		d.Nlink++
+	}
+	if n.Role == RoleNamedAttr {
+		n.governs = d.governs
 	}
 	cinfo := ChangeInfo{Before: d.Change}
 	fs.touchModified(d)
@@ -284,6 +296,10 @@ func (fs *FS) Link(ctx context.Context, cred Cred, ino, dir uint64, name string)
 	}
 	if n.Type == TypeDirectory {
 		return ChangeInfo{}, ErrPerm
+	}
+	// A named attribute has one name, in the directory of its file.
+	if n.Role != RolePlain || d.Role != RolePlain {
+		return ChangeInfo{}, ErrCrossDevice
 	}
 	if err := checkAccess(cred, d, AccessWrite|AccessExecute); err != nil {
 		return ChangeInfo{}, err
@@ -331,6 +347,13 @@ type entryRef struct {
 type lockedEntry struct {
 	dirent
 	found bool
+	// attrs are the directory of named attributes of the inode and the
+	// attributes in it: they go away with the inode, under their locks.
+	attrs []uint64
+}
+
+func (e lockedEntry) same(o lockedEntry) bool {
+	return e.dirent == o.dirent && e.found == o.found && slices.Equal(e.attrs, o.attrs)
 }
 
 func (fs *FS) lockEntries(ctx context.Context, refs ...entryRef) ([]lockedEntry, func(), error) {
@@ -343,6 +366,11 @@ func (fs *FS) lockEntries(ctx context.Context, refs ...entryRef) ([]lockedEntry,
 				return nil, err
 			}
 			got[i] = lockedEntry{dirent: de, found: found}
+			if found {
+				if got[i].attrs, err = fs.namedAttrInos(ctx, de.Ino); err != nil {
+					return nil, err
+				}
+			}
 		}
 		return got, nil
 	}
@@ -356,6 +384,7 @@ func (fs *FS) lockEntries(ctx context.Context, refs ...entryRef) ([]lockedEntry,
 			inos = append(inos, ref.dir)
 			if entries[i].found {
 				inos = append(inos, entries[i].Ino)
+				inos = append(inos, entries[i].attrs...)
 			}
 		}
 		unlock := fs.lock(inos...)
@@ -366,7 +395,7 @@ func (fs *FS) lockEntries(ctx context.Context, refs ...entryRef) ([]lockedEntry,
 		}
 		same := true
 		for i := range entries {
-			same = same && entries[i] == again[i]
+			same = same && entries[i].same(again[i])
 		}
 		if same {
 			return entries, unlock, nil
@@ -456,7 +485,7 @@ func (fs *FS) unlink(ctx context.Context, b *metastore.Batch, d, n *inode) error
 		putInode(b, n)
 		return nil
 	}
-	if fs.held(n.Ino) {
+	if fs.held(n.Ino) && n.Role == RolePlain {
 		// Someone has the file open: it lives on without a name until
 		// they are done. The mark lets a restart find it.
 		fs.touch(n)
@@ -471,6 +500,9 @@ func (fs *FS) unlink(ctx context.Context, b *metastore.Batch, d, n *inode) error
 func (fs *FS) deleteInode(ctx context.Context, b *metastore.Batch, n *inode) error {
 	b.Delete(inodeKey(n.Ino))
 	if err := fs.removeXattrs(ctx, b, n); err != nil {
+		return err
+	}
+	if err := fs.removeNamedAttrs(ctx, b, n); err != nil {
 		return err
 	}
 	if n.Type == TypeRegular {
@@ -524,6 +556,11 @@ func (fs *FS) Rename(ctx context.Context, cred Cred, srcDir uint64, srcName stri
 		if dd, err = fs.getDir(ctx, dstDir); err != nil {
 			return src, dst, err
 		}
+	}
+	// A named attribute stays with its file, and nothing else gets among
+	// the attributes.
+	if (sd.Role != RolePlain || dd.Role != RolePlain) && sd != dd {
+		return src, dst, ErrCrossDevice
 	}
 	if err := checkAccess(cred, sd, AccessExecute); err != nil {
 		return src, dst, err

@@ -26,7 +26,7 @@ nfs4s3 is an NFSv4.1 server, written in Go, that runs as a single process and ke
 
 - More than one serving node. A standby prepares to take over and serves nothing.
 - NFSv3, NFSv4.0, NFSv4.2.
-- Delegations, pNFS, named attributes.
+- Delegations, pNFS.
 - Kerberos, RPC over TLS.
 - NFSv4 ACLs.
 
@@ -127,7 +127,7 @@ Keys are binary: one byte for the kind, then big-endian integers, so that the by
 
 | Kind | Key | Value |
 | --- | --- | --- |
-| `I` | inode number | The inode: type, mode, owner, size, link count, times, change attribute, generation, device numbers, target of a symbolic link, parent of a directory, verifier of an exclusive create |
+| `I` | inode number | The inode: type, mode, owner, size, link count, times, change attribute, generation, device numbers, target of a symbolic link, parent of a directory, verifier of an exclusive create, the directory of its named attributes, or the inode that a named attribute belongs to |
 | `D` | parent inode, hash of the name, name | Inode number and type of the entry |
 | `E` | inode, offset in the file | An extent: where the data is in a segment, or the data itself (inline) |
 | `S` | segment ID | Size and creation time of the segment |
@@ -304,7 +304,7 @@ The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](
 | Group | Operations |
 | --- | --- |
 | Clients and sessions | `EXCHANGE_ID`, `CREATE_SESSION`, `SEQUENCE`, `DESTROY_SESSION`, `DESTROY_CLIENTID`, `BIND_CONN_TO_SESSION`, `RECLAIM_COMPLETE` |
-| File handles and lookup | `PUTROOTFH`, `PUTFH`, `GETFH`, `SAVEFH`, `RESTOREFH`, `LOOKUP`, `LOOKUPP`, `GETATTR`, `ACCESS`, `SECINFO`, `SECINFO_NO_NAME`, `VERIFY`, `NVERIFY` |
+| File handles and lookup | `PUTROOTFH`, `PUTFH`, `GETFH`, `SAVEFH`, `RESTOREFH`, `LOOKUP`, `LOOKUPP`, `OPENATTR`, `GETATTR`, `ACCESS`, `SECINFO`, `SECINFO_NO_NAME`, `VERIFY`, `NVERIFY` |
 | Namespace | `CREATE`, `REMOVE`, `RENAME`, `LINK`, `READDIR`, `READLINK`, `SETATTR` |
 | Files | `OPEN`, `OPEN_DOWNGRADE`, `CLOSE`, `READ`, `WRITE`, `COMMIT` |
 | Sparse files (4.2) | `SEEK`, `DEALLOCATE`, `ALLOCATE`, `READ_PLUS` |
@@ -325,12 +325,25 @@ The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](
 
 ### Extended attributes
 
-A regular file and a directory have extended attributes: pairs of a name and a value that the server stores and gives no meaning to ([ADR 0038](ADR/0038-extended-attributes.md)). They are those of NFSv4.2 (RFC 8276), which a client of Linux shows as `user.<name>`; the named attributes of NFSv4 are not there.
+A regular file and a directory have extended attributes: pairs of a name and a value that the server stores and gives no meaning to ([ADR 0038](ADR/0038-extended-attributes.md)). They are those of NFSv4.2 (RFC 8276), which a client of Linux shows as `user.<name>`. The named attributes of NFSv4 are another store (below): neither shows what the other holds.
 
 - An attribute is a key of the metadata, and its value is in the metadata: no segment, no request to S3 but the commit. A name has up to 255 bytes, a value up to 64 KiB, an inode up to 1024 attributes.
 - Reading and listing take the right to read the file, setting and removing the right to write it. `ACCESS` answers for both.
 - A change of an attribute changes the change attribute and the time of the last change of the inode, not its modification time. The inode counts its attributes, and they are deleted with it in the same commit.
 - A list is returned in the order of the names, in as many replies as the client's limit asks for. A list that changes between two replies can miss or repeat a name.
+
+### Named attributes
+
+An inode has named attributes, those of NFSv4 (`OPENATTR`), which the clients of macOS and FreeBSD use ([ADR 0039](ADR/0039-named-attributes.md)). `OPENATTR` gives the directory of the attributes of a file, and each attribute is a file in it that is looked up, listed, opened, read, written, locked and removed with the operations for files. The types of the two are reported as attribute directory and named attribute.
+
+- The directory and the attributes are inodes. The inode of the file names its directory; the directory and each attribute name the file. No listing of a directory shows them.
+- An attribute has any size: its data is in extents like that of a file, inline when it is small.
+- **The file decides who may use its attributes.** Whoever may read the file may look up, list and read them; whoever may write it, and its owner, may create, write and remove them. The mode and the owner that an attribute reports are those of its creation and decide nothing, so the attributes follow a change of the mode or the owner of the file.
+- A directory of attributes holds attributes only: no directory, no link, no other kind of file, and no rename into it or out of it. An attribute has no attributes. An inode has up to 1024.
+- **The attributes are deleted in the commit that deletes their inode**, with their data: for a file that is removed while open, when it is closed. That commit takes the locks of the attributes, so a write to one of them that happens at the same time leaves nothing behind.
+- An attribute that is removed while open is deleted at once, and so is one whose file is deleted: the open gets `NFS4ERR_STALE` from then on.
+- The directory is made by the first `OPENATTR` that asks for it, and stays when the last attribute is removed.
+- **`named_attr` is true for every file and directory**, whether it has attributes: a client that is told "none" may keep that answer and not ask again when it has set one. A client that asks about a file without attributes gets `NFS4ERR_NOENT` from `OPENATTR`.
 
 ### A request that is sent again after a restart
 
@@ -403,6 +416,7 @@ A file handle holds a version, the ID of the file system, the inode number, the 
 ### Locking inside the server
 
 - An operation takes the locks of all inodes it changes, in one total order, and holds them until its commit is in S3. So no other operation acts on a change that a crash can take back. The cost is that changes to one directory go one upload after the other.
+- An operation that deletes an inode takes the locks of its named attributes and of their directory as well. It finds them before it has the locks, so it looks again under the locks and starts over when they changed.
 - A rename across directories first takes one lock for the whole file system, which keeps the check against loops and the change of parents apart.
 - Background work that moves data (repacking, merging, the move of inline data) reads without a lock, uploads its copy, and commits under the lock of the file only where the file still holds exactly what it read.
 

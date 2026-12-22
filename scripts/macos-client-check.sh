@@ -6,7 +6,10 @@
 #
 #   sh macos-client-check.sh SERVER[:PORT]
 #
-# MOUNT_OPTS adds mount options, such as "nouserxattr".
+# MOUNT_OPTS adds mount options. The mount has the option namedattr, with
+# which the client keeps extended attributes on the server, as named
+# attributes; NAMEDATTR=0 leaves it out, and the client keeps them in files
+# "._name" then, as it does by default.
 #
 # It mounts the server on a new directory (sudo asks for the password).
 # With RESTART=1 it stops in the middle to have the server killed and
@@ -24,8 +27,10 @@ sw_vers
 tmp=$(mktemp -d)
 mnt=$tmp/mnt
 mkdir "$mnt"
+namedattr=,namedattr
+if [ "${NAMEDATTR:-1}" = 0 ]; then namedattr=; fi
 mount_nfs() {
-    sudo mount -t nfs -o "vers=4.1,port=$port${MOUNT_OPTS:+,$MOUNT_OPTS}" "$server:/" "$mnt"
+    sudo mount -t nfs -o "vers=4.1,port=$port$namedattr${MOUNT_OPTS:+,$MOUNT_OPTS}" "$server:/" "$mnt"
 }
 mount_nfs
 trap 'cd /; sudo umount "$mnt" || true' EXIT
@@ -78,9 +83,9 @@ mkdir "$top/many"
 for i in $(seq 300); do echo "file $i" >"$top/many/f$i"; done
 test "$(ls "$top/many" | wc -l | tr -d ' ')" = 300
 tar -C "$top" -cf "$tmp/many.tar" many
-# -f: the client keeps extended attributes in a file "._name" and removes
-# it together with the file, so rm finds some of the names it listed gone,
-# and asks.
+# -f: without named attributes the client keeps extended attributes in a
+# file "._name" and removes it together with the file, so rm finds some of
+# the names it listed gone, and asks.
 rm -rf "$top/many"
 test ! -e "$top/many"
 tar -C "$top" -xf "$tmp/many.tar"
@@ -99,12 +104,15 @@ for c in 1 2 3; do
     git -C "$src" commit -q -m "commit $c"
 done
 git clone -q "$src" "$top/clone"
-# The server has no extended attributes, and macOS sets some on the files
-# it creates, so the client keeps them in files "._name" next to them. git
+# macOS sets extended attributes on the files it creates. Without named
+# attributes the client keeps them in files "._name" next to them, and git
 # takes those in .git for objects and references that are broken: its
 # check cannot pass then, though the repository is whole.
 appledouble=$(find "$top" -name '._*' | wc -l | tr -d ' ')
 echo "files of extended attributes (._*): $appledouble"
+if [ -n "$namedattr" ]; then
+    test "$appledouble" = 0
+fi
 if [ "$appledouble" = 0 ]; then
     git -C "$top/clone" fsck --strict
 fi
@@ -115,10 +123,37 @@ echo change >>"$top/clone/f1.txt"
 git -C "$top/clone" -c user.email=test@example.org -c user.name=test commit -q -am "on nfs"
 git -C "$top/clone" log --oneline -n 2
 
-# Extended attributes: the server has none, so the client keeps them in a
-# file next to the file, or refuses.
+# Extended attributes. With named attributes they are on the server: no
+# file next to the file, any size, and they go where the file goes.
+# Without, the client keeps them in a file next to the file, or refuses.
 echo x >"$top/attr"
-if xattr -w org.example.test value "$top/attr"; then
+if [ -n "$namedattr" ]; then
+    xattr -w org.example.test value "$top/attr"
+    test "$(xattr -p org.example.test "$top/attr")" = value
+    xattr -w org.example.other "" "$top/attr"
+    xattr "$top/attr" | grep -qx org.example.test
+    xattr "$top/attr" | grep -qx org.example.other
+    test ! -e "$top/._attr"
+    # Larger than an extended attribute of NFSv4.2 may be.
+    large=$(head -c 200000 /dev/zero | tr '\0' v)
+    xattr -w org.example.large "$large" "$top/attr"
+    test "$(xattr -p org.example.large "$top/attr" | tr -d '\n' | wc -c | tr -d ' ')" = 200000
+    xattr -w org.example.test changed "$top/attr"
+    test "$(xattr -p org.example.test "$top/attr")" = changed
+    xattr -d org.example.other "$top/attr"
+    if xattr -p org.example.other "$top/attr"; then
+        echo "an attribute that was removed is still there"
+        exit 1
+    fi
+    mv "$top/attr" "$top/attr-moved"
+    test "$(xattr -p org.example.test "$top/attr-moved")" = changed
+    cp -p "$top/attr-moved" "$top/attr-copy"
+    test "$(xattr -p org.example.test "$top/attr-copy")" = changed
+    mkdir "$top/attr-dir"
+    xattr -w org.example.test of-a-directory "$top/attr-dir"
+    test "$(xattr -p org.example.test "$top/attr-dir")" = of-a-directory
+    test -z "$(find "$top" -name '._*')"
+elif xattr -w org.example.test value "$top/attr"; then
     test "$(xattr -p org.example.test "$top/attr")" = value
     ls -la "$top" | grep attr
 fi
@@ -174,6 +209,10 @@ sudo umount "$mnt"
 mount_nfs
 sum_after=$(sum)
 test "$sum_before" = "$sum_after"
+if [ -n "$namedattr" ]; then
+    test "$(xattr -p org.example.test "$top/attr-moved")" = changed
+    test "$(xattr -p org.example.large "$top/attr-moved" | tr -d '\n' | wc -c | tr -d ' ')" = 200000
+fi
 cmp "$tmp/big" "$top/big"
 rm -rf "$top"
 ls -la "$mnt"

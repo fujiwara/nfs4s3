@@ -293,7 +293,7 @@ func checkFileInode(cred Cred, n *inode, mask uint32) error {
 	default:
 		return ErrInvalid
 	}
-	if cred.UID == n.UID {
+	if n.governs == nil && cred.UID == n.UID {
 		return nil
 	}
 	// A client reads a program to run it, and the server cannot tell

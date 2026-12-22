@@ -461,6 +461,7 @@ type attrs struct {
 	ctime     time.Time
 	mtime     time.Time
 	exclAttrs bitmap
+	namedAttr bool
 }
 
 func decodeTime(d *xdr.Decoder) time.Time {
@@ -521,7 +522,9 @@ func decodeAttrs(t testing.TB, d *xdr.Decoder) attrs {
 			decodeTime(v)
 		case attrFHExpireType, attrRdattrError, attrMaxlink, attrMaxname:
 			v.Uint32()
-		case attrLinkSupport, attrSymlinkSupport, attrNamedAttr, attrUniqueHandles, attrCansettime,
+		case attrNamedAttr:
+			a.namedAttr = v.Bool()
+		case attrLinkSupport, attrSymlinkSupport, attrUniqueHandles, attrCansettime,
 			attrCaseInsensitive, attrCasePreserving, attrChownRestricted, attrHomogeneous, attrNoTrunc,
 			attrXattrSupport:
 			v.Bool()

@@ -136,6 +136,25 @@ func (c *compound) opLookupp() uint32 {
 	return OK
 }
 
+// opOpenattr makes the directory of the named attributes of the current
+// file the current file. The attributes in it are files, which the other
+// operations look up, list, open, read, write and remove.
+func (c *compound) opOpenattr() uint32 {
+	create := c.d.Bool()
+	if c.d.Err() != nil {
+		return ErrBadxdr
+	}
+	if !c.fh.set {
+		return ErrNofilehandle
+	}
+	a, err := c.fs.OpenAttr(c.ctx, c.cred, c.fh.ino, create)
+	if err != nil {
+		return c.status(err)
+	}
+	c.setFH(&a)
+	return OK
+}
+
 func (c *compound) opGetattr() uint32 {
 	request := decodeBitmap(c.d)
 	if c.d.Err() != nil {

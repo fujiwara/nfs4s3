@@ -647,6 +647,8 @@ func (c *compound) status(err error) uint32 {
 		return ErrFbig
 	case errors.Is(err, vfs.ErrNoSpace):
 		return ErrNospc
+	case errors.Is(err, vfs.ErrCrossDevice):
+		return ErrXdev
 	case errors.Is(err, vfs.ErrNoXattr):
 		return ErrNoxattr
 	case errors.Is(err, vfs.ErrXattrTooBig):
@@ -704,6 +706,7 @@ func init() {
 		opAccess:        (*compound).opAccess,
 		opSecinfo:       (*compound).opSecinfo,
 		opSecinfoNoName: (*compound).opSecinfoNoName,
+		opOpenattr:      (*compound).opOpenattr,
 
 		opCreate:   (*compound).opCreate,
 		opRemove:   (*compound).opRemove,

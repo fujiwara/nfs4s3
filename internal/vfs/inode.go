@@ -8,7 +8,7 @@ import (
 )
 
 const (
-	inodeVersion  = 3
+	inodeVersion  = 4
 	direntVersion = 1
 )
 
@@ -33,17 +33,28 @@ type inode struct {
 	Used uint64
 	// Xattrs is the number of extended attributes of the inode.
 	Xattrs uint32
-	Target string // of a symbolic link
+	// Role says whether the inode is a directory of named attributes or
+	// a named attribute. Both have the file they belong to as Parent.
+	Role Role
+	// AttrDir is the directory of the named attributes of the inode, or
+	// zero when it has none.
+	AttrDir uint64
+	Target  string // of a symbolic link
 	// Verifier is what the client sent with the exclusive create that
 	// made the file, or nil. It is how a repeated request is told from
 	// one that finds a file in its way, also after a restart.
 	Verifier []byte
+
+	// governs is the inode whose owner and mode decide who may do what
+	// with this one: the file a named attribute belongs to. It is not
+	// stored, and nil for every other inode.
+	governs *inode
 }
 
 // VerifierSize is the size of the verifier of an exclusive create.
 const VerifierSize = 8
 
-const inodeFixedSize = 1 + 1 + 4*5 + 8*8 + 4
+const inodeFixedSize = 1 + 1 + 4*5 + 8*8 + 4 + 1 + 8
 
 func (n *inode) encode() []byte {
 	b := make([]byte, 0, inodeFixedSize+4+len(n.Target))
@@ -62,6 +73,8 @@ func (n *inode) encode() []byte {
 	b = binary.BigEndian.AppendUint64(b, n.Parent)
 	b = binary.BigEndian.AppendUint64(b, n.Used)
 	b = binary.BigEndian.AppendUint32(b, n.Xattrs)
+	b = append(b, byte(n.Role))
+	b = binary.BigEndian.AppendUint64(b, n.AttrDir)
 	b = binary.BigEndian.AppendUint32(b, uint32(len(n.Target)))
 	b = append(b, n.Target...)
 	// Optional, at the end.
@@ -90,10 +103,12 @@ func decodeInode(ino uint64, b []byte) (*inode, error) {
 		Parent:     binary.BigEndian.Uint64(b[70:]),
 		Used:       binary.BigEndian.Uint64(b[78:]),
 		Xattrs:     binary.BigEndian.Uint32(b[86:]),
+		Role:       Role(b[90]),
+		AttrDir:    binary.BigEndian.Uint64(b[91:]),
 	}
-	targetLen := int(binary.BigEndian.Uint32(b[90:]))
+	targetLen := int(binary.BigEndian.Uint32(b[99:]))
 	end := inodeFixedSize + 4 + targetLen
-	if !n.Type.valid() || targetLen < 0 || len(b) != end && len(b) != end+VerifierSize {
+	if !n.Type.valid() || !n.Role.valid(n.Type) || targetLen < 0 || len(b) != end && len(b) != end+VerifierSize {
 		return nil, fmt.Errorf("%w: inode %d", ErrCorrupt, ino)
 	}
 	n.Target = string(b[inodeFixedSize+4 : end])
@@ -128,6 +143,7 @@ func (n *inode) attr() Attr {
 		Ctime:      time.Unix(0, n.Ctime),
 		Change:     n.Change,
 		Generation: n.Generation,
+		Role:       n.Role,
 	}
 }
 

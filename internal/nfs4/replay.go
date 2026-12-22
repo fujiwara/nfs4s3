@@ -77,7 +77,7 @@ func (c *compound) onceCtx() context.Context {
 var replayable = map[uint32]bool{
 	opPutrootfh: true, opPutfh: true, opGetfh: true, opSavefh: true, opRestorefh: true,
 	opLookup: true, opLookupp: true, opGetattr: true, opAccess: true,
-	opSecinfo: true, opSecinfoNoName: true, opReaddir: true, opReadlink: true,
+	opSecinfo: true, opSecinfoNoName: true, opReaddir: true, opReadlink: true, opOpenattr: true,
 	opVerify: true, opNverify: true,
 	opCreate: true, opRemove: true, opRename: true, opLink: true,
 	opGetxattr: true, opSetxattr: true, opListxattrs: true, opRemovexattr: true,

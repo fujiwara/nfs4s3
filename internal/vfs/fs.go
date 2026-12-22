@@ -534,7 +534,23 @@ func (fs *FS) observeWait(lock string, since time.Time) {
 
 // getInode reads an inode. It returns ErrStale when there is none, which is
 // what a handle to a removed file must yield.
+//
+// A named attribute and its directory come with the file they belong to,
+// which decides the access to them. That file is read without its lock: a
+// change of its mode that happens at the same time counts or does not.
 func (fs *FS) getInode(ctx context.Context, ino uint64) (*inode, error) {
+	n, err := fs.storedInode(ctx, ino)
+	if err != nil || n.Role == RolePlain {
+		return n, err
+	}
+	if n.governs, err = fs.storedInode(ctx, n.Parent); err != nil {
+		return nil, err
+	}
+	return n, nil
+}
+
+// storedInode reads an inode as it is stored.
+func (fs *FS) storedInode(ctx context.Context, ino uint64) (*inode, error) {
 	v, err := fs.meta.Get(ctx, inodeKey(ino))
 	if err != nil {
 		return nil, err
