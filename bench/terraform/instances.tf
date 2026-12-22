@@ -90,6 +90,16 @@ resource "aws_instance" "server" {
     volume_size = 20
   }
 
+  # What nfs4s3 is compared with: gp3 as it comes, behind the NFS server of
+  # the kernel.
+  ebs_block_device {
+    device_name = "/dev/sdf"
+    volume_type = "gp3"
+    volume_size = var.server_volume_size
+    iops        = 3000
+    throughput  = 125
+  }
+
   tags = { Name = "${var.name}-server" }
 }
 

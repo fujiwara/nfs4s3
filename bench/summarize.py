@@ -16,15 +16,17 @@ def promise(target):
     """Where a change is when the target acknowledges it: fsync, namespace."""
     # S3 and a Regional EFS keep what they acknowledged in several zones, an
     # EBS volume in one.
-    if target == "gp3":
+    if target == "gp3" or target == "knfsd-gp3":
         return "on the volume, in one zone", "on the volume, in one zone"
+    if target == "knfsd-gp3-async":
+        return "may not be on the volume yet", "may not be on the volume yet"
     if target == "efs":
         return "in EFS, in several zones", "in EFS, in several zones"
     if target.startswith("mountpoint"):
         return "in S3 when the file is closed", "in S3"
     if target == "zerofs-nfs-sync":
         return "in S3", "in S3"
-    if target.startswith("zerofs") or target == "nfs4s3-async-all":
+    if target.startswith("zerofs") or target.startswith("nfs4s3-async-all"):
         return "may not be in S3 yet", "may not be in S3 yet"
     if target == "nfs4s3-async-namespace":
         return "in S3", "may not be in S3 yet"
@@ -134,6 +136,27 @@ def main():
         print("|---|---|---:|")
         for target, row in starts:
             print(f"| {target} | {row[0]} | {row[1]} |")
+
+    # The memory of the server during each job of the client, whose clock
+    # is that of the server to well under the two seconds between notes.
+    memory = {t: [(int(r[0]), int(r[1]), int(r[2])) for r in tsv(os.path.join(root, t, "server", "memory.tsv")) if len(r) >= 3] for t in targets}
+    memory = {t: notes for t, notes in memory.items() if notes}
+    if memory:
+        print("\n## Memory of the server (RSS), in MiB\n")
+        print("The most it had during the job, of all repetitions; the last row is the whole run of the target.\n")
+        shown = list(memory)
+        during = {}
+        for target in shown:
+            for row in tsv(os.path.join(root, target, "client", "timeline.tsv")):
+                job, begin, end = row[0].rsplit(".", 1)[0], int(row[1]), int(row[2])
+                most = max((kb for at, kb, _ in memory[target] if begin <= at <= end), default=0)
+                during.setdefault(job, {})[target] = max(most, during.get(job, {}).get(target, 0))
+        print("| Job | " + " | ".join(shown) + " |")
+        print("|---|" + "---:|" * len(shown))
+        for job in sorted(during):
+            print(f"| {job} | " + " | ".join(f"{during[job][t] / 1024:.0f}" if during[job].get(t) else "" for t in shown) + " |")
+        # The most between two notes too, as the kernel counts it.
+        print("| the run | " + " | ".join(f"{max(hwm for _, _, hwm in memory[t]) / 1024:.0f}" for t in shown) + " |")
 
     takeovers = [(t, row) for t in targets for row in tsv(os.path.join(root, t, "server", "takeover.tsv"))]
     if takeovers:

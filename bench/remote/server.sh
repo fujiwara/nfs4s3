@@ -63,12 +63,42 @@ run_nfs4s3() {
     local name=$1 dir=$2
     shift 2
     rm -rf "$dir"
+    # With memlimit the Go runtime is told how much memory there is: the
+    # write buffer twice, since what is on its way to S3 is in memory a
+    # second time, the cache, and 256 MiB for everything else.
+    local limit=()
+    if [ -n "$memlimit" ]; then
+        limit=(-E "GOMEMLIMIT=$((2 * BUFFER_LIMIT_MB + CACHE_MEMORY_GB * 1024 + 256))MiB")
+    fi
     # shellcheck disable=SC2086
     systemd-run --quiet --unit="$name" --collect -p TimeoutStopSec=600 -p LimitNOFILE=65536 \
-        -E OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 -E OTEL_METRIC_EXPORT_INTERVAL=10000 \
+        -E OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 -E OTEL_METRIC_EXPORT_INTERVAL=10000 "${limit[@]}" \
         "$PWD/nfs4s3" --bucket "$BUCKET" --region "$REGION" --fs-id "$fs_id" --dir "$dir" \
         serve --listen 0.0.0.0:2049 --no-root-squash \
+        --buffer-limit "${BUFFER_LIMIT_MB}MiB" \
         --cache-memory "${CACHE_MEMORY_GB}GiB" --cache-disk "${CACHE_DISK_GB}GiB" $server_args "$@"
+}
+
+# watch_memory notes the memory of the server until the target is stopped,
+# see memory.sh.
+watch_memory() {
+    systemd-run --quiet --unit=bench-memory --collect "$PWD/remote/memory.sh" "$unit" "$PWD/$out/memory.tsv"
+}
+
+# The NFS server of the kernel on the gp3 volume of the server, which the
+# first boot mounted at /export/gp3.
+knfsd_empty() {
+    # The volume, and not a directory of the root volume in its place.
+    mountpoint -q /export/gp3
+    find /export/gp3 -mindepth 1 -delete
+}
+
+knfsd_export() {
+    mkdir -p /etc/exports.d /etc/nfs.conf.d
+    echo "/export/gp3 *(rw,$server_args,no_root_squash,no_subtree_check,fsid=0)" >/etc/exports.d/bench.exports
+    # A client that mounts after a start is not kept waiting for clients of
+    # before the start, which there are none of: the shortest grace period.
+    printf '[nfsd]\ngrace-time=10\nlease-time=10\n' >/etc/nfs.conf.d/bench.conf
 }
 
 since() { echo "$(date +%s.%N) $1" | awk '{ printf "%.3f", $1 - $2 }'; }
@@ -172,6 +202,14 @@ start_server() {
     local start port=2049
     case $kind in
     none) return 0 ;;
+    knfsd)
+        # Nothing kept: what the server has of the files in memory goes.
+        sync
+        echo 3 >/proc/sys/vm/drop_caches
+        start=$(date +%s.%N)
+        systemctl start nfs-server
+        unit=nfs-server
+        ;;
     nfs4s3)
         start=$(date +%s.%N)
         run_nfs4s3 $unit /data/nfs4s3
@@ -216,6 +254,10 @@ TOML
 }
 
 stop_server() {
+    if [ "$kind" = knfsd ]; then
+        systemctl stop nfs-server
+        return 0
+    fi
     if [ "$kind" != none ] && systemctl is-active --quiet $unit; then
         systemctl stop $unit
     fi
@@ -231,8 +273,22 @@ start)
     date --iso-8601=seconds >"$out/since"
     if [ "$kind" = nfs4s3 ]; then
         nfs4s3 init >"$out/init.log" 2>&1
+        watch_memory
+    fi
+    if [ "$kind" = knfsd ]; then
+        # A new file system: the volume, empty.
+        systemctl stop nfs-server
+        knfsd_empty
+        knfsd_export
+        {
+            cat /etc/exports.d/bench.exports
+            findmnt -no SOURCE,FSTYPE,OPTIONS /export/gp3
+        } >"$out/export.txt"
     fi
     start_server new
+    if [ "$kind" = knfsd ]; then
+        echo "nfsd threads: $(cat /proc/fs/nfsd/threads)" >>"$out/export.txt"
+    fi
     ;;
 restart)
     stop_server
@@ -253,7 +309,11 @@ switch)
 stop)
     status=0
     stop_server
-    if [ "$kind" != none ]; then
+    systemctl stop bench-memory 2>/dev/null || true
+    if [ "$kind" = knfsd ]; then
+        rm -f /etc/exports.d/bench.exports /etc/nfs.conf.d/bench.conf
+        knfsd_empty
+    elif [ "$kind" != none ]; then
         journalctl --unit=$unit --no-pager --since "$(cat "$out/since")" >"$out/server.log" || true
     fi
     if [ -f "$out/switch.tsv" ]; then
