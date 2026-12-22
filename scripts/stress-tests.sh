@@ -43,7 +43,7 @@ trap cleanup EXIT
 if [ $# -gt 0 ]; then
     packages=("$@")
 else
-    mapfile -t packages < <(go list -f '{{if .TestGoFiles}}{{.ImportPath}}{{end}}' ./...)
+    mapfile -t packages < <(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./...)
 fi
 
 # One S3 server for every copy: each test makes a bucket of its own.
