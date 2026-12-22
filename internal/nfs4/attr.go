@@ -147,9 +147,12 @@ func (s *Server) encodeFattr(e *xdr.Encoder, request bitmap, a *vfs.Attr, statfs
 			attrCasePreserving, attrChownRestricted, attrHomogeneous, attrNoTrunc:
 			e.Bool(true)
 		case attrNamedAttr:
-			// Also when the directory of its attributes is empty: a
-			// client that asks then finds none.
-			e.Bool(a.NamedAttr)
+			// "It may have": true for everything that can have named
+			// attributes, whether it has any. The client of macOS
+			// keeps a "no" for up to a minute and answers from it
+			// that there is no attribute, also right after it set the
+			// first one. With "yes" it asks, and finds none.
+			e.Bool(a.Role == vfs.RolePlain)
 		case attrCaseInsensitive:
 			e.Bool(false)
 		case attrFSID:

@@ -144,7 +144,6 @@ func (n *inode) attr() Attr {
 		Change:     n.Change,
 		Generation: n.Generation,
 		Role:       n.Role,
-		NamedAttr:  n.AttrDir != 0,
 	}
 }
 

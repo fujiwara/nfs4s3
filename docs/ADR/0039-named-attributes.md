@@ -21,7 +21,8 @@ A named attribute is not a value: `OPENATTR` gives a directory, and an attribute
 - **The attributes are deleted in the commit that deletes their inode**: the directory, the entries, the inodes and their extents. For a file that is removed while open that is the commit of its last close, or of the reclaim after a restart.
 - **That commit holds the locks of the directory and of every attribute.** A write to an attribute commits under the lock of the attribute; without that lock the deletion could pass between its read of the inode and its commit, and the write would put back an inode and extents that belong to nothing. The attributes are only known after a look at the inode, so whoever deletes looks, locks, looks again and starts over when the two differ, as a removal does for the inode a name leads to.
 - **An attribute does not outlive its name or its file while it is open.** A file that is removed while open stays until its last close (ADR 0005). For an attribute that would need a mark that the deletion of the file finds; instead it is deleted at once and the open gets `NFS4ERR_STALE`.
-- **The directory is made by the first `OPENATTR` with `createdir`**, which takes the right to change the attributes, and stays when the last attribute is removed. `named_attr` is true from then on, also while the directory is empty: a client that asks finds none, which costs it a request and nothing else.
+- **The directory is made by the first `OPENATTR` with `createdir`**, which takes the right to change the attributes, and stays when the last attribute is removed.
+- **`named_attr` is true for everything that can have attributes, whether it has any.** A first version said true for an inode with a directory. The client of macOS keeps the attributes of a file for up to a minute, answers "no such attribute" by itself while they say `named_attr` is false, and does not drop them when it sets an attribute: on the runner, an attribute of a new directory could be set and not read back. (For a file that was just written it went unnoticed, because the client drops the attributes of a file after a write.) With true the client sends `OPENATTR`, which answers `NFS4ERR_NOENT` for a file without attributes: one request for each question about such a file.
 - `OPENATTR` may be in a request that is sent again after a restart (ADR 0018): it needs nothing of the state of the client, and making the directory twice makes it once.
 - The check knows the two roles: a directory of attributes belongs to exactly the inode that names it, has no name and holds attributes only, and an attribute has one name and belongs to the inode of its directory.
 
@@ -34,7 +35,7 @@ A deletion is one commit under the locks of everything it deletes, and the creat
 - A Mac that mounts with `namedattr` writes no `._name` files. A file with attributes costs two more inodes, and one more for each further attribute, instead of a `._name` file and its lock.
 - Removing a file costs one more read of its inode before the locks are taken, twice: to find its attributes.
 - A file with many attributes takes many locks when it is deleted, and its deletion is a large commit.
-- An inode that never has attributes pays nine more bytes.
+- An inode that never has attributes pays nine more bytes, and a request from a client that asks for its attributes.
 
 ## Measured
 

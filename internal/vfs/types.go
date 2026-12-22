@@ -105,9 +105,6 @@ type Attr struct {
 	Change     uint64 // grows whenever the content or the attributes change
 	Generation uint32
 	Role       Role
-	// NamedAttr says that the inode has a directory of named attributes,
-	// which may be empty.
-	NamedAttr bool
 }
 
 // SetAttr lists the attributes FS.SetAttr changes. Nil fields are left

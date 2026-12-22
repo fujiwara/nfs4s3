@@ -334,7 +334,7 @@ A regular file and a directory have extended attributes: pairs of a name and a v
 
 ### Named attributes
 
-An inode has named attributes, those of NFSv4 (`OPENATTR`), which the clients of macOS and FreeBSD use ([ADR 0039](ADR/0039-named-attributes.md)). `OPENATTR` gives the directory of the attributes of a file, and each attribute is a file in it that is looked up, listed, opened, read, written, locked and removed with the operations for files. The types of the two are reported as attribute directory and named attribute, and `named_attr` says whether a file has such a directory.
+An inode has named attributes, those of NFSv4 (`OPENATTR`), which the clients of macOS and FreeBSD use ([ADR 0039](ADR/0039-named-attributes.md)). `OPENATTR` gives the directory of the attributes of a file, and each attribute is a file in it that is looked up, listed, opened, read, written, locked and removed with the operations for files. The types of the two are reported as attribute directory and named attribute.
 
 - The directory and the attributes are inodes. The inode of the file names its directory; the directory and each attribute name the file. No listing of a directory shows them.
 - An attribute has any size: its data is in extents like that of a file, inline when it is small.
@@ -342,7 +342,8 @@ An inode has named attributes, those of NFSv4 (`OPENATTR`), which the clients of
 - A directory of attributes holds attributes only: no directory, no link, no other kind of file, and no rename into it or out of it. An attribute has no attributes. An inode has up to 1024.
 - **The attributes are deleted in the commit that deletes their inode**, with their data: for a file that is removed while open, when it is closed. That commit takes the locks of the attributes, so a write to one of them that happens at the same time leaves nothing behind.
 - An attribute that is removed while open is deleted at once, and so is one whose file is deleted: the open gets `NFS4ERR_STALE` from then on.
-- The directory is made by the first `OPENATTR` that asks for it, and stays when the last attribute is removed. `named_attr` is true from then on.
+- The directory is made by the first `OPENATTR` that asks for it, and stays when the last attribute is removed.
+- **`named_attr` is true for every file and directory**, whether it has attributes: a client that is told "none" may keep that answer and not ask again when it has set one. A client that asks about a file without attributes gets `NFS4ERR_NOENT` from `OPENATTR`.
 
 ### A request that is sent again after a restart
 

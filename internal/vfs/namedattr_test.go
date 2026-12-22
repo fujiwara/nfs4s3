@@ -49,9 +49,6 @@ func TestNamedAttr(t *testing.T) {
 	if _, err := fs.OpenAttr(ctx, alice, f.Ino, false); !errors.Is(err, ErrNotExist) {
 		t.Fatalf("OpenAttr of a file without attributes: %v", err)
 	}
-	if env.attr(f.Ino).NamedAttr {
-		t.Error("a new file says it has named attributes")
-	}
 	// Making the directory changes the attributes.
 	if _, err := fs.OpenAttr(ctx, bob, f.Ino, true); !errors.Is(err, ErrAccess) {
 		t.Fatalf("OpenAttr with create by one who may not write: %v", err)
@@ -64,9 +61,6 @@ func TestNamedAttr(t *testing.T) {
 		if again, err := fs.OpenAttr(ctx, bob, f.Ino, create); err != nil || again.Ino != dir.Ino {
 			t.Errorf("OpenAttr again (create %v) = %d, %v, want %d", create, again.Ino, err, dir.Ino)
 		}
-	}
-	if !env.attr(f.Ino).NamedAttr {
-		t.Error("the file does not say it has named attributes")
 	}
 	if parent, err := fs.LookupParent(ctx, alice, dir.Ino); err != nil || parent.Ino != f.Ino {
 		t.Errorf("the parent of the attribute directory = %d, %v", parent.Ino, err)

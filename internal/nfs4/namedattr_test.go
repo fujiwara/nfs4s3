@@ -23,7 +23,8 @@ func TestNamedAttrOperations(t *testing.T) {
 	// the root must not fail in another way than with "none".
 	var a attrs
 	c.ok(putrootfh(), getattrBits(t, typeAndNamed, &a))
-	if !a.supported.has(attrNamedAttr) || a.namedAttr {
+	// named_attr is true before there is an attribute: see encodeFattr.
+	if !a.supported.has(attrNamedAttr) || !a.namedAttr {
 		t.Errorf("the root: named_attr supported %v, set %v", a.supported.has(attrNamedAttr), a.namedAttr)
 	}
 	c.fail(ErrNoent, putrootfh(), openattr(false))
@@ -48,8 +49,8 @@ func TestNamedAttrOperations(t *testing.T) {
 		t.Errorf("the file: type %d, named_attr %v", a.typ, a.namedAttr)
 	}
 	c.ok(putfh(dirFH), getattrBits(t, typeAndNamed, &a))
-	if a.typ != nf4Attrdir {
-		t.Errorf("the attribute directory has type %d", a.typ)
+	if a.typ != nf4Attrdir || a.namedAttr {
+		t.Errorf("the attribute directory: type %d, named_attr %v", a.typ, a.namedAttr)
 	}
 
 	// Get: in one request, as the client does.
@@ -57,7 +58,7 @@ func TestNamedAttrOperations(t *testing.T) {
 	var eof bool
 	c.ok(putfh(fh), openattr(false), lookup("com.apple.ResourceFork"), getattrBits(t, typeAndNamed, &a),
 		read(anonymousStateid, 0, 1<<20, &got, &eof))
-	if a.typ != nf4Namedattr || !bytes.Equal(got, value) || !eof {
+	if a.typ != nf4Namedattr || a.namedAttr || !bytes.Equal(got, value) || !eof {
 		t.Errorf("the attribute: type %d, %d bytes of %d, eof %v", a.typ, len(got), len(value), eof)
 	}
 	c.fail(ErrNoent, putfh(fh), openattr(false), lookup("none"))
