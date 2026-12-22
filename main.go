@@ -1,4 +1,4 @@
-// Package nfs4s3 is an NFSv4.1 server that keeps everything in S3.
+// Package nfs4s3 is an NFSv4.1 and NFSv4.2 server that keeps everything in S3.
 package nfs4s3
 
 import (
@@ -39,7 +39,7 @@ type CLI struct {
 	LogFormat        string `help:"Log format. Logs go to the standard error output." default:"json" enum:"json,text" env:"NFS4S3_LOG_FORMAT"`
 
 	Init    InitCmd    `cmd:"" help:"Create an empty file system."`
-	Serve   ServeCmd   `cmd:"" help:"Serve the file system over NFSv4.1."`
+	Serve   ServeCmd   `cmd:"" help:"Serve the file system over NFSv4.1 and NFSv4.2."`
 	GC      GCCmd      `cmd:"" name:"gc" help:"Run the garbage collection once, without serving. Takes the file system over: a server that serves it stops."`
 	Fsck    FsckCmd    `cmd:"" help:"Check the consistency of the file system. Reads a snapshot, so a running server is not disturbed."`
 	Version VersionCmd `cmd:"" help:"Show the version."`
@@ -129,7 +129,7 @@ func RunArgs(ctx context.Context, args []string) error {
 	var cli CLI
 	parser, err := kong.New(&cli,
 		kong.Name("nfs4s3"),
-		kong.Description("An NFSv4.1 server that keeps everything in S3."),
+		kong.Description("An NFSv4.1 and NFSv4.2 server that keeps everything in S3."),
 	)
 	if err != nil {
 		return err

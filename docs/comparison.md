@@ -20,7 +20,7 @@ For someone who wants to know whether `nfs4s3` fits, and what it costs in speed 
 
 | | What it is | Where an acknowledged change is | POSIX |
 |---|---|---|---|
-| **`nfs4s3`** | An NFSv4.1 server, one process, everything in S3 | in S3 | yes |
+| **`nfs4s3`** | An NFSv4.1 and NFSv4.2 server, one process, everything in S3 | in S3 | yes |
 | **`nfs4s3 --async all`** | The same, answering before S3 has the change | in the memory and on the disk of the server, in S3 within a second (data: 5 s) | yes |
 | **ZeroFS, `sync_writes`** | An NFS and 9P server on a log-structured store in S3 | in S3 | yes |
 | **ZeroFS** | The same with its defaults | on the server, in S3 later | yes |
