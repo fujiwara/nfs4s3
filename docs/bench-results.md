@@ -1,8 +1,8 @@
-# Benchmark on EC2, 2026-12-18 to 2026-12-20
+# Benchmark on EC2, 2026-12-18 to 2026-12-22
 
 For what the numbers mean to someone who chooses a file system, see [comparison.md](comparison.md). This is the record of the runs.
 
-The first run of the plan in [bench-plan.md](bench-plan.md), with the scripts in [`bench/`](../bench/README.md). What was run, what came out, what went wrong, and what to look into next. `nfs4s3` was measured again a day later, after the changes that the first run led to: [`nfs4s3` again](#nfs4s3-again-2026-12-19), and once more after the next ones, with a standby that takes over: [2026-12-20](#nfs4s3-again-2026-12-20).
+The first run of the plan in [bench-plan.md](bench-plan.md), with the scripts in [`bench/`](../bench/README.md). What was run, what came out, what went wrong, and what to look into next. `nfs4s3` was measured again a day later, after the changes that the first run led to: [`nfs4s3` again](#nfs4s3-again-2026-12-19), and once more after the next ones, with a standby that takes over: [2026-12-20](#nfs4s3-again-2026-12-20). On 2026-12-22 it ran beside the NFS server of Linux, with NFSv4.2 and with its memory recorded: [2026-12-22](#nfs4s3-again-2026-12-22-beside-the-nfs-server-of-linux).
 
 ## Setup
 
@@ -342,6 +342,181 @@ As the day before, but for the start: 51.4 and 3.3 s then.
 - **A random read from S3 fetches 1 MiB for 4 KiB**, 70 ms.
 - `--commit-pipeline 8` gives 267 IOPS where the ceiling is far higher (item 5 below).
 - `variations` has still not run.
+
+## `nfs4s3` again, 2026-12-22, beside the NFS server of Linux
+
+After NFSv4.2 ([ADR 0035](ADR/0035-nfs42-sparse-files.md) to [0039](ADR/0039-named-attributes.md)) and [ADR 0040](ADR/0040-restore-lists-again.md), at `78fd8c7` with the scripts of `da48d1d`. New this time:
+
+- **The baseline is the NFS server of Linux** on a gp3 volume of the server (ext4, 3,000 IOPS and 125 MiB/s, 16 threads), mounted like `nfs4s3`: `knfsd-gp3` with the export `sync`, `knfsd-gp3-async` with `async`. It replaces the local volume `gp3`, which no client reached over a network.
+- **The memory of the server** is recorded every 2 s, and one target runs with `GOMEMLIMIT`.
+- **`v42`**: a copy, a clone and a hole through an NFSv4.2 mount.
+
+The instances were made again for this run. ZeroFS, EFS and Mountpoint did not run.
+
+| Run | What | Time |
+|---|---|---:|
+| `sync` | `knfsd-gp3`, `knfsd-gp3-async` and the five settings of `nfs4s3` that wait for S3 | 69 min |
+| `full` | `knfsd-gp3`, `nfs4s3-async-all`, and the same with `GOMEMLIMIT=1792MiB` | 220 min |
+| `writes` | the random writes of `full` with the default threshold and with 900 bytes, `--async all`; kills and takeovers as on 2026-12-20 | 47 min |
+| `small` | 200 small files and a tree that is read after a restart, six settings | 134 min |
+| `v42` | `nfs4s3` and `nfs4s3 --async all`, mounted with `vers=4.2`, a file of 4 GiB | 11 min |
+| `ab` | the jobs of `full` at a smaller size, with the server of 2026-12-20 (`7e6d0f4`) and with this one, in turns, twice each | 4 × 24 min |
+
+No job failed, and `fsck --verify-data` found no problem on any target. The summaries are in `bench/results/20261222-*`.
+
+### The numbers of 2026-12-20 are not reached, and it is not the server
+
+`nfs4s3-async-all` in `full` was 3 to 22 % below 2026-12-20 in nearly every job, most where one request waits for the one before: 2,352 random reads of 4 KiB a second where there were 2,999, 0.42 ms each where it was 0.33.
+
+So the server of that day was built and run on these instances, in turns with the one of today (`ab`: files of 2 GiB and 256 MiB, jobs of 30 s, three repetitions, a small tree):
+
+| | `7e6d0f4` | `78fd8c7` |
+|---|---:|---:|
+| Random read 4k, depth 1, the file read before, IOPS | 2,541, 2,519 | 2,513, 2,485 |
+| Random read 4k, depth 16, IOPS | 10,352, 10,032 | 10,407, 9,805 |
+| Random read 64k, depth 1, IOPS | 1,974, 1,961 | 1,954, 1,921 |
+| Sequential read from S3, 1 / 4 jobs, MiB/s | 248, 223 / 464, 441 | 244, 234 / 485, 483 |
+| Random write with fsync, 1 job, IOPS | 2,039, 2,065 | 2,099, 2,035 |
+| **Random write with fsync, 16 jobs, IOPS** | **5,622, 5,391** | **5,045, 4,895** |
+| Random write without fsync, IOPS | 57,955, 67,621 | 70,375, 58,671 |
+| Sequential write, 1 job, MiB/s | 289, 283 | 293, 246 |
+| 2,000 small files created, 1 job, s | 3.91, 4.00 | 4.04, 4.32 |
+| 2,000 small files removed, 1 job, s | 1.58, 1.67 | 1.69, 1.73 |
+| Start after the writes, s | 23.4, 24.8 | 24.6, 24.2 |
+
+- **The old server is as slow here as the new one**: 2,541 reads a second, not 2,999. The difference between the days is the instances, which were made again, or the day. What it is in them was not looked into.
+- **Reads did not change** with NFSv4.2: within 1.5 % where the file was read before.
+- **Writes with `fsync` from 16 jobs are a tenth lower**, in both turns. Not looked into.
+- Creating and removing small files is about 5 % slower, which two turns do not tell from the spread.
+- A comparison across days of a run is good to a fifth, not to a tenth as assumed on 2026-12-20.
+
+### Beside the NFS server of Linux
+
+Where every change waits (`sync`: files of 128 MiB, jobs of 30 s, one repetition). `knfsd-gp3` has a change on its volume, in one zone, when it answers; `nfs4s3` has it in S3.
+
+| | `knfsd-gp3` | `nfs4s3` |
+|---|---:|---:|
+| Random write with fsync, 1 / 16 jobs, IOPS | 349 / 2,569 | 24 / 166 |
+| Random write without fsync, IOPS | 31,991 | 10,643 |
+| Sequential write, 1 / 4 jobs, MiB/s | 323 / 338 | 162 / 205 |
+| Random read 4k, depth 1 / 16, the file read before, IOPS | 5,847 / 60,674 | 2,840 / 10,413 |
+| Random read 64k, depth 16, the file read before, MiB/s | 590 | 562 |
+| Sequential read after a restart, 1 / 4 jobs, MiB/s | 282 / 571 | 160 / 259 |
+| 200 small files created, 1 / 8 jobs, s | 0.80 / 0.92 | 16.7 / 4.9 |
+| 200 small files removed, s | 0.19 | 8.3 |
+| Start after the writes, s | 0.27 | 1.5 |
+
+The writes are the price of S3, as known: a write with `fsync` takes 41 ms there and 2.9 ms on the volume. With the export `async`, the NFS server of Linux did 5,301 and 48,742 writes with `fsync` a second, and 107,035 without.
+
+`full` (files of 8 GiB, three repetitions, medians). **The two do not promise the same here**: `knfsd-gp3` still waits for its volume on every change, `nfs4s3 --async all` waits for nothing. `knfsd-gp3-async` was not in `full`.
+
+| | `knfsd-gp3` | `nfs4s3-async-all` | with `GOMEMLIMIT` | 2026-12-20 |
+|---|---:|---:|---:|---:|
+| Random write with fsync, 1 job, IOPS | 351 | 2,060 | 2,013 | 2,372 |
+| Random write with fsync, 16 jobs, IOPS | 2,630 | 4,126 | 4,374 | 4,432 |
+| Random write without fsync, IOPS | 31,594 | 58,763 | 59,294 | 68,252 |
+| Sequential write, 1 / 4 jobs, MiB/s | 126 / 126 | 246 / 257 | 285 / 264 | 269 / 272 |
+| Sequential read after a restart, 1 / 4 jobs, MiB/s | 127 / 127 | 255 / 464 | 253 / 518 | 283 / 545 |
+| Sequential read again, 1 / 4 jobs, MiB/s | 592 / 592 | 592 / 592 | 591 / 592 | 584 / 592 |
+| Random read 4k, depth 1, right after a start, IOPS | 1,340 | 12 | 13 | 14 |
+| Random read 64k, depth 1, right after a start, IOPS | 1,000 | 15 | 16 | 24 |
+| Random read 4k, depth 1 / 16, the file read before, IOPS | 5,688 / 59,074 | 2,352 / 9,836 | 2,409 / 9,848 | 2,999 / 10,103 |
+| Random read 64k, depth 1, the file read before, IOPS | 4,342 | 1,863 | 1,846 | 2,200 |
+| Random read 64k, depth 16, the file read before, MiB/s | 590 | 532 | 520 | 551 |
+| 10,000 small files created, 1 / 8 jobs, s | 54.3 / 13.5 | 20.6 / 10.5 | 21.2 / 10.7 | 16.8 / 9.1 |
+| 10,000 small files listed, s | 1.7 | 4.9 | 5.1 | 4.0 |
+| 10,000 small files removed, s | 22.6 | 9.1 | 9.5 | 7.3 |
+| Linux tree unpacked, s | 1,153 | 262 | 270 | 224 |
+| Linux tree, `git add`, s | 1,044 | 551 | 552 | 515 |
+| Linux tree, `git status`, s | 3.6 | 18.9 | 19.2 | 17 |
+| Linux tree removed, s | 432 | 178 | 178 | 148 |
+| Start after the writes, s | 0.27 | 39.3 | 42.5 | 37.2 |
+
+- **Reading a file that the server has is where `nfs4s3` is behind**, and that does not depend on what is promised: 0.42 ms a request where the NFS server of Linux takes 0.18, and a sixth of its throughput with 16 requests under way (9,836 against 59,074). With 64 KiB and 16 requests it is within a tenth.
+- **Listing and `git status` take three to five times as long.**
+- Reading from S3 is twice to four times as fast as reading from the volume, which is capped at 125 MiB/s; a single random read from S3 right after a start takes 68 to 82 ms, as before.
+- The start after the writes is the restore of a database of 1.43 GB: 33 to 38 s of the 39.
+
+### The memory of the server, and `GOMEMLIMIT`
+
+Resident memory, the most during a job, in MiB. 1 GiB of memory cache, `--buffer-limit 256MiB`; the limit is twice the write buffer, the cache and 256 MiB more: 1,792 MiB.
+
+| | no limit | `GOMEMLIMIT=1792MiB` |
+|---|---:|---:|
+| Sequential writes, 1 / 4 jobs | 1,453 / 1,542 | 1,407 / 1,433 |
+| Random writes with fsync, 16 jobs | 5,169 | 1,946 |
+| Random writes without fsync | 4,976 | 1,856 |
+| Reads from S3, sequential and random | 2,730 to 3,257 | 1,814 to 2,084 |
+| Reads of a file read before | 2,308 to 2,381 | 1,772 to 1,804 |
+| The whole run, by the high-water mark of the kernel | 5,272 | 3,731 |
+
+- **Without a limit the server takes five times the cache under random writes.** In `writes` it was 5,809 MiB with the default threshold and 2,137 with 900 bytes; in `sync`, where every change waits for S3 and the files have 128 MiB, it stayed below 1 GB.
+- **The limit costs nothing that shows**: the jobs differ by −2 to +16 %, the small files and the tree by 0 to 8 %.
+- **The limit does not hold for a few seconds after a start.** At every start for the reads, within six seconds of the first request, the high-water mark went to 2.8 GB, once to 3.7, between two samples that were below 2.5; and once to 3.1 GB during the random writes. What allocates then was not looked into. A limit of the machine or of a container set at `GOMEMLIMIT` would kill the server there.
+
+### The inline threshold, where nothing waits for S3
+
+`writes`, as on 2026-12-20:
+
+| | `--inline-threshold` 4 KiB | 900 bytes |
+|---|---:|---:|
+| Metadata database after the writes | 1.37 GB | 60 MB |
+| Start after the writes, s | 33.2 | 1.6 |
+| Start after a kill, s | 40.1, 29.9, 29.0 | 2.1, 1.6, 1.6 |
+| A standby until it has its copy, s | 28.1, 28.3, 28.5 | 1.5, 1.3, 1.5 |
+| A standby takes over, s | 0.44, 0.44, 0.55 | 0.44, 0.55, 0.55 |
+| Random write with fsync, 1 job, IOPS | 1,924 | 2,447 |
+| Random write with fsync, 16 jobs, IOPS | 4,265 | 10,146 |
+| Random write without fsync, IOPS | 62,073 | 55,000 |
+| Random read 4k, depth 1, after a restart / again, IOPS | 2,127 / 2,596 | 2,631 / 2,841 |
+| Sequential read after a restart, MiB/s | 228 | 270 |
+| 1,000 small files removed, s | 0.82 | 2.22 |
+| Most memory of the server, MiB | 5,809 | 2,137 |
+
+`small` (200 small files; a tree of 4,463 files that is read after a restart), with the default / with 900 bytes:
+
+| | every change waits for S3 | `--async all` |
+|---|---:|---:|
+| 200 small files created, 1 job, s | 16.5 / 23.7 | 0.72 / 0.72 |
+| 200 small files created, 8 jobs, s | 5.0 / 5.2 | 0.72 / 0.72 |
+| The tree unpacked, s | 1,012 / 1,082 | 13.8 / 13.6 |
+| The tree read after a restart, s | 2.19 / 1.77 | 2.00 / 1.84 |
+| Start after the writes, s | 1.26 / 0.83 | 3.61 / 0.77 |
+
+- As on the days before, and now with the memory: **with 900 bytes the server takes a third of the memory** under small writes that are synced, starts in 2 s instead of 30 to 40, and does 2.4 times as many of them from 16 jobs.
+- **What 900 bytes costs**: a writer that creates small files alone and waits for S3 takes 119 ms a file instead of 82, because the data is one more upload (with 8 writers 5 %, a tree 7 %); a tenth of the buffered random writes; and removing files after the random writes took 2.2 s instead of 0.8, which was not looked into.
+- The small files of `small` took what they took on 2026-12-19 (17.5 and 23.7 s then); the tree is unpacked faster than then, in 13.6 s against 21.5 with `--async all`.
+
+### What NFSv4.2 adds, on S3
+
+`v42`: a file of 4 GiB, written and committed, then through `vers=4.2`:
+
+| | every change waits for S3 | `--async all` |
+|---|---:|---:|
+| `copy_file_range` of the file, s | 9.0 | 9.6 |
+| `cp --reflink=always` of the file, s | 0.55 | 0.34 |
+| A hole punched into the second quarter of the copy (1 GiB), and `SEEK_HOLE` and `SEEK_DATA` around it, s | 0.35 | 0.09 |
+
+- **The copy is made in S3**: four `COPY` of 2.2 to 2.4 s each and no `WRITE` from the client, 430 to 450 MiB/s where the client writes 170 and 290.
+- The clone is one `CLONE` of 0.26 to 0.33 s.
+- The copy and the clone were compared with the file, and the clone again after the hole was punched into the copy: equal.
+
+### What went wrong on 2026-12-22
+
+| What | Effect | State |
+|---|---|---|
+| **`knfsd-gp3-async` was not in `full`** | the only run with large files compares `nfs4s3 --async all` with a server that waits for its volume | for the next run |
+| The session of the account ended 40 minutes after the first run began | none: a new login before it ended, and `run.sh` waits for credentials since this run | |
+| The memory table has empty cells | a job shorter than the 2 s between two samples has none | |
+
+### What to look into next, after this run
+
+- **A read of what the server has takes 0.42 ms, a `READ` of the NFS server of Linux 0.18**; with 16 requests under way it does a sixth.
+- **Listing a directory and `git status`**, three to five times the NFS server of Linux.
+- **The memory above `GOMEMLIMIT` in the seconds after a start.**
+- Writes with `fsync` from 16 jobs, a tenth lower than with the server of 2026-12-20.
+- Whether 900 bytes becomes the default of `--inline-threshold` is still not decided. For it: the start, the memory, the synced writes. Against it: the lone writer of small files that waits for S3.
+- ZeroFS, EFS and Mountpoint on these instances, and `knfsd-gp3-async` in `full`; `variations` has still not run.
 
 ## What went wrong on 2026-12-18
 
