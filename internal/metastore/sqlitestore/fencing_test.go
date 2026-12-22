@@ -228,6 +228,59 @@ func (h *hookStore) Put(ctx context.Context, key string, body io.Reader, opts ob
 	return h.Store.Put(ctx, key, body, opts)
 }
 
+// readHook is a store that calls a hook before the first read of an object
+// whose key contains match.
+type readHook struct {
+	objstore.Store
+	match string
+	once  sync.Once
+	hook  func()
+}
+
+func (h *readHook) Get(ctx context.Context, key string) (io.ReadCloser, objstore.ObjectInfo, error) {
+	if strings.Contains(key, h.match) {
+		h.once.Do(h.hook)
+	}
+	return h.Store.Get(ctx, key)
+}
+
+func (h *readHook) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+	if strings.Contains(key, h.match) {
+		h.once.Do(h.hook)
+	}
+	return h.Store.GetRange(ctx, key, offset, length)
+}
+
+// TestRestoreWhileTheReplacedWriterRemovesFiles checks that a writer takes
+// over from one that still runs and, between the listing of its directory
+// and the reading of it, removes the level 0 files that it has compacted.
+func TestRestoreWhileTheReplacedWriterRemovesFiles(t *testing.T) {
+	mem := objstore.NewMemory()
+	old := openStore(t, mem, withFastCompaction)
+	for i := range 20 {
+		mustCommit(t, old, fmt.Sprintf("k/%02d", i))
+	}
+	// The next writer has listed the directory when it reads the first
+	// file. It goes on when the level 0 files are gone.
+	hooked := &readHook{Store: mem, match: old.root + "/ltx/"}
+	hooked.hook = func() {
+		// Litestream keeps the newest one, and the seal is beside it.
+		// This runs on a goroutine of the restore, which must not end
+		// the test.
+		for deadline := time.Now().Add(time.Minute); countObjects(t, mem, old.root+"/ltx/0/") > 2; time.Sleep(50 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Error("timed out waiting for the replaced writer to remove its level 0 files")
+				return
+			}
+		}
+	}
+	next := openStore(t, hooked)
+	if got := len(dump(t, next.Scan)); got != 20 {
+		t.Errorf("the writer that took over has %d keys, want 20", got)
+	}
+	mustCommit(t, next, "after")
+}
+
 // TestFencedWhileOpening lets another writer claim the store while the first
 // is still copying the database into its own directory. The first must not
 // become the writer.
