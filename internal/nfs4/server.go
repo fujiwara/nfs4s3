@@ -615,6 +615,9 @@ func (c *compound) finishSlot(reply []byte, countAt int) {
 	c.state.mu.Lock()
 	c.slot.reply = cached
 	c.slot.busy = false
+	// The lease runs from the answer: how long the server took, while S3
+	// was slow, is not time in which the client kept silent.
+	c.client.lastSeen = c.cfg.Now()
 	c.state.mu.Unlock()
 }
 
