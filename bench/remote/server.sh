@@ -38,15 +38,22 @@ mkdir -p "$out"
 fs_id=nfs4s3/$RUN_ID-$target
 
 nfs4s3() {
-    ./nfs4s3 --bucket "$BUCKET" --region "$REGION" --fs-id "$fs_id" --dir /data/nfs4s3 "$@"
+    "./$binary" --bucket "$BUCKET" --region "$REGION" --fs-id "$fs_id" --dir /data/nfs4s3 "$@"
 }
 
-# wait_for_port PORT [UNIT] waits until the port answers, as long as the
-# unit runs.
+# Where a target that is mounted through FUSE is mounted, see client.sh.
+fuse_dir=/mnt/bench
+
+# wait_for_port PORT [UNIT] waits until the port answers, or the file system
+# is mounted where the server mounts it itself, as long as the unit runs.
 wait_for_port() {
     # A start restores the metadata from S3: a minute for 2 GB.
     for _ in $(seq 3000); do
-        if (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; then
+        if [ "$mount" = fuse ]; then
+            if mountpoint -q $fuse_dir; then
+                return 0
+            fi
+        elif (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; then
             return 0
         fi
         if ! systemctl is-active --quiet "${2:-$unit}"; then
@@ -70,11 +77,16 @@ run_nfs4s3() {
     if [ -n "$memlimit" ]; then
         limit=(-E "GOMEMLIMIT=$((2 * BUFFER_LIMIT_MB + CACHE_MEMORY_GB * 1024 + 256))MiB")
     fi
+    local front=(--listen 0.0.0.0:2049 --no-root-squash)
+    if [ "$mount" = fuse ]; then
+        mkdir -p $fuse_dir
+        front=(--fuse-mount $fuse_dir)
+    fi
     # shellcheck disable=SC2086
     systemd-run --quiet --unit="$name" --collect -p TimeoutStopSec=600 -p LimitNOFILE=65536 \
         -E OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 -E OTEL_METRIC_EXPORT_INTERVAL=10000 "${limit[@]}" \
-        "$PWD/nfs4s3" --bucket "$BUCKET" --region "$REGION" --fs-id "$fs_id" --dir "$dir" \
-        serve --listen 0.0.0.0:2049 --no-root-squash \
+        "$PWD/$binary" --bucket "$BUCKET" --region "$REGION" --fs-id "$fs_id" --dir "$dir" \
+        serve "${front[@]}" \
         --buffer-limit "${BUFFER_LIMIT_MB}MiB" \
         --cache-memory "${CACHE_MEMORY_GB}GiB" --cache-disk "${CACHE_DISK_GB}GiB" $server_args "$@"
 }
@@ -299,11 +311,12 @@ restart)
     fi
     ;;
 takeover)
-    test "$kind" = nfs4s3
+    # A standby serves NFS.
+    test "$kind" = nfs4s3 && test "$mount" != fuse
     takeover "${again:-3}"
     ;;
 switch)
-    test "$kind" = nfs4s3
+    test "$kind" = nfs4s3 && test "$mount" != fuse
     switch "$3" "$4" "$5"
     ;;
 stop)

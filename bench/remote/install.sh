@@ -26,6 +26,16 @@ case $role in
 server)
     chmod +x nfs4s3
     echo "nfs4s3: $(./nfs4s3 version 2>&1 | tail -n 1)" >>"$versions"
+    if [ -f nfs4s3-old ]; then
+        chmod +x nfs4s3-old
+        echo "nfs4s3-old: commit $OLD_COMMIT" >>"$versions"
+    fi
+    # For the targets that the server mounts itself through FUSE, whose
+    # workloads run here.
+    if ! command -v fio >/dev/null || ! command -v fusermount3 >/dev/null; then
+        apt-get install -y -qq fio fuse3 >/dev/null
+    fi
+    echo "fio: $(fio --version)" >>"$versions"
     if [ ! -x /usr/local/bin/zerofs ]; then
         # One archive holds the binaries of all platforms.
         case $arch in

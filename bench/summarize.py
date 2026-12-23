@@ -26,7 +26,7 @@ def promise(target):
         return "in S3 when the file is closed", "in S3"
     if target == "zerofs-nfs-sync":
         return "in S3", "in S3"
-    if target.startswith("zerofs") or target.startswith("nfs4s3-async-all"):
+    if target.startswith("zerofs") or "-async-all" in target:
         return "may not be in S3 yet", "may not be in S3 yet"
     if target == "nfs4s3-async-namespace":
         return "in S3", "may not be in S3 yet"

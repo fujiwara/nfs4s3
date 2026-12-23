@@ -35,6 +35,18 @@ The instances cost by the hour, so the first run is `smoke`: every target and ev
 
 `TARGETS="nfs4s3 zerofs-nfs" bench/run.sh smoke` runs only those targets, for example the ones that failed. To make a run longer, copy a profile and change it: `RUNTIME`, `SEQ_MB`, `SMALL_FILES` and `REPEAT` are what the time depends on, and `TARGETS` is the list of targets. `DRY_RUN=1 bench/run.sh smoke` prints what would run where, without AWS.
 
+### What a change did
+
+Numbers of two days are not compared: the instances, the bucket and the hour differ. To see what the commits since an earlier measurement did, the earlier commit runs beside the current one, on the same instances. A target of `nfs4s3` with `-old` at the end of its name is that target with the binary of `OLD_COMMIT`:
+
+```console
+$ OLD_COMMIT=abc1234 TARGETS="nfs4s3-async-all nfs4s3-async-all-old" bench/run.sh full
+```
+
+### Through FUSE
+
+`nfs4s3-fuse`, `nfs4s3-fuse-async-all` and `nfs4s3-fuse-async-all-memlimit` are mounted by the server itself, with `--fuse-mount`, and their workloads run on the instance of the server: there is no network and no NFS between them and the file system, and they share the CPUs and the memory of that instance with the server. Before a read, the workloads drop the page cache of that instance, which for these targets is also the one that holds the files of the server's disk cache. Nothing is taken over on these targets: a standby serves NFS.
+
 The instances shut themselves down 12 hours after their first boot (`max_hours`), so that a run that was forgotten stops costing. After that, `terraform destroy` and `apply` again: the local disk of the server does not come back. Or start them and do by hand what the first boot did: format the local disk of the server and mount it at `/data`, mount its gp3 volume at `/export/gp3`, `mkdir /data/metrics` for the collector and restart it, and `shutdown -h +720` on both.
 
 `run.sh` creates nothing in AWS but objects in the bucket of the run, which expire after a day.
@@ -78,7 +90,7 @@ The server is killed at a time that both instances are told in advance, and star
 For each target, one after the other:
 
 1. The server starts the program of the target on a new file system (`nfs4s3`, ZeroFS, the NFS server of the kernel on its emptied volume; nothing for EFS, Mountpoint and the local volume).
-2. The client mounts it and runs what writes: sequential writes, random writes with and without `fsync`, small files, a source tree.
+2. The client mounts it and runs what writes: sequential writes, random writes with and without `fsync`, small files, a source tree. For a target that is mounted through FUSE, the workloads run on the server instead, here and in step 4.
 3. The server is stopped and started with empty local directories, and the time of the start is noted.
    - With `TAKEOVER=N` in the profile, `nfs4s3` is then killed and started again N times, and N times a standby is started, given time to follow, and told to take over from the server, which is killed. The times until the port answers are noted; nothing is mounted meanwhile.
 4. The client mounts again and reads what was written, in phases: a sequential read with each number of jobs, random reads of each size and depth, and all random reads once more. Before every phase the server is started again with empty local directories, so that a phase finds nothing of what another read.
@@ -104,9 +116,9 @@ The targets do not promise the same, and the summary starts with a table of what
 
 | When a change is acknowledged it is | Targets |
 |---|---|
-| in S3, which keeps it in several zones | `nfs4s3`, `zerofs-nfs-sync` (ZeroFS with `sync_writes`) |
+| in S3, which keeps it in several zones | `nfs4s3`, `nfs4s3-fuse`, `zerofs-nfs-sync` (ZeroFS with `sync_writes`) |
 | in EFS, in several zones | `efs` |
-| not yet in S3 | `nfs4s3-async-all`, `zerofs-nfs`, `zerofs-9p` |
+| not yet in S3 | `nfs4s3-async-all`, `nfs4s3-fuse-async-all`, `zerofs-nfs`, `zerofs-9p` |
 | on an EBS volume, in one zone | `knfsd-gp3`: the NFS server of Linux on a gp3 volume, exported `sync`. What the others are compared with |
 | not yet on the volume | `knfsd-gp3-async`, the same exported `async` |
 | in S3 once the file is closed | `mountpoint`, `mountpoint-cache` |

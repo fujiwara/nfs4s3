@@ -16,6 +16,9 @@
 # before and `terraform destroy` after are for the caller.
 #
 #   TARGETS="nfs4s3 zerofs-nfs"   only these targets, see remote/targets.sh
+#   OLD_COMMIT=abc1234            the commit that the targets NAME-old run, as
+#                                 in TARGETS="nfs4s3 nfs4s3-old": what has
+#                                 changed since, on the same instances
 #   DRY_RUN=1                     print what would run on which instance
 #
 # A target that fails is reported at the end, and the others still run.
@@ -34,7 +37,19 @@ if [ ! -f "bench/profiles/$profile.env" ]; then
 fi
 only=${TARGETS:-}
 . "bench/profiles/$profile.env"
+. bench/remote/targets.sh
 targets=${only:-$TARGETS}
+old_commit=
+for target in $targets; do
+    target_config "$target" || exit 2
+    if [ "$binary" = nfs4s3-old ]; then
+        if [ -z "${OLD_COMMIT:-}" ]; then
+            echo "the target $target needs OLD_COMMIT" >&2
+            exit 2
+        fi
+        old_commit=$(git rev-parse --verify "$OLD_COMMIT^{commit}")
+    fi
+done
 run_id=$(date -u +%Y%m%d-%H%M%S)-$profile
 dry=${DRY_RUN:-}
 
@@ -155,9 +170,16 @@ MOUNTPOINT_VERSION=${MOUNTPOINT_VERSION:-latest}
 CACHE_MEMORY_GB=${CACHE_MEMORY_GB:-1}
 BUFFER_LIMIT_MB=${BUFFER_LIMIT_MB:-256}
 CACHE_DISK_GB=${CACHE_DISK_GB:-10}
+OLD_COMMIT=$old_commit
 ENV
 if [ -z "$dry" ]; then
     GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o "$stage/nfs4s3" ./cmd/nfs4s3
+    if [ -n "$old_commit" ]; then
+        mkdir "$stage/old"
+        git archive "$old_commit" | tar -x -C "$stage/old"
+        (cd "$stage/old" && GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o "$stage/nfs4s3-old" ./cmd/nfs4s3)
+        rm -rf "$stage/old"
+    fi
     authed
     aws s3 sync --only-show-errors --region "$region" "$stage" "s3://$bucket/tools/$run_id/"
 fi
@@ -192,15 +214,20 @@ for target in $targets; do
     echo "=== $target ($(date -u +%H:%M:%S))"
     target_began=$(date +%s)
     ok=yes
+    # The workloads of a target that the server mounts itself through FUSE
+    # run on the server.
+    target_config "$target"
+    where=$client
+    test "$mount" != fuse || where=$server
     remote "$server" 900 "/opt/bench/remote/server.sh start $target" || ok=no
     if [ $ok = yes ]; then
-        remote "$client" "$phase_seconds" "/opt/bench/remote/client.sh $target write" || ok=no
+        remote "$where" "$phase_seconds" "/opt/bench/remote/client.sh $target write" || ok=no
         # Reading goes on after a failed write, on what there is. Every
         # read phase starts on a server that has kept nothing, so that what
         # one phase read is not in the caches of the next.
         # With TAKEOVER=N the server is killed and started again N times,
         # and N times a standby takes over, on what the writes left.
-        if [ -n "${TAKEOVER:-}" ] && [[ $target == nfs4s3* ]]; then
+        if [ -n "${TAKEOVER:-}" ] && [ "$kind" = nfs4s3 ] && [ "$mount" != fuse ]; then
             remote "$server" 3600 "/opt/bench/remote/server.sh takeover $target $TAKEOVER" || ok=no
         fi
         again=
@@ -208,7 +235,7 @@ for target in $targets; do
             last=
             test "$phase" != read-rand-warm || last=last
             if remote "$server" 1800 "/opt/bench/remote/server.sh restart $target $again"; then
-                remote "$client" "$phase_seconds" "/opt/bench/remote/client.sh $target $phase $last" || ok=no
+                remote "$where" "$phase_seconds" "/opt/bench/remote/client.sh $target $phase $last" || ok=no
             else
                 ok=no
             fi
