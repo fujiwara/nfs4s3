@@ -234,7 +234,7 @@ func (fs *FS) copyOnce(ctx context.Context, cred Cred, src, srcOff, dst, dstOff,
 		)
 		for j, i := range batch {
 			at := dstOff + (pieces[i].from - srcOff)
-			if len(data[j]) <= fs.opts.InlineThreshold {
+			if fs.storedInline(at, len(data[j])) {
 				added[i] = &extent{Offset: at, Length: uint32(len(data[j])), Inline: data[j]}
 				continue
 			}

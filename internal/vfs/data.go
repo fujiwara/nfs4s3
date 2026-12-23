@@ -520,6 +520,26 @@ func (fs *FS) commit(ctx context.Context, ino uint64) error {
 	return err
 }
 
+// storedInline says whether a piece of a file is stored with the metadata
+// instead of in a segment. It is, up to Options.InlineThreshold, where that
+// saves someone a wait:
+//
+//   - at the head of the file, so that a small file is one commit and is
+//     read without a request for a segment;
+//   - anywhere, when the writer waits for S3: its sync is then one upload
+//     and not two.
+//
+// With AsyncAll no writer waits, and small writes all over a large file
+// would only fill the metadata: thousands a second, which a start then has
+// to restore.
+func (fs *FS) storedInline(off uint64, length int) bool {
+	t := fs.opts.InlineThreshold
+	if length > t {
+		return false
+	}
+	return off+uint64(length) <= uint64(t) || fs.opts.Async != AsyncAll
+}
+
 // flush persists chunks of a file: it uploads the data in segments, then
 // commits the extents that point to them together with the new size and
 // times of the inode. It reports whether the chunks are dealt with; if not,
@@ -541,7 +561,7 @@ func (fs *FS) flush(ctx context.Context, ino uint64, chunks []chunk, pending pen
 			off := c.off + uint64(pos)
 			pos += len(data)
 			cuts = append(cuts, byteRange{off, off + uint64(len(data))})
-			if len(data) <= fs.opts.InlineThreshold {
+			if fs.storedInline(off, len(data)) {
 				inline = append(inline, &extent{Offset: off, Length: uint32(len(data)), Inline: data})
 				continue
 			}

@@ -172,7 +172,7 @@ $ curl -X POST http://127.0.0.1:9090/promote    # or: kill -USR1 <pid>
 | `--cache-memory` | `256MiB` | Memory for the cache of file data read from S3. `0` disables the cache |
 | `--cache-disk` | `1GiB` | Disk space below `--dir` for the data that falls out of the memory cache. `0` disables it |
 | `--segment-size` | `32MiB` | Size at which a segment, the object that file data is uploaded in, is closed |
-| `--inline-threshold` | `4KiB` | Writes up to this size are stored with the metadata instead of in a segment. See [the size of the metadata](#the-size-of-the-metadata) |
+| `--inline-threshold` | `4KiB` | Data up to this size is stored with the metadata instead of in a segment: at the head of a file, and anywhere when the writer waits for S3 (not with `--async all`). See [the size of the metadata](#the-size-of-the-metadata) |
 | `--inline-limit` | `1MiB` | How much data of one file may gather with the metadata before it is moved to a segment in the background. `0` never moves it |
 | `--read-ahead` | `32MiB` | How far ahead of a sequential read data is fetched from S3. `0` disables it |
 
@@ -184,11 +184,11 @@ The process takes more memory than `--buffer-limit` and `--cache-memory` togethe
 
 The metadata is one database, which the server restores from S3 when it starts: its size is what a start costs. It takes about 200 to 300 bytes per file, so 200 to 300 MB for a million files, plus what is stored inline.
 
-A write up to `--inline-threshold` is stored in the database, which saves a request to S3 when it is synced. Values of 1 to 4 KiB take a page of 4 KiB each there. In a tree of many small files (a tenth to a third of the files of a system or a source tree are that size) the database is then about 1.8 KB per file; with `--inline-threshold 900` it is 0.5 KB.
+Up to `--inline-threshold` of data is stored in the database: what lies in the first bytes of a file, so that a small file is one request to S3 and not two, and, unless `--async all` is set, a small write anywhere, which saves the writer that syncs it one of two requests. Values of 1 to 4 KiB take a page of 4 KiB each there. In a tree of many small files (a tenth to a third of the files of a system or a source tree are that size) the database is then about 1.8 KB per file; with `--inline-threshold 900` it is 0.5 KB.
 
 - Few, large files: leave the default.
 - Many small files: `--inline-threshold 900`. Without `--async`, a writer that syncs every small write alone does about half as many a second (13 against 24 on EC2); 16 such writers do as many as before.
-- With `--async all` and many small writes that are synced: `--inline-threshold 900`. With the default they all go into the database, which reached 1.3 GB in nine minutes on EC2, and the server then took 28 to 38 s to start; with 900 bytes it was 63 MB and 1.6 s. A [standby](#a-standby) took over in half a second in both cases.
+- With `--async all`, small writes into a large file are not stored in the database, whatever the threshold: nobody waits for them, and they filled it (1.3 GB in nine minutes on EC2, and 28 to 38 s for the next start).
 
 The threshold can be changed at any start and holds for what is written from then on. The measurements are in [docs/sizing.md](docs/sizing.md).
 
