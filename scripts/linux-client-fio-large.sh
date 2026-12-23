@@ -44,6 +44,8 @@ job() {
     shift
     echo "--- $name ---"
     echo 3 >/proc/sys/vm/drop_caches
+    # A job names its file relative to the directory: fio puts the two
+    # together, and with a full path would make a new file under $mnt/mnt.
     fio --directory=$mnt --group_reporting --name="$name" "$@" |
         grep -E '^ +(read|write): | +lat .*avg=|^ +sync .*avg=|^ +\| *99.00th' || true
 }
@@ -62,7 +64,7 @@ echo "--- write ---"
 fio --directory=$mnt --refill_buffers --name=one --rw=write --bs=1M --size="${size}M" --end_fsync=1 >/dev/null
 fio --directory=$mnt --refill_buffers --name=four --rw=write --bs=1M --size="$((size / 4))M" --numjobs=4 --end_fsync=1 >/dev/null
 
-one=$mnt/one.0.0
+one=one.0.0
 cold
 job seq-read-j1-s3 --filename=$one --rw=read --bs=1M --size="${size}M"
 job seq-read-j1-cache --filename=$one --rw=read --bs=1M --size="${size}M"
@@ -92,5 +94,10 @@ echo "--- after the writes ---"
 cold
 job seq-read-j1-after-writes --filename=$one --rw=read --bs=1M --size="${size}M"
 
+# Every job must have used the files that were laid out for it.
+if [ -e $mnt/mnt ]; then
+    echo "a fio job made its own file under $mnt/mnt"
+    exit 1
+fi
 umount $mnt
 echo "fio test passed"

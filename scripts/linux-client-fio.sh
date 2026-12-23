@@ -44,6 +44,8 @@ job() {
     shift
     echo "--- $name ---"
     # What comes before the first --name holds for every job of the run.
+    # A job names its file relative to the directory: fio puts the two
+    # together, and with a full path would make a new file under $mnt/mnt.
     fio --directory=$mnt --refill_buffers --group_reporting --name="$name" "$@" |
         grep -E '^ +(read|write): | +(clat|lat) .*avg=|^ +sync .*avg=' || true
     mark "$name"
@@ -55,10 +57,10 @@ job seq-write --rw=write --bs=1M --size=256M --end_fsync=1
 # The file just written, read back by a client that has none of it. The
 # server was not restarted, so what it kept of the file helps it.
 echo 3 >/proc/sys/vm/drop_caches
-job seq-read --filename=$mnt/seq-write.0.0 --rw=read --bs=1M --size=256M
+job seq-read --filename=seq-write.0.0 --rw=read --bs=1M --size=256M
 echo 3 >/proc/sys/vm/drop_caches
-job rand-read --filename=$mnt/seq-write.0.0 --rw=randread --bs=4k --size=256M --direct=1 --time_based --runtime="$seconds"
-job rand-read-16 --filename=$mnt/seq-write.0.0 --rw=randread --bs=4k --size=256M --direct=1 --time_based --runtime="$seconds" --numjobs=16
+job rand-read --filename=seq-write.0.0 --rw=randread --bs=4k --size=256M --direct=1 --time_based --runtime="$seconds"
+job rand-read-16 --filename=seq-write.0.0 --rw=randread --bs=4k --size=256M --direct=1 --time_based --runtime="$seconds" --numjobs=16
 # Random, buffered: UNSTABLE writes while the server flushes in the background.
 job rand-buffered --rw=randwrite --bs=4k --size=64M --time_based --runtime="$seconds" --end_fsync=1
 # Random with an fsync after every write: each waits for the object store.
@@ -84,5 +86,10 @@ echo -n "remove and sync: "
 time (rm -r $mnt/small && sync -f $mnt)
 mark small-files
 
+# Every job must have used the files that were laid out for it.
+if [ -e $mnt/mnt ]; then
+    echo "a fio job made its own file under $mnt/mnt"
+    exit 1
+fi
 umount $mnt
 echo "fio test passed"
