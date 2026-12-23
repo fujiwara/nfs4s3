@@ -29,8 +29,11 @@ import (
 // owner is the note of a writer.
 type owner struct {
 	Writer string `json:"writer"`
-	Host   string `json:"host"`
-	PID    int    `json:"pid"`
+	// Node names where the process runs: what the one who starts the
+	// servers gave it, or the name of the host. Only processes of one
+	// node can tell whether another of them is gone.
+	Node string `json:"node"`
+	PID  int    `json:"pid"`
 	// Boot names the boot of the host, where the system tells: after
 	// another boot the process is gone, whoever has its ID now.
 	Boot string `json:"boot,omitempty"`
@@ -40,14 +43,14 @@ type owner struct {
 
 // InUseError is the error of a start that found the note of the writer.
 type InUseError struct {
-	Host    string
+	Node    string
 	PID     int
 	Started time.Time
 }
 
 func (e *InUseError) Error() string {
-	return fmt.Sprintf("sqlitestore: the store is in use by process %d on %s, which started at %s",
-		e.PID, e.Host, e.Started.Format(time.RFC3339))
+	return fmt.Sprintf("sqlitestore: the store is in use by process %d on the node %s, which started at %s",
+		e.PID, e.Node, e.Started.Format(time.RFC3339))
 }
 
 func ownerRoot(prefix string) string {
@@ -64,14 +67,18 @@ func ownerKey(prefix string, generation uint64) string {
 // closed and could not take its note back.
 var writers sync.Map
 
-func thisOwner(writer string) owner {
-	host, err := os.Hostname()
-	if err != nil {
-		host = "unknown"
+// thisOwner is the note of this process as the writer, on the node of
+// that name, or of the name of the host when it has none.
+func thisOwner(writer, node string) owner {
+	if node == "" {
+		var err error
+		if node, err = os.Hostname(); err != nil {
+			node = "unknown"
+		}
 	}
 	boot, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
 	return owner{
-		Writer: writer, Host: host, PID: os.Getpid(), Boot: strings.TrimSpace(string(boot)),
+		Writer: writer, Node: node, PID: os.Getpid(), Boot: strings.TrimSpace(string(boot)),
 		Started: time.Now().UTC().Truncate(time.Second),
 	}
 }
@@ -105,11 +112,11 @@ func writeOwner(ctx context.Context, store objstore.Store, key string, o owner) 
 }
 
 // gone reports whether the process of a note is known to have ended, which
-// only its own host can know.
-func (o owner) gone() bool {
-	me := thisOwner("")
+// only a process of its node can know.
+func (o owner) gone(node string) bool {
+	me := thisOwner("", node)
 	switch {
-	case o.Host != me.Host:
+	case o.Node != me.Node:
 		return false
 	case o.Boot != me.Boot:
 		return true
@@ -125,18 +132,18 @@ func (o owner) gone() bool {
 // its note and is not known to have ended.
 //
 // A writer that stopped took its note back. One that was killed did not:
-// on its own host the next start sees that the process is gone, and
+// on its own node the next start sees that the process is gone, and
 // anywhere else the note stands until someone starts without looking.
-func inUse(ctx context.Context, store objstore.Store, prefix string) error {
+func inUse(ctx context.Context, store objstore.Store, prefix, node string) error {
 	h, _, found, err := readHead(ctx, store, headKey(prefix))
 	if err != nil || !found {
 		return err
 	}
 	o, found, err := readOwner(ctx, store, ownerKey(prefix, h.Generation))
-	if err != nil || !found || o.Writer != h.Writer || o.gone() {
+	if err != nil || !found || o.Writer != h.Writer || o.gone(node) {
 		return err
 	}
-	return &InUseError{Host: o.Host, PID: o.PID, Started: o.Started}
+	return &InUseError{Node: o.Node, PID: o.PID, Started: o.Started}
 }
 
 // removeOtherOwners deletes the notes of the writers of the generations

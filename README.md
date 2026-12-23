@@ -58,7 +58,7 @@ $ sudo mount -t nfs -o vers=4.1,namedattr server:/ /mnt
 
 Clients keep their open files and locks across a restart of the server: after a start, the server waits for the clients it knew to reclaim them, for up to the lease time (`--lease-time`, default 90s), and does not grant new opens and locks meanwhile. A client that is silent for longer than the lease time loses its state.
 
-Only one server may serve a file system. A second `serve` for the same bucket and file system ID fails while the first has not stopped, and says where it runs. A server that was killed can be started again on its host; on another host, or to replace a server that still runs, start with `--takeover`, and the first one stops.
+Only one server may serve a file system. A second `serve` for the same bucket and file system ID fails while the first has not stopped, and says where it runs. A server that was killed can be started again where it ran: on the same host, or wherever `--node-id` is the same. Elsewhere, or to replace a server that still runs, start with `--takeover`, and the first one stops.
 
 Users are identified by the numeric UID and GID the client sends (AUTH_SYS), so restrict who can reach the port. UID 0 is mapped to 65534 unless `--no-root-squash` is given.
 
@@ -172,7 +172,8 @@ $ curl -X POST http://127.0.0.1:9090/promote    # or: kill -USR1 <pid>
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--fuse-mount` | | Mount the file system at this directory through FUSE, on this host, instead of serving NFS |
-| `--takeover` | off | Take the file system over although its server has not stopped, which stops it if it still runs. Needed after a server was killed and is started on another host. Also for `gc` and `init` |
+| `--takeover` | off | Take the file system over although its server has not stopped, which stops it if it still runs. Needed after a server was killed and is started on another node. Also for `gc` and `init` |
+| `--node-id` | the name of the host | A name for where the server runs, such as a UUID kept on the host. After a kill, a start with the same name needs no `--takeover`. Set it where the name of the host changes or is shared, as in containers |
 | `--async` | `none` | Which changes are acknowledged before they are in S3; see [Acknowledging before S3 has it](#acknowledging-before-s3-has-it) |
 | `--async-interval` | `1s` | With `--async`, how long a change of the namespace may wait for its upload |
 | `--s3-max-connections` | `128` | How many connections to S3 there may be at a time. Requests that find them all in use wait. Lower it for a server that takes fewer; raise it when many clients read at once and the server takes more |

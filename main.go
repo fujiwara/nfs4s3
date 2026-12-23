@@ -36,7 +36,8 @@ type CLI struct {
 	PathStyle        bool   `help:"Use path-style addressing, which most S3 compatible servers need." env:"NFS4S3_PATH_STYLE"`
 	S3MaxConnections int    `name:"s3-max-connections" help:"How many connections to S3 there may be at a time. Requests that find them all in use wait. 0 is the default of the AWS SDK, which is 2048." default:"128" env:"NFS4S3_S3_MAX_CONNECTIONS"`
 	Dir              string `help:"Local directory for the working copy of the metadata. Its content is replaced at every start. Default: a directory per file system in the user's cache directory." env:"NFS4S3_DIR" type:"path"`
-	Takeover         bool   `help:"Take the file system over although its server has not stopped, which stops it if it still runs. Without it, a command that needs the file system for itself fails when the server before it left without stopping, unless that was on this host and its process is gone." env:"NFS4S3_TAKEOVER"`
+	Takeover         bool   `help:"Take the file system over although its server has not stopped, which stops it if it still runs. Without it, a command that needs the file system for itself fails when the server before it left without stopping, unless that was on this node (--node-id) and its process is gone." env:"NFS4S3_TAKEOVER"`
+	NodeID           string `name:"node-id" help:"A name for where this server runs, such as a UUID kept on the host. A server that was killed can be started again where the name is the same, without --takeover: there the start can see that the process is gone. Default: the name of the host." env:"NFS4S3_NODE_ID"`
 	LogLevel         string `help:"Log level." default:"info" enum:"debug,info,warn,error" env:"NFS4S3_LOG_LEVEL"`
 	LogFormat        string `help:"Log format. Logs go to the standard error output." default:"json" enum:"json,text" env:"NFS4S3_LOG_FORMAT"`
 
@@ -199,8 +200,8 @@ func (cli *CLI) run(ctx context.Context, command string) error {
 // store.
 func openError(err error) error {
 	if inUse := (*sqlitestore.InUseError)(nil); errors.As(err, &inUse) {
-		return fmt.Errorf("the file system is served by process %d on %s since %s: stop that server, or, if it does not run any more, start with --takeover",
-			inUse.PID, inUse.Host, inUse.Started.Local().Format(time.RFC3339))
+		return fmt.Errorf("the file system is served by process %d on the node %s since %s: stop that server, or, if it does not run any more, start with --takeover",
+			inUse.PID, inUse.Node, inUse.Started.Local().Format(time.RFC3339))
 	}
 	return fmt.Errorf("open the metadata store: %w", err)
 }
@@ -265,6 +266,7 @@ func (cli *CLI) storeOptions(ctx context.Context, logger *slog.Logger, onFenced 
 
 		Note:  true,
 		Guard: !cli.Takeover,
+		Node:  cli.NodeID,
 
 		GroupCommitWindow: cli.Serve.GroupCommitWindow,
 		Pipeline:          cli.Serve.CommitPipeline,

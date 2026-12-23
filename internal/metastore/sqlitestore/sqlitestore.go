@@ -64,6 +64,11 @@ type Options struct {
 	// and take it back when it is closed.
 	Note bool
 
+	// Node names where this process runs, in its note and for Guard.
+	// A note of the same node is of a process that this one can see.
+	// Empty means the name of the host.
+	Node string
+
 	// Guard makes Open fail with an InUseError when the writer of the
 	// store has left its note and is not known to have ended, instead
 	// of taking the store away from it. A follower that is promoted does
@@ -304,7 +309,7 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 		s.retry = defaultRetryInterval
 	}
 	if opts.Guard && follower == nil {
-		if err := inUse(ctx, s.objectStore, opts.Prefix); err != nil {
+		if err := inUse(ctx, s.objectStore, opts.Prefix, opts.Node); err != nil {
 			return nil, err
 		}
 	}
@@ -318,7 +323,7 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 		s.ownerKey = ownerKey(opts.Prefix, h.Generation)
 		s.writer = h.Writer
 		writers.Store(s.writer, struct{}{})
-		if err := writeOwner(ctx, s.objectStore, s.ownerKey, thisOwner(h.Writer)); err != nil {
+		if err := writeOwner(ctx, s.objectStore, s.ownerKey, thisOwner(h.Writer, opts.Node)); err != nil {
 			writers.Delete(s.writer)
 			return nil, fmt.Errorf("sqlitestore: leave the note of the writer: %w", err)
 		}

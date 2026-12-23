@@ -59,7 +59,7 @@ func TestGuardLeavesTheWriter(t *testing.T) {
 
 	_, err := guarded(t, store)
 	inUse := wantInUse(t, err)
-	if inUse.PID != os.Getpid() || inUse.Host == "" || inUse.Started.IsZero() {
+	if inUse.PID != os.Getpid() || inUse.Node == "" || inUse.Started.IsZero() {
 		t.Errorf("the writer that was found: %+v", inUse)
 	}
 	if err := first.checkHead(t.Context()); err != nil {
@@ -107,8 +107,8 @@ func TestGuardAfterAKill(t *testing.T) {
 		"another process has had the ID":   {func(o *owner) { writers.Delete(o.Writer) }, true},
 		"the host has booted since":        {func(o *owner) { o.Boot = "other" }, true},
 		"the process is there":             {func(o *owner) { o.PID = os.Getppid() }, false},
-		"another host":                     {func(o *owner) { o.Host = "elsewhere" }, false},
-		"another host, a process not here": {func(o *owner) { o.Host, o.PID = "elsewhere", ended }, false},
+		"another node":                     {func(o *owner) { o.Node = "elsewhere" }, false},
+		"another node, a process not here": {func(o *owner) { o.Node, o.PID = "elsewhere", ended }, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			store := objstore.NewMemory()
@@ -153,4 +153,34 @@ func TestTakeoverFromAWriter(t *testing.T) {
 	_, err := guarded(t, store)
 	wantInUse(t, err)
 	mustCommit(t, second, "d")
+}
+
+// The node is what the process was given, and a process of another node
+// cannot tell whether the writer is gone.
+func TestGuardKnowsItsNode(t *testing.T) {
+	store := objstore.NewMemory()
+	first := openStore(t, store, withNote, func(o *Options) { o.Node = "node-a" })
+	mustCommit(t, first, "a")
+	// As if its process had ended without a stop.
+	writers.Delete(first.writer)
+
+	open := func(node string) (*Store, error) {
+		s, err := Open(t.Context(), Options{
+			ObjectStore: store, Prefix: testPrefix, Dir: t.TempDir(), FenceCheckInterval: -1,
+			Note: true, Guard: true, Node: node,
+		})
+		if err == nil {
+			t.Cleanup(func() { _ = s.Close(context.Background()) })
+		}
+		return s, err
+	}
+	_, err := open("node-b")
+	if inUse := wantInUse(t, err); inUse.Node != "node-a" {
+		t.Errorf("the writer that was found: %+v", inUse)
+	}
+	second, err := open("node-a")
+	if err != nil {
+		t.Fatalf("the start on the node of the writer that is gone: %v", err)
+	}
+	mustCommit(t, second, "b")
 }

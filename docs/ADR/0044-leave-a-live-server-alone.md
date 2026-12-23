@@ -12,10 +12,11 @@ A process that starts cannot see whether the server before it still runs: it has
 
 ## Decision
 
-- **A server leaves a note in the bucket when it claims the store**, `meta/owner/<generation>`, with its host, its process ID and when it started, **and takes it back when it stops.** It writes nothing while it serves.
-- **A command that needs the file system for itself looks first for the note of the writer that the head names, and fails when it is there**, naming the host and the process. That is `serve`, `gc` and `init`.
-- **A note whose process is known to be gone does not count.** Only the host of the note can know: the note is of this host and there is no process with that ID, or the host has booted since, or the ID is that of the process which looks. So a server that is started again on its host after it was killed, by hand or by whatever supervises it, starts.
-- **`--takeover` is the start as it was**: it does not look. It is for a server that was killed on a host where no start follows, and for one that hangs. Whether the old server is gone is for whoever starts the new one to know.
+- **A server leaves a note in the bucket when it claims the store**, `meta/owner/<generation>`, with its node, its process ID and when it started, **and takes it back when it stops.** It writes nothing while it serves.
+- **A command that needs the file system for itself looks first for the note of the writer that the head names, and fails when it is there**, naming the node and the process. That is `serve`, `gc` and `init`.
+- **A node is named by `--node-id`**, which whoever starts the servers chooses, such as a UUID that is kept on the host; without it, it is the name of the host. Names of hosts depend on the surroundings: containers get new ones or share one, and two hosts can have the same.
+- **A note whose process is known to be gone does not count.** Only a process of the node of the note can know: the note is of this node and there is no process with that ID, or the host has booted since, or the ID is that of the process which looks. So a server that is started again on its node after it was killed, by hand or by whatever supervises it, starts.
+- **`--takeover` is the start as it was**: it does not look. It is for a server that was killed on a node where no start follows, and for one that hangs. Whether the old server is gone is for whoever starts the new one to know.
 - **A standby that is told to take over does not look.** Being told is the decision.
 - A writer removes the notes of the generations before its own, once it serves.
 
@@ -32,17 +33,17 @@ Considered and not done:
 ## Consequences
 
 - A start by mistake fails and says who serves. `serve`, `gc` and `init` on a file system that is served need `--takeover` to do what they did.
-- After a server was killed, or its host was lost, a start on another host fails until it is given `--takeover`. Something that moves a server to another host by itself has to pass the flag, and with it has to know that the old server is gone, or accept that it is stopped.
-- Two hosts with the same name, or two containers that share a name and not their processes, take each other's notes for their own: a note of the other then counts as gone when no process here has its ID.
+- After a server was killed, or its host was lost, a start on another node fails until it is given `--takeover`. Something that moves a server to another node by itself has to pass the flag, and with it has to know that the old server is gone, or accept that it is stopped.
+- Two servers that are given the same node and do not see each other's processes, on two hosts or in two containers, take each other's notes for their own: a note of the other then counts as gone when no process here has its ID. Without `--node-id` that is two hosts of the same name.
 - The look is no guarantee. Two processes that start at the same moment both find no note and both claim; one of them is fenced, as before.
 - One more object is written at a start and deleted at a stop.
 
 ## Measured
 
-- Tests of the metadata store: a start with a writer that has not stopped fails and names it, and the writer goes on committing; after a stop the note is gone and the next start succeeds; a note of this host whose process has ended, whose process ID is that of another process now, or from before a boot does not count, and one of another host or of a process that is there does; without the look a start takes over as before. Each fails with its part taken out: the look, the deletion at a stop, the knowledge of a process that is gone.
+- Tests of the metadata store: a start with a writer that has not stopped fails and names it, and the writer goes on committing; after a stop the note is gone and the next start succeeds; a note of this node whose process has ended, whose process ID is that of another process now, or from before a boot does not count, and one of another node or of a process that is there does; the node is the one that was given; without the look a start takes over as before. Each fails with its part taken out: the look, the deletion at a stop, the knowledge of a process that is gone.
 - The test of the commands: `serve`, `gc` and `init` fail while a server runs, which goes on answering; with `--takeover` the second server replaces it.
 
 ## Not verified
 
-- Containers: what a server in a container that is started again sees as its host name and its process ID was not tried.
+- Containers: a server in a container that is started again, with `--node-id` and without, was not tried.
 - macOS and FreeBSD: built, not run.

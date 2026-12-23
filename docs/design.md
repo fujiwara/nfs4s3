@@ -79,7 +79,7 @@ A file system is everything under the key prefix `<fs-id>/` of the bucket.
 | Key | Content | Written |
 | --- | --- | --- |
 | `<fs-id>/meta/writer` | The head: which generation is the writer, and where the replica of the metadata is | Replaced with conditional writes, only at a takeover and when a chain is cut |
-| `<fs-id>/meta/owner/<generation>` | The note of the writer of a generation: its host, its process and when it started | Once, at its claim; deleted when it stops, or by a later writer |
+| `<fs-id>/meta/owner/<generation>` | The note of the writer of a generation: its node, its process and when it started | Once, at its claim; deleted when it stops, or by a later writer |
 | `<fs-id>/meta/gen/<generation>/` | The replica directory of one generation: the files of Litestream (snapshots and files of transactions in levels) | Only by the writer of that generation; one empty file by the process that seals it |
 | `<fs-id>/seg/<shard>/<segment-id>` | A data segment | Once, with `If-None-Match`; never overwritten; deleted by the garbage collection |
 
@@ -190,10 +190,10 @@ Every start is a takeover, whether another server ran before or not ([ADR 0002](
 
 A takeover is safe whoever does it, so the command that starts a server would stop another one that was started by mistake for the same file system. A start therefore looks first:
 
-- A writer leaves a note of its generation at its claim, with its host and its process, and deletes it when it stops. It writes nothing in between.
-- A start that finds the note of the writer that the head names fails, and names the host and the process.
-- A note does not count when its process is known to be gone, which only its host can know: no process there has that ID, or the host has booted since. A server that was killed starts again on its host.
-- `--takeover` does not look. It is how a server is replaced that was killed on another host, or that hangs. Neither does a standby look that is told to take over.
+- A writer leaves a note of its generation at its claim, with its node and its process, and deletes it when it stops. It writes nothing in between. The node is what `--node-id` names, or the name of the host.
+- A start that finds the note of the writer that the head names fails, and names the node and the process.
+- A note does not count when its process is known to be gone, which only a process of the same node can know: no process there has that ID, or the host has booted since. A server that was killed starts again on its node.
+- `--takeover` does not look. It is how a server is replaced that was killed on another node, or that hangs. Neither does a standby look that is told to take over.
 - This keeps a mistake from doing harm and promises nothing: two processes that start together both find no note and both claim, and one is fenced.
 
 A server that finds itself fenced exits. It has no other state than serving or gone.
@@ -539,6 +539,7 @@ Every setting is a flag with an environment variable. There is no configuration 
 | `--bucket`, `--fs-id` | required | The bucket, and the key prefix of the file system in it |
 | `--endpoint`, `--path-style` | | An S3-compatible server |
 | `--takeover` | off | Take the file system over although its server has not stopped |
+| `--node-id` | the name of the host | Where the server runs, for a start that is to know whether the server before it was its own |
 | `--lease-time` | 90 s | The lease of clients, and the length of the grace period |
 | `--async` | `none` | Which changes are acknowledged before they are in S3 |
 | `--flush-interval` | 5 s | How long unstable writes may stay in memory |
