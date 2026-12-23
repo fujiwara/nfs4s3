@@ -59,6 +59,20 @@ type Options struct {
 	// negative value disables the check.
 	FenceCheckInterval time.Duration
 
+	// AliveInterval is how often the store says in the object store that
+	// its writer is alive, for the processes that open with Guard. Zero
+	// means that it does not.
+	AliveInterval time.Duration
+
+	// Guard makes Open fail with an InUseError when the writer of the
+	// store is alive, instead of taking the store away from it. A
+	// follower that is promoted does not look.
+	Guard bool
+
+	// GuardWait is how long Open with Guard waits for the writer to say
+	// that it is alive. Zero means three of the writer's intervals.
+	GuardWait time.Duration
+
 	// GroupCommitWindow is how long the store waits for more batches
 	// after the first one of a group has arrived. All batches of a group
 	// share one upload. Zero does not wait: a group is then what arrived
@@ -161,7 +175,12 @@ type Store struct {
 	logger      *slog.Logger
 	objectStore objstore.Store
 	headKey     string
-	headETag    string // of the head this writer published
+	// aliveKey is where the writer says that it is alive, and stopBeat
+	// ends that; both are unset when it does not.
+	aliveKey string
+	stopBeat context.CancelFunc
+	beating  chan struct{}
+	headETag string // of the head this writer published
 	// headMu is held while the head is written or looked at.
 	headMu sync.Mutex
 	// lsOpen is whether Litestream was opened, and is to be closed.
@@ -289,9 +308,34 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 	if s.retry <= 0 {
 		s.retry = defaultRetryInterval
 	}
+	if opts.Guard && follower == nil {
+		if err := writerAlive(ctx, s.objectStore, opts.Prefix, opts.GuardWait); err != nil {
+			return nil, err
+		}
+	}
 	h, etag, err := claimHead(ctx, s.objectStore, s.headKey)
 	if err != nil {
 		return nil, err
+	}
+	if opts.AliveInterval > 0 {
+		// From the claim on: restoring can take long, and the head
+		// names this process already.
+		s.aliveKey = aliveKey(opts.Prefix, h.Generation)
+		a := alive{Writer: h.Writer, Host: hostname(), PID: os.Getpid(), Started: time.Now().UTC(), Interval: opts.AliveInterval}
+		if err := writeAlive(ctx, s.objectStore, s.aliveKey, a); err != nil {
+			return nil, fmt.Errorf("sqlitestore: say that the writer is alive: %w", err)
+		}
+		beatCtx, stop := context.WithCancel(context.Background())
+		s.stopBeat, s.beating = stop, make(chan struct{})
+		go func() {
+			defer close(s.beating)
+			s.beat(beatCtx, a)
+		}()
+		defer func() {
+			if err != nil {
+				s.endBeat(context.WithoutCancel(ctx))
+			}
+		}()
 	}
 	s.root = generationRoot(opts.Prefix, h.Generation)
 	opts.Logger.Info("claimed the metadata store", "generation", h.Generation, "data", h.Data, "chain", len(h.Chain))
@@ -490,6 +534,9 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 		// failure only leaves them for the next writer to remove.
 		if err := removeOtherGenerations(bg, s.objectStore, opts.Prefix, h.Generation); err != nil && bg.Err() == nil {
 			s.logger.Warn("failed to remove old replica generations", "error", err)
+		}
+		if err := removeOtherAlive(bg, s.objectStore, opts.Prefix, h.Generation); err != nil && bg.Err() == nil {
+			s.logger.Warn("failed to remove what earlier writers said about themselves", "error", err)
 		}
 	})
 	if opts.FenceCheckInterval > 0 {
@@ -1414,7 +1461,23 @@ func (s *Store) Close(ctx context.Context) error {
 	s.closed = true
 	close(s.requests)
 	<-s.done
-	return s.closeDBs()
+	err := s.closeDBs()
+	s.endBeat(ctx)
+	return err
+}
+
+// endBeat stops saying that the writer is alive and takes it back, so that
+// the next start does not wait for it.
+func (s *Store) endBeat(ctx context.Context) {
+	if s.stopBeat == nil {
+		return
+	}
+	s.stopBeat()
+	<-s.beating
+	s.stopBeat = nil
+	if err := s.objectStore.Delete(ctx, s.aliveKey); err != nil && !errors.Is(err, objstore.ErrNotFound) {
+		s.logger.Warn("failed to take back that the writer is alive", "error", err)
+	}
 }
 
 func (s *Store) closeDBs() error {

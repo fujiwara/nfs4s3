@@ -79,6 +79,7 @@ A file system is everything under the key prefix `<fs-id>/` of the bucket.
 | Key | Content | Written |
 | --- | --- | --- |
 | `<fs-id>/meta/writer` | The head: which generation is the writer, and where the replica of the metadata is | Replaced with conditional writes, only at a takeover and when a chain is cut |
+| `<fs-id>/meta/alive/<generation>` | What the writer of a generation says about itself while it is alive: its host, its process and a counter | By that writer, every 5 seconds; deleted when it stops, or by a later writer |
 | `<fs-id>/meta/gen/<generation>/` | The replica directory of one generation: the files of Litestream (snapshots and files of transactions in levels) | Only by the writer of that generation; one empty file by the process that seals it |
 | `<fs-id>/seg/<shard>/<segment-id>` | A data segment | Once, with `If-None-Match`; never overwritten; deleted by the garbage collection |
 
@@ -163,8 +164,9 @@ The correctness of everything else rests on one statement: **what was acknowledg
 
 ### A start
 
-Every start is a takeover, whether another server runs or not ([ADR 0002](ADR/0002-sqlite-fencing-and-compaction.md), [ADR 0022](ADR/0022-seal.md), [ADR 0032](ADR/0032-chain-of-generations.md)):
+Every start is a takeover, whether another server ran before or not ([ADR 0002](ADR/0002-sqlite-fencing-and-compaction.md), [ADR 0022](ADR/0022-seal.md), [ADR 0032](ADR/0032-chain-of-generations.md)):
 
+0. **Look**, unless `--takeover` is given or a standby was told to take over: when the writer that the head names shows that it is alive, the start fails ([ADR 0044](ADR/0044-leave-a-live-server-alone.md)). See below.
 1. **Claim.** Replace the head with the next generation, by a conditional write on the head that was read. The head still points to the replica as it was.
 2. **Seal.** List the replica directory the head points to, and create the file of its next transaction, empty, with `If-None-Match`. If the writer created that file meanwhile, list again. Then list once more: the last transaction that can be read is where this directory ends.
 3. **Restore.** Read the database from the chain and the sealed directory, up to that transaction. A standby applies only what it has not got. The writer that was sealed may still compact its directory and remove files that were listed: when one is gone, list again, which must end at the same transaction, and begin again ([ADR 0040](ADR/0040-restore-lists-again.md)).
@@ -183,6 +185,16 @@ Every start is a takeover, whether another server runs or not ([ADR 0002](ADR/00
 - A write of the head whose outcome is unknown is settled by reading the head: it names its writer by a random ID ([ADR 0019](ADR/0019-head-writes.md)).
 - The S3 client does not send a conditional write a second time when its outcome is unknown, because the second attempt would be refused for the writer's own first one ([ADR 0009](ADR/0009-s3-transport-faults.md)). The caller decides: a file of the replica that is refused is compared with what is there.
 - A writer also reads the head every 10 seconds, so that a replaced writer that commits nothing stops serving reads.
+
+### A server that is alive is left alone
+
+A takeover is safe whoever does it, so the command that starts a server would stop another one that was started by mistake for the same file system. A start therefore looks first:
+
+- A writer rewrites an object of its generation every 5 seconds, from its claim on, with a counter. It deletes the object when it stops.
+- A start reads that object, waits, and reads it again. If the counter has changed, the writer is alive, and the start fails and names its host and its process. Nobody compares clocks.
+- It waits 15 seconds, three of the writer's intervals. A writer that stopped left no object and is not waited for; one that was killed, or that cannot write to the bucket, costs the next start those 15 seconds.
+- `--takeover` does not look. Neither does a standby that is told to take over.
+- This keeps a mistake from doing harm and promises nothing: two processes that start together both find nobody and both claim, and one is fenced.
 
 A server that finds itself fenced exits. It has no other state than serving or gone.
 
@@ -526,6 +538,7 @@ Every setting is a flag with an environment variable. There is no configuration 
 | --- | --- | --- |
 | `--bucket`, `--fs-id` | required | The bucket, and the key prefix of the file system in it |
 | `--endpoint`, `--path-style` | | An S3-compatible server |
+| `--takeover` | off | Take the file system over although its server is alive |
 | `--lease-time` | 90 s | The lease of clients, and the length of the grace period |
 | `--async` | `none` | Which changes are acknowledged before they are in S3 |
 | `--flush-interval` | 5 s | How long unstable writes may stay in memory |
@@ -547,7 +560,7 @@ The inline threshold decides the size of the metadata database, and with it the 
 | `init` | Creates an empty file system: its identity and its root directory |
 | `serve` | Serves the file system over NFS, or mounts it through FUSE. Takes it over from a server that serves it |
 | `fsck` | Checks the consistency of the file system and changes nothing. It reads a snapshot of the metadata without becoming the writer, so a running server is not disturbed. `--verify-data` also downloads every segment and verifies its checksums ([ADR 0010](ADR/0010-fsck.md)) |
-| `gc` | Runs the garbage collection until nothing is left to do, without serving and without the grace time. It takes the file system over, so a running server stops |
+| `gc` | Runs the garbage collection until nothing is left to do, without serving and without the grace time. It needs the file system for itself: it fails while a server is alive, and with `--takeover` that server stops |
 
 `fsck` reports as problems the states that cannot arise. What a crash may leave behind (files removed while open, bytes of a segment that nothing accounts for, objects that the metadata does not know) is counted and left to the garbage collection. There is no repair.
 

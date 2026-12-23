@@ -72,7 +72,7 @@ func TestServeFuseMount(t *testing.T) {
 	s3 := s3test.Start(t)
 	logger := slog.New(slog.DiscardHandler)
 	newCLI := func() CLI {
-		return CLI{Bucket: s3.Bucket, FSID: "fuse", Region: s3.Region, Endpoint: s3.Endpoint, PathStyle: true, Dir: t.TempDir()}
+		return CLI{Bucket: s3.Bucket, FSID: "fuse", Region: s3.Region, Endpoint: s3.Endpoint, PathStyle: true, Dir: t.TempDir(), aliveInterval: 100 * time.Millisecond}
 	}
 	cli := newCLI()
 	cli.Init.RootMode = "1777"
@@ -108,7 +108,9 @@ func TestServeFuseMount(t *testing.T) {
 	}
 	ctx3, stop3 := context.WithCancel(t.Context())
 	defer stop3()
-	dir3, wait3 := startFuse(t, ctx3, newCLI())
+	third := newCLI()
+	third.Takeover = true
+	dir3, wait3 := startFuse(t, ctx3, third)
 	if err := wait2(); !errors.Is(err, metastore.ErrFenced) {
 		t.Errorf("the second server ended with %v, want it to be fenced", err)
 	}
