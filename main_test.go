@@ -95,7 +95,7 @@ func TestInitAndServe(t *testing.T) {
 	s3 := s3test.Start(t)
 	logger := slog.New(slog.DiscardHandler)
 	newCLI := func() CLI {
-		return CLI{Bucket: s3.Bucket, FSID: "fs1", Region: s3.Region, Endpoint: s3.Endpoint, PathStyle: true, Dir: t.TempDir(), aliveInterval: 100 * time.Millisecond}
+		return CLI{Bucket: s3.Bucket, FSID: "fs1", Region: s3.Region, Endpoint: s3.Endpoint, PathStyle: true, Dir: t.TempDir()}
 	}
 
 	// Serving needs a file system, and a file system is created once.
@@ -129,8 +129,6 @@ func TestInitAndServe(t *testing.T) {
 	// A command that needs the file system for itself leaves it to the
 	// server that is alive.
 	refused := newCLI()
-	// The wait ends when the server shows that it is alive.
-	refused.guardWait = time.Minute
 	refused.Init.RootMode = "1777"
 	for name, run := range map[string]func(context.Context, *slog.Logger) error{
 		"serve": refused.serve, "gc": refused.gc, "init": refused.init,

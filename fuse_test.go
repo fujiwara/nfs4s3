@@ -72,7 +72,7 @@ func TestServeFuseMount(t *testing.T) {
 	s3 := s3test.Start(t)
 	logger := slog.New(slog.DiscardHandler)
 	newCLI := func() CLI {
-		return CLI{Bucket: s3.Bucket, FSID: "fuse", Region: s3.Region, Endpoint: s3.Endpoint, PathStyle: true, Dir: t.TempDir(), aliveInterval: 100 * time.Millisecond}
+		return CLI{Bucket: s3.Bucket, FSID: "fuse", Region: s3.Region, Endpoint: s3.Endpoint, PathStyle: true, Dir: t.TempDir()}
 	}
 	cli := newCLI()
 	cli.Init.RootMode = "1777"

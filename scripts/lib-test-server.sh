@@ -136,9 +136,7 @@ run_nfs() {
         >>"$work/server.log" 2>&1 &
     nfs_pid=$!
     echo "$nfs_pid" >"$work/nfs.pid"
-    # A start after a kill first waits for the server that was killed to
-    # show that it is alive, which is 15 seconds.
-    for _ in $(seq 600); do
+    for _ in $(seq 300); do
         if python3 -c 'import socket, sys; socket.create_connection(("127.0.0.1", int(sys.argv[1])), 1)' "$nfs_port" 2>/dev/null; then
             return 0
         fi

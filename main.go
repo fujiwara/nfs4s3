@@ -2,7 +2,6 @@
 package nfs4s3
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -28,16 +27,8 @@ import (
 	"github.com/fujiwara/nfs4s3/internal/vfs"
 )
 
-// aliveInterval is how often a server says in S3 that it is alive. A start
-// waits three of them for a server that was killed.
-const aliveInterval = 5 * time.Second
-
 // CLI is the command line of nfs4s3.
 type CLI struct {
-	// aliveInterval replaces the constant in tests, and guardWait how
-	// long a start waits for a server to show that it is alive.
-	aliveInterval, guardWait time.Duration
-
 	Bucket           string `help:"S3 bucket that holds the file system." env:"NFS4S3_BUCKET"`
 	FSID             string `name:"fs-id" help:"ID of the file system, which is its key prefix in the bucket." env:"NFS4S3_FS_ID"`
 	Region           string `help:"AWS region of the bucket. Default: from the AWS configuration." env:"NFS4S3_REGION"`
@@ -45,7 +36,7 @@ type CLI struct {
 	PathStyle        bool   `help:"Use path-style addressing, which most S3 compatible servers need." env:"NFS4S3_PATH_STYLE"`
 	S3MaxConnections int    `name:"s3-max-connections" help:"How many connections to S3 there may be at a time. Requests that find them all in use wait. 0 is the default of the AWS SDK, which is 2048." default:"128" env:"NFS4S3_S3_MAX_CONNECTIONS"`
 	Dir              string `help:"Local directory for the working copy of the metadata. Its content is replaced at every start. Default: a directory per file system in the user's cache directory." env:"NFS4S3_DIR" type:"path"`
-	Takeover         bool   `help:"Take the file system over although its server is alive, which stops that server. Without it, a command that needs the file system for itself fails when it finds the server alive; one that stopped or was killed is always replaced." env:"NFS4S3_TAKEOVER"`
+	Takeover         bool   `help:"Take the file system over although its server has not stopped, which stops it if it still runs. Without it, a command that needs the file system for itself fails when the server before it left without stopping, unless that was on this host and its process is gone." env:"NFS4S3_TAKEOVER"`
 	LogLevel         string `help:"Log level." default:"info" enum:"debug,info,warn,error" env:"NFS4S3_LOG_LEVEL"`
 	LogFormat        string `help:"Log format. Logs go to the standard error output." default:"json" enum:"json,text" env:"NFS4S3_LOG_FORMAT"`
 
@@ -208,7 +199,7 @@ func (cli *CLI) run(ctx context.Context, command string) error {
 // store.
 func openError(err error) error {
 	if inUse := (*sqlitestore.InUseError)(nil); errors.As(err, &inUse) {
-		return fmt.Errorf("the file system is served by process %d on %s since %s: stop that server, or take the file system over with --takeover",
+		return fmt.Errorf("the file system is served by process %d on %s since %s: stop that server, or, if it does not run any more, start with --takeover",
 			inUse.PID, inUse.Host, inUse.Started.Local().Format(time.RFC3339))
 	}
 	return fmt.Errorf("open the metadata store: %w", err)
@@ -272,9 +263,8 @@ func (cli *CLI) storeOptions(ctx context.Context, logger *slog.Logger, onFenced 
 		OnCommit:    onCommit,
 		Logger:      logger,
 
-		AliveInterval: cmp.Or(cli.aliveInterval, aliveInterval),
-		Guard:         !cli.Takeover,
-		GuardWait:     cli.guardWait,
+		Note:  true,
+		Guard: !cli.Takeover,
 
 		GroupCommitWindow: cli.Serve.GroupCommitWindow,
 		Pipeline:          cli.Serve.CommitPipeline,
