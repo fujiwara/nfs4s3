@@ -253,11 +253,33 @@ func (e *testEnv) checkInvariants() {
 	e.checkStore(true)
 }
 
+// checkBuffered checks that the bytes counted as buffered are those that the
+// buffers of the files hold. The file system must be at rest.
+func (e *testEnv) checkBuffered() {
+	e.t.Helper()
+	e.fs.bufMu.Lock()
+	defer e.fs.bufMu.Unlock()
+	var total int64
+	for ino, b := range e.fs.bufs {
+		b.mu.Lock()
+		dirty, flushing := chunksBytes(b.dirty), chunksBytes(b.flushing)
+		if b.dirtyBytes != dirty || b.flushingBytes != flushing {
+			e.t.Errorf("inode %d: counted %d and %d buffered bytes, it holds %d and %d", ino, b.dirtyBytes, b.flushingBytes, dirty, flushing)
+		}
+		total += dirty + flushing
+		b.mu.Unlock()
+	}
+	if got := e.fs.buffered.Load(); got != total {
+		e.t.Errorf("%d bytes counted as buffered, the files hold %d", got, total)
+	}
+}
+
 // checkStore runs the consistency check of the file system, which must be
 // at rest. With strict, every byte of every segment must be accounted for,
 // as it is when no flush was cut short.
 func (e *testEnv) checkStore(strict bool) *CheckReport {
 	e.t.Helper()
+	e.checkBuffered()
 	report, err := Check(e.t.Context(), e.meta, e.objs, CheckOptions{FSID: e.opts.FSID, VerifyData: true})
 	if err != nil {
 		e.t.Fatalf("check: %v", err)
