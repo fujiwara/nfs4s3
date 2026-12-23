@@ -172,6 +172,7 @@ type Store struct {
 	lsstore *litestream.Store
 	wdb     *sql.DB // the single write connection
 	rdb     *sql.DB // read connections
+	rq      *prepared
 
 	// mu is held shared by every operation and exclusively by Close, so
 	// that Close waits for the commits in progress.
@@ -463,6 +464,7 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 	if s.rdb, err = openSQL(dbPath, true); err != nil {
 		return nil, err
 	}
+	s.rq = &prepared{db: s.rdb}
 	if err := s.replicate(ctx); err != nil {
 		return nil, err
 	}
@@ -748,6 +750,12 @@ func openSQL(dbPath string, readOnly bool) (*sql.DB, error) {
 	if err != nil {
 		return nil, fmt.Errorf("sqlitestore: open %s: %w", dbPath, err)
 	}
+	if readOnly {
+		// database/sql keeps two idle connections by default and closes
+		// the others: with more readers at a time than that, every read
+		// opens a connection.
+		db.SetMaxIdleConns(64)
+	}
 	return db, nil
 }
 
@@ -880,11 +888,54 @@ func (s *Store) Get(ctx context.Context, key []byte) ([]byte, error) {
 		return nil, err
 	}
 	defer s.mu.RUnlock()
-	return get(ctx, s.rdb, key)
+	return get(context.WithoutCancel(ctx), s.rq, key)
 }
 
 type queryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+type rowsQueryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// prepared runs the queries of a database as prepared statements, each
+// prepared once: a read is a query or two, and parsing them took more time
+// than running them.
+type prepared struct {
+	db    *sql.DB
+	stmts sync.Map // query -> *sql.Stmt
+}
+
+func (p *prepared) stmt(ctx context.Context, query string) (*sql.Stmt, error) {
+	if st, ok := p.stmts.Load(query); ok {
+		return st.(*sql.Stmt), nil
+	}
+	st, err := p.db.PrepareContext(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	if old, loaded := p.stmts.LoadOrStore(query, st); loaded {
+		st.Close()
+		return old.(*sql.Stmt), nil
+	}
+	return st, nil
+}
+
+func (p *prepared) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	st, err := p.stmt(ctx, query)
+	if err != nil {
+		return p.db.QueryRowContext(ctx, query, args...)
+	}
+	return st.QueryRowContext(ctx, args...)
+}
+
+func (p *prepared) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	st, err := p.stmt(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	return st.QueryContext(ctx, args...)
 }
 
 func get(ctx context.Context, q queryer, key []byte) ([]byte, error) {
@@ -937,10 +988,10 @@ func (s *Store) Scan(ctx context.Context, prefix, start []byte, limit int) ([]me
 		return nil, err
 	}
 	defer s.mu.RUnlock()
-	return scan(ctx, s.rdb, prefix, start, limit)
+	return scan(context.WithoutCancel(ctx), s.rq, prefix, start, limit)
 }
 
-func scan(ctx context.Context, db *sql.DB, prefix, start []byte, limit int) ([]metastore.KV, error) {
+func scan(ctx context.Context, db rowsQueryer, prefix, start []byte, limit int) ([]metastore.KV, error) {
 	lo := prefix
 	if bytes.Compare(start, prefix) > 0 {
 		lo = start
