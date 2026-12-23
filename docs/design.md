@@ -118,6 +118,7 @@ The store is SQLite, replicated by Litestream, which is embedded as a library. T
 
 - SQLite has one table of keys and values. All writes go through one loop, the commit loop.
 - A commit is applied to the local database first and uploaded then. A reader sees it when it is applied. The VFS keeps this from mattering: whoever makes a change holds the locks of the inodes it changes until the upload has arrived ([ADR 0003](ADR/0003-m1-vfs.md), [ADR 0007](ADR/0007-m5-data-path.md)).
+- Reads are answered from the local database, many at a time, each over a connection that stays open ([ADR 0041](ADR/0041-reads-of-the-metadata.md)). A read that has begun is not cancelled with its request: it looks up a key or a bounded range.
 - The local database is thrown away at every start and restored from S3, so SQLite does not `fsync` ([ADR 0030](ADR/0030-apply-during-uploads.md)).
 - The size of the database is what a start without a standby costs. See [sizing.md](sizing.md).
 
