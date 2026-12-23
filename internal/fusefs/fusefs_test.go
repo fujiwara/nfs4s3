@@ -3,6 +3,7 @@
 package fusefs
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -12,6 +13,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -360,13 +363,12 @@ func TestFencedMount(t *testing.T) {
 	}
 }
 
-// Unmounting while a file is open detaches the directory; the file can
-// still be read and closed.
+// Unmounting while a program has a file open detaches the directory; the
+// program can still read the file and close it.
 func TestCloseWithOpenFile(t *testing.T) {
 	e := mount(t)
 	must(t, os.WriteFile(e.path("f"), []byte("content"), 0o644))
-	f, err := os.Open(e.path("f"))
-	must(t, err)
+	h := startHolder(t, "open", e.path("f"))
 	closed := make(chan error, 1)
 	go func() { closed <- e.m.Close(time.Minute) }()
 	// The directory is detached before Close waits for the file.
@@ -380,18 +382,115 @@ func TestCloseWithOpenFile(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	got, err := io.ReadAll(f)
-	must(t, err)
-	if string(got) != "content" {
+	if got := h.finish(); got != "content" {
 		t.Errorf("read %q through the detached mount", got)
 	}
-	must(t, f.Close())
 	must(t, <-closed)
 	select {
 	case <-e.m.Done():
 	case <-time.After(time.Minute):
 		t.Error("the mount did not end after its last file was closed")
 	}
+}
+
+// holder is another process that has files of the mount open.
+//
+// The process of the test must not start a program while it has a file of
+// its own mount open: the child closes that file before it runs, the kernel
+// asks the file system about it, and the process that would answer is held
+// until the child runs. With a garbage collection at that moment it is held
+// for good.
+type holder struct {
+	t     *testing.T
+	cmd   *exec.Cmd
+	in    io.WriteCloser
+	out   *bufio.Reader
+	ready []string
+}
+
+// startHolder starts the process and waits until it has its files open.
+// It returns what the process said about them.
+func startHolder(t *testing.T, what, path string) *holder {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHolderProcess$")
+	cmd.Env = append(os.Environ(), "FUSEFS_HOLD="+what, "FUSEFS_HOLD_PATH="+path)
+	cmd.Stderr = os.Stderr
+	in, err := cmd.StdinPipe()
+	must(t, err)
+	out, err := cmd.StdoutPipe()
+	must(t, err)
+	must(t, cmd.Start())
+	h := &holder{t: t, cmd: cmd, in: in, out: bufio.NewReader(out)}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	h.ready = strings.Fields(h.line("READY"))
+	return h
+}
+
+// line returns the rest of the line of the process that begins with word.
+func (h *holder) line(word string) string {
+	h.t.Helper()
+	for {
+		l, err := h.out.ReadString('\n')
+		if err != nil {
+			h.t.Fatalf("the process with the open files: %v", err)
+		}
+		if rest, ok := strings.CutPrefix(strings.TrimSpace(l), word); ok {
+			return strings.TrimSpace(rest)
+		}
+	}
+}
+
+// finish has the process read its file, close it and end, and returns
+// what it read.
+func (h *holder) finish() string {
+	h.t.Helper()
+	_, err := io.WriteString(h.in, "go\n")
+	must(h.t, err)
+	got := h.line("CONTENT")
+	must(h.t, h.cmd.Wait())
+	return got
+}
+
+// TestHolderProcess is the process of a holder.
+func TestHolderProcess(t *testing.T) {
+	what, path := os.Getenv("FUSEFS_HOLD"), os.Getenv("FUSEFS_HOLD_PATH")
+	if what == "" {
+		t.Skip("run by startHolder")
+	}
+	var f *os.File
+	var err error
+	switch what {
+	case "open":
+		f, err = os.Open(path)
+		must(t, err)
+		fmt.Println("READY")
+	case "leftover":
+		// A file that is removed while open, and one without a name.
+		f, err = os.Create(filepath.Join(path, "removed"))
+		must(t, err)
+		_, err = f.Write(pattern(10_000, 1))
+		must(t, err)
+		must(t, f.Sync())
+		st, err := f.Stat()
+		must(t, err)
+		must(t, os.Remove(filepath.Join(path, "removed")))
+		fd, err := unix.Open(path, unix.O_TMPFILE|unix.O_RDWR, 0o600)
+		must(t, err)
+		var ust unix.Stat_t
+		must(t, unix.Fstat(fd, &ust))
+		fmt.Println("READY", st.Sys().(*syscall.Stat_t).Ino, ust.Ino)
+	}
+	// Until the test says to go on, or kills the process.
+	if _, err := bufio.NewReader(os.Stdin).ReadString('\n'); err != nil {
+		return
+	}
+	got, err := io.ReadAll(f)
+	must(t, err)
+	must(t, f.Close())
+	fmt.Println("CONTENT", string(got))
 }
 
 // A file made without a name can be written, and is given a name later or
@@ -456,25 +555,20 @@ func TestUnnamedFileIsGoneWhenClosed(t *testing.T) {
 // next mount.
 func TestMountClearsFilesWithoutName(t *testing.T) {
 	e := mount(t)
-	f, err := os.Create(e.path("removed"))
-	must(t, err)
-	defer f.Close()
-	_, err = f.Write(pattern(10_000, 1))
-	must(t, err)
-	must(t, f.Sync())
-	st, err := f.Stat()
-	must(t, err)
-	removed := st.Sys().(*syscall.Stat_t).Ino
-	must(t, os.Remove(e.path("removed")))
-	fd, err := unix.Open(e.dir, unix.O_TMPFILE|unix.O_RDWR, 0o600)
-	must(t, err)
-	defer unix.Close(fd)
-	var ust unix.Stat_t
-	must(t, unix.Fstat(fd, &ust))
+	h := startHolder(t, "leftover", e.dir)
+	var inos []uint64
+	for _, word := range h.ready {
+		ino, err := strconv.ParseUint(word, 10, 64)
+		must(t, err)
+		inos = append(inos, ino)
+	}
+	if len(inos) != 2 {
+		t.Fatalf("the process with the open files said %q", h.ready)
+	}
 
 	fs := e.takeover()
 	ctx := context.Background()
-	for _, ino := range []uint64{removed, ust.Ino} {
+	for _, ino := range inos {
 		if _, err := fs.GetAttr(ctx, ino); err != nil {
 			t.Fatalf("inode %d before the next mount: %v", ino, err)
 		}
@@ -482,7 +576,7 @@ func TestMountClearsFilesWithoutName(t *testing.T) {
 	m, err := New(fs, t.TempDir(), Options{Timeout: time.Second})
 	must(t, err)
 	defer m.Close(time.Minute)
-	for _, ino := range []uint64{removed, ust.Ino} {
+	for _, ino := range inos {
 		if _, err := fs.GetAttr(ctx, ino); !errors.Is(err, vfs.ErrStale) {
 			t.Errorf("inode %d after the next mount: %v, want it gone", ino, err)
 		}
