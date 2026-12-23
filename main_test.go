@@ -126,11 +126,28 @@ func TestInitAndServe(t *testing.T) {
 		t.Fatalf("NULL: %v", err)
 	}
 
-	// A second server on the same file system takes it over, and the
-	// first one stops when it notices.
+	// A command that needs the file system for itself leaves it to the
+	// server that is alive.
+	refused := newCLI()
+	refused.Init.RootMode = "1777"
+	for name, run := range map[string]func(context.Context, *slog.Logger) error{
+		"serve": refused.serve, "gc": refused.gc, "init": refused.init,
+	} {
+		if err := run(t.Context(), logger); err == nil || !strings.Contains(err.Error(), "is served by process") {
+			t.Errorf("%s while a server is alive: %v", name, err)
+		}
+	}
+	if _, err := c.Call(0, nil); err != nil {
+		t.Fatalf("NULL after the commands that were refused: %v", err)
+	}
+
+	// With --takeover a second server on the same file system takes it
+	// over, and the first one stops when it notices.
 	ctx2, stop2 := context.WithCancel(t.Context())
 	defer stop2()
-	addr2, wait2 := startServe(t, ctx2, newCLI())
+	second := newCLI()
+	second.Takeover = true
+	addr2, wait2 := startServe(t, ctx2, second)
 	if err := wait1(); !errors.Is(err, metastore.ErrFenced) {
 		t.Errorf("the first server ended with %v, want it to be fenced", err)
 	}

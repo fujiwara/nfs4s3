@@ -48,6 +48,8 @@ The violations that TLC finds for `Replay.fails.cfg`:
 
 Processes start one after another, or at the same time, and each becomes the writer of the metadata store: it claims the head with a conditional write, restores the database from the directory the head points to, replicates it into a directory of its own generation and points the head there. A writer commits by uploading into its directory. Either it looks at the head then, or the upload is a numbered file that is created only if it does not exist, and the process that takes over has created the next such file itself, empty, before it restored (the seal, [ADR 0022](../docs/ADR/0022-seal.md)). A writer removes the directories of earlier generations. A write of the head can fail without telling whether it was carried out; the process reads the head to find out. Processes stop at any step.
 
+A start that first looks whether the writer has stopped, and then does not claim ([ADR 0044](../docs/ADR/0044-leave-a-live-server-alone.md)), is not in the model: it takes claims away and adds no step.
+
 The properties:
 
 - `AckedDurable`: what was acknowledged is in the directory that the head points to, so the next writer finds it.

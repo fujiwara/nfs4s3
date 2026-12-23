@@ -59,6 +59,22 @@ type Options struct {
 	// negative value disables the check.
 	FenceCheckInterval time.Duration
 
+	// Note makes the store leave a note in the object store that says
+	// where its process runs, for the processes that open with Guard,
+	// and take it back when it is closed.
+	Note bool
+
+	// Node names where this process runs, in its note and for Guard.
+	// A note of the same node is of a process that this one can see.
+	// Empty means the name of the host.
+	Node string
+
+	// Guard makes Open fail with an InUseError when the writer of the
+	// store has left its note and is not known to have ended, instead
+	// of taking the store away from it. A follower that is promoted does
+	// not look.
+	Guard bool
+
 	// GroupCommitWindow is how long the store waits for more batches
 	// after the first one of a group has arrived. All batches of a group
 	// share one upload. Zero does not wait: a group is then what arrived
@@ -161,7 +177,10 @@ type Store struct {
 	logger      *slog.Logger
 	objectStore objstore.Store
 	headKey     string
-	headETag    string // of the head this writer published
+	// ownerKey is where the note of this writer is, if it left one.
+	ownerKey string
+	writer   string
+	headETag string // of the head this writer published
 	// headMu is held while the head is written or looked at.
 	headMu sync.Mutex
 	// lsOpen is whether Litestream was opened, and is to be closed.
@@ -289,9 +308,30 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 	if s.retry <= 0 {
 		s.retry = defaultRetryInterval
 	}
+	if opts.Guard && follower == nil {
+		if err := inUse(ctx, s.objectStore, opts.Prefix, opts.Node); err != nil {
+			return nil, err
+		}
+	}
 	h, etag, err := claimHead(ctx, s.objectStore, s.headKey)
 	if err != nil {
 		return nil, err
+	}
+	if opts.Note {
+		// From the claim on: restoring can take long, and the head
+		// names this process already.
+		s.ownerKey = ownerKey(opts.Prefix, h.Generation)
+		s.writer = h.Writer
+		writers.Store(s.writer, struct{}{})
+		if err := writeOwner(ctx, s.objectStore, s.ownerKey, thisOwner(h.Writer, opts.Node)); err != nil {
+			writers.Delete(s.writer)
+			return nil, fmt.Errorf("sqlitestore: leave the note of the writer: %w", err)
+		}
+		defer func() {
+			if err != nil {
+				s.removeOwner(context.WithoutCancel(ctx))
+			}
+		}()
 	}
 	s.root = generationRoot(opts.Prefix, h.Generation)
 	opts.Logger.Info("claimed the metadata store", "generation", h.Generation, "data", h.Data, "chain", len(h.Chain))
@@ -490,6 +530,9 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 		// failure only leaves them for the next writer to remove.
 		if err := removeOtherGenerations(bg, s.objectStore, opts.Prefix, h.Generation); err != nil && bg.Err() == nil {
 			s.logger.Warn("failed to remove old replica generations", "error", err)
+		}
+		if err := removeOtherOwners(bg, s.objectStore, opts.Prefix, h.Generation); err != nil && bg.Err() == nil {
+			s.logger.Warn("failed to remove the notes of earlier writers", "error", err)
 		}
 	})
 	if opts.FenceCheckInterval > 0 {
@@ -1414,7 +1457,23 @@ func (s *Store) Close(ctx context.Context) error {
 	s.closed = true
 	close(s.requests)
 	<-s.done
-	return s.closeDBs()
+	err := s.closeDBs()
+	s.removeOwner(ctx)
+	return err
+}
+
+// removeOwner takes the note of this writer back, so that the next start
+// finds nobody.
+func (s *Store) removeOwner(ctx context.Context) {
+	if s.ownerKey == "" {
+		return
+	}
+	// Whether the note can be deleted or not, it is of no store now.
+	writers.Delete(s.writer)
+	if err := s.objectStore.Delete(ctx, s.ownerKey); err != nil && !errors.Is(err, objstore.ErrNotFound) {
+		s.logger.Warn("failed to take the note of the writer back", "error", err)
+	}
+	s.ownerKey = ""
 }
 
 func (s *Store) closeDBs() error {

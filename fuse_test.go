@@ -108,7 +108,9 @@ func TestServeFuseMount(t *testing.T) {
 	}
 	ctx3, stop3 := context.WithCancel(t.Context())
 	defer stop3()
-	dir3, wait3 := startFuse(t, ctx3, newCLI())
+	third := newCLI()
+	third.Takeover = true
+	dir3, wait3 := startFuse(t, ctx3, third)
 	if err := wait2(); !errors.Is(err, metastore.ErrFenced) {
 		t.Errorf("the second server ended with %v, want it to be fenced", err)
 	}
