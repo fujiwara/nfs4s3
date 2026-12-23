@@ -6,7 +6,7 @@ What is measured and why is in [docs/bench-plan.md](../docs/bench-plan.md). This
 |---|---|
 | `terraform/` | the VPC, the two instances, the bucket and EFS |
 | `run.sh` | drives a run from the local machine, through Systems Manager |
-| `profiles/` | the sizes and the targets of a run: `smoke.env`, `full.env`, `sync.env`, `variations.env`, `small.env`, `tree.env`, `writes.env` |
+| `profiles/` | the sizes and the targets of a run: `smoke.env`, `full.env`, `sync.env`, `variations.env`, `small.env`, `tree.env`, `writes.env`, `v42.env` |
 | `fio/` | the fio job files; the sizes come from the profile |
 | `remote/` | what runs on the instances: `targets.sh` says what each target is |
 | `summarize.py` | turns the results into tables |
@@ -25,6 +25,7 @@ $ bench/run.sh small                # small files read after a restart: the merg
 $ bench/run.sh writes               # the random writes of full and the start after them, with two inline thresholds;
                                     # then the server is killed and started, and a standby takes over (TAKEOVER=3)
 $ bench/run.sh tree                 # the Linux tree unpacked and read, with little else
+$ bench/run.sh v42                  # NFSv4.2: a copy and a clone made by the server, a hole, on a file of 4 GiB
 $ terraform -chdir=bench/terraform destroy
 ```
 
@@ -34,9 +35,35 @@ The instances cost by the hour, so the first run is `smoke`: every target and ev
 
 `TARGETS="nfs4s3 zerofs-nfs" bench/run.sh smoke` runs only those targets, for example the ones that failed. To make a run longer, copy a profile and change it: `RUNTIME`, `SEQ_MB`, `SMALL_FILES` and `REPEAT` are what the time depends on, and `TARGETS` is the list of targets. `DRY_RUN=1 bench/run.sh smoke` prints what would run where, without AWS.
 
-The instances shut themselves down 12 hours after their first boot (`max_hours`), so that a run that was forgotten stops costing. After that, `terraform destroy` and `apply` again: the local disk of the server does not come back. Or start them and do by hand what the first boot did: format the local disk of the server and mount it at `/data`, `mkdir /data/metrics` for the collector and restart it, and `shutdown -h +720` on both.
+The instances shut themselves down 12 hours after their first boot (`max_hours`), so that a run that was forgotten stops costing. After that, `terraform destroy` and `apply` again: the local disk of the server does not come back. Or start them and do by hand what the first boot did: format the local disk of the server and mount it at `/data`, mount its gp3 volume at `/export/gp3`, `mkdir /data/metrics` for the collector and restart it, and `shutdown -h +720` on both.
 
 `run.sh` creates nothing in AWS but objects in the bucket of the run, which expire after a day.
+
+### Credentials that end during a run
+
+A run takes hours, and an SSO session may end before it. `run.sh` says at its start when the session of this machine ends. When the credentials stop working it says so and waits; after `aws sso login` in another terminal it goes on. What runs on the instances does not need the credentials of the caller, and uploads its results with the role of the instance. The results of every target are fetched as soon as the target is done, so a run that is stopped has what it did in `results/`; the targets that are left run with `TARGETS="..." bench/run.sh PROFILE`, as a run of their own. `terraform destroy` needs credentials that work.
+
+### Two days
+
+Everything together does not fit into a session of eight hours. `nfs4s3` and what it is compared with first, the other file systems on another day:
+
+```console
+$ TARGETS="knfsd-gp3 nfs4s3 nfs4s3-async-all nfs4s3-async-all-memlimit" bench/run.sh smoke
+$ TARGETS="nfs4s3 knfsd-gp3 knfsd-gp3-async nfs4s3-flush2 nfs4s3-flush10 nfs4s3-pipeline8 nfs4s3-async-namespace" bench/run.sh sync
+$ TARGETS="knfsd-gp3 nfs4s3-async-all nfs4s3-async-all-memlimit" bench/run.sh full
+$ bench/run.sh writes
+$ bench/run.sh small
+$ bench/run.sh v42
+```
+
+and then
+
+```console
+$ TARGETS="zerofs-nfs zerofs-nfs-sync zerofs-9p efs mountpoint mountpoint-cache" bench/run.sh smoke
+$ TARGETS="zerofs-nfs-sync" bench/run.sh sync
+$ TARGETS="zerofs-nfs zerofs-9p efs mountpoint mountpoint-cache" bench/run.sh full
+$ bench/run.sh variations
+```
 
 ## A takeover with a client
 
@@ -50,7 +77,7 @@ The server is killed at a time that both instances are told in advance, and star
 
 For each target, one after the other:
 
-1. The server starts the program of the target on a new file system (`nfs4s3`, ZeroFS; nothing for EFS, Mountpoint and the local volume).
+1. The server starts the program of the target on a new file system (`nfs4s3`, ZeroFS, the NFS server of the kernel on its emptied volume; nothing for EFS, Mountpoint and the local volume).
 2. The client mounts it and runs what writes: sequential writes, random writes with and without `fsync`, small files, a source tree.
 3. The server is stopped and started with empty local directories, and the time of the start is noted.
    - With `TAKEOVER=N` in the profile, `nfs4s3` is then killed and started again N times, and N times a standby is started, given time to follow, and told to take over from the server, which is killed. The times until the port answers are noted; nothing is mounted meanwhile.
@@ -60,6 +87,10 @@ For each target, one after the other:
 5. The server is stopped; `nfs4s3 fsck --verify-data` checks what is in the bucket.
 
 A profile with `KEEP_URL` unpacks that tree at the end of the writes, waits `KEEP_SETTLE` seconds for what the server does in the background, and reads all its files in a phase of its own, `read-kept`, after a start with nothing kept.
+
+A profile with `V42` has a phase `v42` for targets that are mounted with NFSv4.2 (`nfs4s3-v42`): the file of the sequential write is copied with `copy_file_range` and cloned with `cp --reflink`, both are compared with it, and a hole is punched and looked for.
+
+The memory of `nfs4s3` (its RSS) is noted every two seconds, and the summary has the most it had during each job. `nfs4s3-async-all-memlimit` runs with `GOMEMLIMIT` at twice `--buffer-limit` plus `--cache-memory` plus 256 MiB, beside `nfs4s3-async-all` without one.
 
 Mountpoint runs only what creates and reads whole files. On EFS the jobs are bounded by size and run once, because it charges by the byte.
 
@@ -76,7 +107,8 @@ The targets do not promise the same, and the summary starts with a table of what
 | in S3, which keeps it in several zones | `nfs4s3`, `zerofs-nfs-sync` (ZeroFS with `sync_writes`) |
 | in EFS, in several zones | `efs` |
 | not yet in S3 | `nfs4s3-async-all`, `zerofs-nfs`, `zerofs-9p` |
-| on an EBS volume, in one zone | `gp3`, which is there as the upper bound |
+| on an EBS volume, in one zone | `knfsd-gp3`: the NFS server of Linux on a gp3 volume, exported `sync`. What the others are compared with |
+| not yet on the volume | `knfsd-gp3-async`, the same exported `async` |
 | in S3 once the file is closed | `mountpoint`, `mountpoint-cache` |
 
 Where every change waits for S3, the time is the round trips to S3, and a longer run says nothing new: in `smoke`, ZeroFS with `sync_writes` took 0.8 s per small file and wrote 8 MiB/s. So `nfs4s3` and `zerofs-nfs-sync` are not in `full` but in a profile of their own, `sync`, at the sizes of `smoke` with jobs of 30 seconds, and without the source tree. The settings of `nfs4s3` that change how writes wait (`--flush-interval`, `--commit-pipeline`, `--async namespace`) are targets of `sync` too, each with one setting changed from the default. `full` has the targets that do not wait for S3, and its large tree is there to see that they get through it. `variations` has what is worth the sizes of `full`, `nconnect=4` and `--read-ahead 0`, beside `nfs4s3` by default; they wait for S3 too, so they leave out the tree and create 1,000 small files.

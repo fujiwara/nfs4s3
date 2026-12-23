@@ -74,13 +74,14 @@ The same client runs the workloads 1 to 7 against four other targets (Mountpoint
 
 | Target | Set up as | Mounted with |
 |---|---|---|
-| gp3 volume of the client | ext4, 3,000 IOPS and 125 MiB/s as it comes | local; the upper bound of what the client can do |
+| NFS server of Linux on a gp3 volume | a volume of the server machine, ext4, 3,000 IOPS and 125 MiB/s as it comes, exported by the NFS server of the kernel with `sync` (and once with `async`); what one would run without `nfs4s3` | as `nfs4s3`: `vers=4.1,hard,rsize=1048576,wsize=1048576` |
 | [ZeroFS](https://github.com/Barre/ZeroFS) | the newest release, on the server machine in place of `nfs4s3`, the same bucket under its own prefix, its cache on the local NVMe | its NFS server (NFSv3) and its own 9P client (`zerofs mount`), which its documentation recommends |
 | Amazon EFS | Regional, General Purpose, Elastic throughput, a mount target in the client's subnet | `vers=4.1,hard,rsize=1048576,wsize=1048576,noresvport` |
 | [Mountpoint for Amazon S3](https://github.com/awslabs/mountpoint-s3) | the newest release, on the client itself (it is a FUSE file system, there is no server), the same bucket under its own prefix | `mount-s3 --prefix mountpoint/ --allow-delete`, once without a cache and once with `--cache` on the gp3 volume |
 
 So that the numbers can be compared:
 
+- The first runs had a gp3 volume on the client itself in this place. A local disk against file systems behind a network says little about either, so it is the same volume behind an NFS server now; the target `gp3` is still there.
 - ZeroFS and `nfs4s3` get the same limits for the cache in memory and on disk, and the settings of both are published with the results, with the version of ZeroFS.
 - ZeroFS compresses and encrypts what it stores and `nfs4s3` does neither, so fio writes data that does not compress (`refill_buffers`). Encryption stays on in ZeroFS.
 - The requests to S3 of both are counted by S3 (request metrics in CloudWatch, one filter per prefix), so that both are counted the same way. That also checks the counter of `nfs4s3`.
@@ -164,7 +165,7 @@ On-demand prices for ap-northeast-1 from the AWS price lists (`pricing.us-east-1
 |---|---|---|---|
 | Server `m7gd.xlarge` | $0.2759 per hour | 8 hours | $2.21 |
 | Client `c7g.xlarge` | $0.1819 per hour | 8 hours | $1.46 |
-| gp3 volumes | $0.096 per GB-month | 90 GB for 8 hours | $0.09 |
+| gp3 volumes | $0.096 per GB-month | 140 GB for 8 hours | $0.15 |
 | Public IPv4 addresses | $0.005 per hour each | 2 for 8 hours | $0.08 |
 | S3, PUT and LIST requests by `nfs4s3` | $0.0047 per 1,000 | about 100,000 | $0.47 |
 | S3, GET and other requests by `nfs4s3` | $0.00037 per 1,000 | about 300,000 | $0.11 |

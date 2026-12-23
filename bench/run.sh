@@ -8,6 +8,7 @@
 #   bench/run.sh small       small files that are read after a restart
 #   bench/run.sh tree        a large tree, written while the collection runs
 #   bench/run.sh writes      the random writes of full and the start after them
+#   bench/run.sh v42         what NFSv4.2 adds: copies, clones and holes
 #
 # It needs the aws CLI with credentials for the account (AWS_PROFILE), jq, go
 # and the state of Terraform. The instances are reached through Systems
@@ -18,6 +19,12 @@
 #   DRY_RUN=1                     print what would run on which instance
 #
 # A target that fails is reported at the end, and the others still run.
+#
+# A run takes hours and the credentials of a session may not last as long.
+# When they stop working the run waits and says so; it goes on when they
+# work again (aws sso login, in another terminal). What runs on the
+# instances does not need them. The results of every target that is done
+# are fetched at once.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 profile=${1:-}
@@ -44,6 +51,19 @@ if [ -z "$efs_dns" ] && [[ " $targets " == *" efs "* ]]; then
     targets=$(echo " $targets " | sed 's/ efs / /')
 fi
 
+# authed waits until the credentials work, and says once that it waits.
+authed() {
+    local told=
+    until aws sts get-caller-identity --region "$region" >/dev/null 2>&1; do
+        if [ -z "$told" ]; then
+            echo "    $(date +%H:%M:%S) the credentials do not work. If the session has ended, log in again (aws sso login); the run goes on then." >&2
+            told=yes
+        fi
+        sleep 15
+    done
+    test -z "$told" || echo "    $(date +%H:%M:%S) the credentials work again" >&2
+}
+
 # remote INSTANCE SECONDS COMMAND runs a command as root on an instance and
 # waits for it. The end of what it printed is shown.
 remote() {
@@ -52,26 +72,68 @@ remote() {
         echo "  [$instance] $3"
         return 0
     fi
-    local id status
-    id=$(aws ssm send-command --region "$region" --instance-ids "$instance" \
-        --document-name AWS-RunShellScript --comment "nfs4s3 bench $run_id" \
-        --parameters "$(jq -n --arg c "$command" --arg t "$seconds" '{commands: [$c], executionTimeout: [$t]}')" \
-        --query Command.CommandId --output text)
+    local id='' status tries=0
+    # A command that was not sent has no id to ask for: without one the
+    # wait below would never end.
+    until [ -n "$id" ] && [ "$id" != None ]; do
+        authed
+        id=$(aws ssm send-command --region "$region" --instance-ids "$instance" \
+            --document-name AWS-RunShellScript --comment "nfs4s3 bench $run_id" \
+            --parameters "$(jq -n --arg c "$command" --arg t "$seconds" '{commands: [$c], executionTimeout: [$t]}')" \
+            --query Command.CommandId --output text) || id=''
+        tries=$((tries + 1))
+        if [ -z "$id" ] && [ $tries -ge 5 ]; then
+            echo "    the command could not be sent to $instance" >&2
+            return 1
+        fi
+        test -n "$id" || sleep 5
+    done
     while :; do
         sleep 5
-        status=$(aws ssm get-command-invocation --region "$region" --command-id "$id" --instance-id "$instance" \
-            --query Status --output text 2>/dev/null || echo Pending)
+        # Right after it was sent the command may not be known yet, and
+        # the credentials may have stopped working: neither is its end.
+        if ! status=$(aws ssm get-command-invocation --region "$region" --command-id "$id" --instance-id "$instance" \
+            --query Status --output text 2>/dev/null); then
+            authed
+            continue
+        fi
         case $status in
         Pending | InProgress | Delayed) ;;
         *) break ;;
         esac
     done
+    authed
     aws ssm get-command-invocation --region "$region" --command-id "$id" --instance-id "$instance" \
         --query '[StandardOutputContent, StandardErrorContent]' --output text | tail -n 25 | sed 's/^/    /'
     test "$status" = Success
 }
 
+# fetch_results brings what is in the bucket of this run so far, and writes
+# the summary of it.
+fetch_results() {
+    test -z "$dry" || return 0
+    authed
+    mkdir -p "$results"
+    aws s3 sync --only-show-errors --region "$region" "s3://$bucket/results/$run_id/" "$results/" || return 1
+    cp "$stage/env" "$results/env"
+    cp "$stage/profile.env" "$results/profile.env"
+    python3 bench/summarize.py "$results" >"$results/summary.md" || true
+}
+
+# session_end says when the SSO session of this machine ends, where that can
+# be told: a session that is renewed (one with a refresh token) has only the
+# end of its current token in the cache, which says nothing.
+session_end() {
+    local newest
+    newest=$(jq -r 'select(.accessToken != null and .refreshToken == null) | .expiresAt' ~/.aws/sso/cache/*.json 2>/dev/null | sort | tail -n 1)
+    test -n "$newest" || return 0
+    local left=$((($(date -d "$newest" +%s) - $(date +%s)) / 60))
+    echo "the SSO session of this machine ends at $(date -d "$newest" +%H:%M), in $((left / 60)) h $((left % 60)) min"
+}
+
 echo "run $run_id: $targets"
+results=bench/results/$run_id
+test -n "$dry" || session_end || true
 # The jobs that run for a fixed time, which is most of a run. Those that are
 # bounded by size (sequential, small files, the tree) come on top.
 count() { echo "$1" | wc -w; }
@@ -91,10 +153,12 @@ EFS_DNS=$efs_dns
 ZEROFS_VERSION=${ZEROFS_VERSION:-v2.3.7}
 MOUNTPOINT_VERSION=${MOUNTPOINT_VERSION:-latest}
 CACHE_MEMORY_GB=${CACHE_MEMORY_GB:-1}
+BUFFER_LIMIT_MB=${BUFFER_LIMIT_MB:-256}
 CACHE_DISK_GB=${CACHE_DISK_GB:-10}
 ENV
 if [ -z "$dry" ]; then
     GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o "$stage/nfs4s3" ./cmd/nfs4s3
+    authed
     aws s3 sync --only-show-errors --region "$region" "$stage" "s3://$bucket/tools/$run_id/"
 fi
 
@@ -120,6 +184,8 @@ for bs in $RAND_BS; do
 done
 # A tree that is kept (KEEP_URL) is read once, on a server that kept nothing.
 test -z "${KEEP_URL:-}" || read_phases+=" read-kept"
+# What NFSv4.2 adds, for targets that are mounted with it.
+test -z "${V42:-}" || read_phases+=" v42"
 read_phases+=" read-rand-warm"
 failed=()
 for target in $targets; do
@@ -152,17 +218,14 @@ for target in $targets; do
     remote "$server" 3600 "/opt/bench/remote/server.sh stop $target" || ok=no
     test $ok = yes || failed+=("$target")
     echo "    $target took $(($(date +%s) - target_began)) s"
+    # Now, and not only at the end: a run that is cut short has what it did.
+    fetch_results || echo "    the results of $target were not fetched" >&2
 done
 remote "$server" 600 "/opt/bench/remote/server.sh finish" || true
 
-results=bench/results/$run_id
 if [ -z "$dry" ]; then
-    mkdir -p "$results"
-    aws s3 sync --only-show-errors --region "$region" "s3://$bucket/results/$run_id/" "$results/"
-    cp "$stage/env" "$results/env"
-    cp "$stage/profile.env" "$results/profile.env"
+    fetch_results
     terraform -chdir=bench/terraform output -raw ami_id >"$results/ami_id"
-    python3 bench/summarize.py "$results" >"$results/summary.md"
     echo "results: $results/summary.md"
 fi
 echo "the run took $((($(date +%s) - began) / 60)) minutes"

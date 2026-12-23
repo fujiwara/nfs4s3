@@ -9,6 +9,9 @@
 #   read-seq-jJ           a sequential read with J jobs: once cold, then warm
 #   read-rand-cold-BS-QD  random reads of one size and depth, cold
 #   read-rand-warm        all random reads, after the whole file was read
+#   v42                   what NFSv4.2 adds, on the file of the sequential
+#                         write: a copy and a clone made by the server, a
+#                         hole; for a mount with vers=4.2
 #
 # "objects" leaves out what a target cannot do that only creates and reads
 # whole files (Mountpoint).
@@ -228,6 +231,25 @@ read-rand-cold-*)
     drop_caches
     fio_job "rand-read-${spec%-*}-qd${spec#*-}-cold.1" rand-read.fio BS="${spec%-*}" DEPTH="${spec#*-}" FILE=seq-j1.0 SIZE="${SEQ_MB}M"
     ;;
+v42)
+    # The copy is made by the server, of large files by S3 itself
+    # (CopyObject), and a clone is a change of the metadata alone. Both are
+    # read and compared with the file afterwards: that it took no time
+    # says nothing if what is there is something else.
+    here=$(dirname "$0")
+    src=$dir/seq-j1.0
+    timed v42-copy python3 "$here/v42.py" copy "$src" "$dir/v42-copy"
+    drop_caches
+    timed v42-copy-compare cmp "$src" "$dir/v42-copy"
+    timed v42-clone cp --reflink=always "$src" "$dir/v42-clone"
+    drop_caches
+    timed v42-clone-compare cmp "$src" "$dir/v42-clone"
+    # The hole goes into the copy; the file and its clone stay as they are.
+    timed v42-holes python3 "$here/v42.py" holes "$dir/v42-copy"
+    drop_caches
+    timed v42-clone-compare-after-the-hole cmp "$src" "$dir/v42-clone"
+    timed v42-remove rm -f "$dir/v42-copy" "$dir/v42-clone"
+    ;;
 read-rand-warm)
     # The server has read the whole file once.
     echo "--- filling the caches of the server"
@@ -243,7 +265,7 @@ read-rand-warm)
     done
     ;;
 *)
-    echo "usage: $0 write|read-seq-jJ|read-rand-cold-BS-QD|read-kept|read-rand-warm DIR OUT posix|objects" >&2
+    echo "usage: $0 write|read-seq-jJ|read-rand-cold-BS-QD|read-kept|v42|read-rand-warm DIR OUT posix|objects" >&2
     exit 2
     ;;
 esac

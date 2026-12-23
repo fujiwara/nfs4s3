@@ -37,6 +37,12 @@ variable "ami_id" {
   default     = ""
 }
 
+variable "server_volume_size" {
+  type        = number
+  description = "Size in GiB of the gp3 volume that the NFS server of the kernel exports, which nfs4s3 is compared with."
+  default     = 50
+}
+
 variable "client_volume_size" {
   description = "Size in GiB of the gp3 volume that is the local target of the comparison."
   type        = number

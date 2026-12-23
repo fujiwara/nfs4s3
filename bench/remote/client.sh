@@ -62,6 +62,13 @@ fi
 if [ "${mounted-yes}" = yes ]; then
     grep " $mnt " /proc/mounts | tee "$out/mount-$phase.txt"
 fi
+# With another version the client copies by reading and writing, and says
+# nothing.
+if [ "$phase" = v42 ] && ! grep -q 'vers=4\.2' "$out/mount-$phase.txt" 2>/dev/null; then
+    echo "the phase v42 needs a mount with vers=4.2, which $target is not" >&2
+    umount $mnt
+    exit 1
+fi
 
 # Where every change waits for S3 a file takes as long whatever their
 # number, so fewer are enough.
