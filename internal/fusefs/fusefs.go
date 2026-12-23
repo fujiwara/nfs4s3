@@ -1,0 +1,805 @@
+// Package fusefs serves a file system of the vfs package through FUSE, on
+// the host the process runs on.
+//
+// The node of the kernel is the inode, and nothing is kept but which files
+// are open. The kernel checks who may do what (default_permissions); a file
+// is committed when it is synced or closed.
+package fusefs
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/hanwen/go-fuse/v2/fuse"
+
+	"github.com/fujiwara/nfs4s3/internal/metastore"
+	"github.com/fujiwara/nfs4s3/internal/vfs"
+)
+
+// Options are the settings of a mount.
+type Options struct {
+	// Timeout is how long the kernel keeps names and attributes without
+	// asking again. Nothing but the mount changes the file system, so it
+	// only bounds how long the kernel trusts itself.
+	Timeout time.Duration
+	// Debug logs every request.
+	Debug bool
+	// Logger gets the changes of the namespace that fail.
+	Logger *slog.Logger
+	// OnFenced is called when another process has taken the file system
+	// over: nothing can be written any more.
+	OnFenced func()
+}
+
+// FS is the FUSE side of a vfs.FS.
+type FS struct {
+	fuse.RawFileSystem
+	vfs     *vfs.FS
+	timeout time.Duration
+	opts    Options
+	// requests counts what the kernel has asked.
+	requests atomic.Int64
+}
+
+// Mount is a file system mounted at a directory.
+type Mount struct {
+	dir    string
+	fs     *FS
+	server *fuse.Server
+	done   chan struct{}
+}
+
+// New mounts fs at dir and serves it. The file system must have been
+// opened without root squashing: the kernel has checked every request.
+func New(fs *vfs.FS, dir string, opts Options) (*Mount, error) {
+	// What a process that died left behind: a mount nobody answers for.
+	if _, err := os.Stat(dir); errors.Is(err, syscall.ENOTCONN) {
+		_ = unmountLazily(dir)
+	}
+	// Nobody has a file open yet: what was removed while open, or was
+	// never given a name, before the last process stopped can go.
+	if err := fs.ReclaimOrphans(context.Background()); err != nil {
+		return nil, err
+	}
+	f := &FS{RawFileSystem: fuse.NewDefaultRawFileSystem(), vfs: fs, timeout: opts.Timeout, opts: opts}
+	server, err := fuse.NewServer(f, dir, &fuse.MountOptions{
+		// Others than the one who mounts: only root may allow them,
+		// unless /etc/fuse.conf says otherwise.
+		AllowOther: os.Geteuid() == 0,
+		FsName:     "nfs4s3",
+		Name:       "nfs4s3",
+		MaxWrite:   1 << 20,
+		// The kernel checks the mode bits, the owner and the sticky bit
+		// before it asks.
+		Options:           []string{"default_permissions"},
+		ExtraCapabilities: capabilities,
+		Debug:             opts.Debug,
+	})
+	if err != nil {
+		return nil, err
+	}
+	m := &Mount{dir: dir, fs: f, server: server, done: make(chan struct{})}
+	go func() {
+		server.Serve()
+		close(m.done)
+	}()
+	if err := server.WaitMount(); err != nil {
+		_ = server.Unmount()
+		return nil, err
+	}
+	return m, nil
+}
+
+// Done is closed when the mount is gone, whoever unmounted it.
+func (m *Mount) Done() <-chan struct{} { return m.done }
+
+// Close unmounts. While files are open the directory is detached instead,
+// and the requests for those files are answered for as long as wait.
+func (m *Mount) Close(wait time.Duration) error {
+	select {
+	case <-m.done:
+		return nil
+	default:
+	}
+	if err := m.server.Unmount(); err != nil {
+		if lerr := unmountLazily(m.dir); lerr != nil {
+			return fmt.Errorf("unmount %s: %w", m.dir, errors.Join(err, lerr))
+		}
+	}
+	select {
+	case <-m.done:
+	case <-time.After(wait):
+	}
+	return nil
+}
+
+func unmountLazily(dir string) error {
+	var err error
+	for _, name := range []string{"fusermount3", "fusermount"} {
+		if err = exec.Command(name, "-u", "-z", dir).Run(); err == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+func (f *FS) String() string { return "nfs4s3" }
+
+// status is the errno of an error of the file system layer.
+func status(err error) fuse.Status {
+	switch {
+	case err == nil:
+		return fuse.OK
+	case errors.Is(err, vfs.ErrNotExist):
+		return fuse.ENOENT
+	case errors.Is(err, vfs.ErrExist):
+		return fuse.Status(syscall.EEXIST)
+	case errors.Is(err, vfs.ErrNotDir):
+		return fuse.ENOTDIR
+	case errors.Is(err, vfs.ErrIsDir):
+		return fuse.EISDIR
+	case errors.Is(err, vfs.ErrNotEmpty):
+		return fuse.Status(syscall.ENOTEMPTY)
+	case errors.Is(err, vfs.ErrAccess):
+		return fuse.EACCES
+	case errors.Is(err, vfs.ErrPerm):
+		return fuse.EPERM
+	case errors.Is(err, vfs.ErrInvalid), errors.Is(err, vfs.ErrNotSymlink):
+		return fuse.EINVAL
+	case errors.Is(err, vfs.ErrNameTooLong):
+		return fuse.Status(syscall.ENAMETOOLONG)
+	case errors.Is(err, vfs.ErrTooManyLink):
+		return fuse.Status(syscall.EMLINK)
+	case errors.Is(err, vfs.ErrFileTooBig):
+		return fuse.Status(syscall.EFBIG)
+	case errors.Is(err, vfs.ErrNoSpace):
+		return fuse.Status(syscall.ENOSPC)
+	case errors.Is(err, vfs.ErrNoXattr):
+		return fuse.ENOATTR
+	case errors.Is(err, vfs.ErrXattrTooBig):
+		return fuse.Status(syscall.E2BIG)
+	case errors.Is(err, vfs.ErrCrossDevice):
+		return fuse.EXDEV
+	case errors.Is(err, vfs.ErrStale):
+		return fuse.Status(syscall.ESTALE)
+	case errors.Is(err, vfs.ErrNoData):
+		return fuse.Status(syscall.ENXIO)
+	case errors.Is(err, errNotSupported):
+		return fuse.Status(syscall.EOPNOTSUPP)
+	case errors.Is(err, context.Canceled):
+		return fuse.EINTR
+	}
+	return fuse.EIO
+}
+
+// do runs an operation. NFS tells a client to come again while the object
+// store is out of reach or the write buffer is full; here the caller waits.
+//
+// An interrupt ends only that wait. An operation under way is not given up
+// for one: a program in Go signals its own threads all the time, and a
+// close that fails with EINTR is an error to it.
+func (f *FS) do(cancel <-chan struct{}, op func(ctx context.Context) error) fuse.Status {
+	f.requests.Add(1)
+	ctx := context.Background()
+	for {
+		// Taken before the attempt: room made during it is not missed.
+		room := f.vfs.BufferRoom()
+		err := op(ctx)
+		if errors.Is(err, metastore.ErrFenced) && f.opts.OnFenced != nil {
+			f.opts.OnFenced()
+		}
+		if !errors.Is(err, vfs.ErrBusy) && !errors.Is(err, vfs.ErrUnavailable) {
+			return status(err)
+		}
+		select {
+		case <-cancel:
+			return fuse.EINTR
+		case <-room:
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+// failed logs a change of the namespace that failed.
+func (f *FS) failed(op string, st fuse.Status, args ...any) fuse.Status {
+	if st != fuse.OK && f.opts.Logger != nil {
+		f.opts.Logger.Warn("fuse: "+op, append([]any{"status", st.String()}, args...)...)
+	}
+	return st
+}
+
+// cred is who asks. The kernel has checked what they may do, so it names
+// only the owner of what is created.
+func (f *FS) cred(h *fuse.InHeader) vfs.Cred {
+	return vfs.Cred{UID: h.Uid, GID: h.Gid, Checked: true}
+}
+
+// killSetID clears the set-ID bits of a file that someone without the
+// privilege to keep them has changed.
+func (f *FS) killSetID(ctx context.Context, ino uint64) error {
+	a, err := f.vfs.GetAttr(ctx, ino)
+	if err != nil || a.Mode&0o6000 == 0 {
+		return err
+	}
+	m := a.Mode &^ 0o4000
+	if m&0o010 != 0 {
+		m &^= 0o2000
+	}
+	_, err = f.vfs.SetAttr(ctx, vfs.Cred{}, ino, vfs.SetAttr{Mode: &m})
+	return err
+}
+
+func mode(a vfs.Attr) uint32 {
+	m := a.Mode & 0o7777
+	switch a.Type {
+	case vfs.TypeRegular:
+		m |= syscall.S_IFREG
+	case vfs.TypeDirectory:
+		m |= syscall.S_IFDIR
+	case vfs.TypeSymlink:
+		m |= syscall.S_IFLNK
+	case vfs.TypeFIFO:
+		m |= syscall.S_IFIFO
+	case vfs.TypeSocket:
+		m |= syscall.S_IFSOCK
+	case vfs.TypeCharDevice:
+		m |= syscall.S_IFCHR
+	case vfs.TypeBlockDevice:
+		m |= syscall.S_IFBLK
+	}
+	return m
+}
+
+func fill(out *fuse.Attr, a vfs.Attr) {
+	out.Ino = a.Ino
+	out.Size = a.Size
+	out.Blocks = (a.Used + 511) / 512
+	out.Blksize = 1 << 20
+	out.Mode = mode(a)
+	out.Nlink = a.Nlink
+	out.Uid, out.Gid = a.UID, a.GID
+	out.Rdev = uint32(a.Rdev)
+	out.Atime, out.Atimensec = uint64(a.Atime.Unix()), uint32(a.Atime.Nanosecond())
+	out.Mtime, out.Mtimensec = uint64(a.Mtime.Unix()), uint32(a.Mtime.Nanosecond())
+	out.Ctime, out.Ctimensec = uint64(a.Ctime.Unix()), uint32(a.Ctime.Nanosecond())
+}
+
+func (f *FS) entry(out *fuse.EntryOut, a vfs.Attr) {
+	out.NodeId = a.Ino
+	out.Generation = uint64(a.Generation)
+	out.SetEntryTimeout(f.timeout)
+	out.SetAttrTimeout(f.timeout)
+	fill(&out.Attr, a)
+}
+
+func (f *FS) Lookup(cancel <-chan struct{}, h *fuse.InHeader, name string, out *fuse.EntryOut) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error {
+		a, err := f.vfs.Lookup(ctx, f.cred(h), h.NodeId, name)
+		if err == nil {
+			f.entry(out, a)
+		}
+		return err
+	})
+}
+
+// Forget has nothing to forget: a node is an inode, and what is open is
+// counted by Open and Release.
+func (f *FS) Forget(nodeid, nlookup uint64) {}
+
+func (f *FS) GetAttr(cancel <-chan struct{}, in *fuse.GetAttrIn, out *fuse.AttrOut) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error {
+		a, err := f.vfs.GetAttr(ctx, in.NodeId)
+		if err == nil {
+			out.SetTimeout(f.timeout)
+			fill(&out.Attr, a)
+		}
+		return err
+	})
+}
+
+func (f *FS) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.AttrOut) fuse.Status {
+	var sa vfs.SetAttr
+	if m, ok := in.GetMode(); ok {
+		m &= 0o7777
+		sa.Mode = &m
+	}
+	if u, ok := in.GetUID(); ok {
+		sa.UID = &u
+	}
+	if g, ok := in.GetGID(); ok {
+		sa.GID = &g
+	}
+	if s, ok := in.GetSize(); ok {
+		sa.Size = &s
+	}
+	if in.Valid&fuse.FATTR_ATIME_NOW != 0 {
+		sa.AtimeNow = true
+	} else if t, ok := in.GetATime(); ok {
+		sa.Atime = &t
+	}
+	if in.Valid&fuse.FATTR_MTIME_NOW != 0 {
+		sa.MtimeNow = true
+	} else if t, ok := in.GetMTime(); ok {
+		sa.Mtime = &t
+	}
+	return f.do(cancel, func(ctx context.Context) error {
+		a, err := f.vfs.SetAttr(ctx, f.cred(&in.InHeader), in.NodeId, sa)
+		if err == nil && in.Valid&fuse.FATTR_KILL_SUIDGID != 0 {
+			if err = f.killSetID(ctx, in.NodeId); err == nil {
+				a, err = f.vfs.GetAttr(ctx, in.NodeId)
+			}
+		}
+		if err == nil {
+			out.SetTimeout(f.timeout)
+			fill(&out.Attr, a)
+		}
+		return err
+	})
+}
+
+func (f *FS) Mknod(cancel <-chan struct{}, in *fuse.MknodIn, name string, out *fuse.EntryOut) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error {
+		var a vfs.Attr
+		var err error
+		c := f.cred(&in.InHeader)
+		switch in.Mode & syscall.S_IFMT {
+		case syscall.S_IFREG, 0:
+			a, _, _, err = f.vfs.Create(ctx, c, in.NodeId, name, in.Mode&0o7777, true)
+		case syscall.S_IFIFO:
+			a, _, err = f.vfs.Mknod(ctx, c, in.NodeId, name, vfs.TypeFIFO, in.Mode&0o7777, 0)
+		case syscall.S_IFSOCK:
+			a, _, err = f.vfs.Mknod(ctx, c, in.NodeId, name, vfs.TypeSocket, in.Mode&0o7777, 0)
+		case syscall.S_IFCHR:
+			a, _, err = f.vfs.Mknod(ctx, c, in.NodeId, name, vfs.TypeCharDevice, in.Mode&0o7777, uint64(in.Rdev))
+		case syscall.S_IFBLK:
+			a, _, err = f.vfs.Mknod(ctx, c, in.NodeId, name, vfs.TypeBlockDevice, in.Mode&0o7777, uint64(in.Rdev))
+		default:
+			return vfs.ErrInvalid
+		}
+		if err == nil {
+			f.entry(out, a)
+		}
+		return err
+	})
+}
+
+func (f *FS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out *fuse.EntryOut) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error {
+		a, _, err := f.vfs.Mkdir(ctx, f.cred(&in.InHeader), in.NodeId, name, in.Mode&0o7777)
+		if err == nil {
+			f.entry(out, a)
+		}
+		return err
+	})
+}
+
+// remove is unlink and rmdir, which the file system layer has as one.
+func (f *FS) remove(cancel <-chan struct{}, h *fuse.InHeader, name string, dir bool) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error {
+		a, err := f.vfs.Lookup(ctx, f.cred(h), h.NodeId, name)
+		if err != nil {
+			return err
+		}
+		if isDir := a.Type == vfs.TypeDirectory; isDir != dir {
+			if dir {
+				return vfs.ErrNotDir
+			}
+			return vfs.ErrIsDir
+		}
+		_, err = f.vfs.Remove(ctx, f.cred(h), h.NodeId, name)
+		return err
+	})
+}
+
+func (f *FS) Unlink(cancel <-chan struct{}, h *fuse.InHeader, name string) fuse.Status {
+	return f.failed("unlink", f.remove(cancel, h, name, false), "dir", h.NodeId, "name", name)
+}
+
+func (f *FS) Rmdir(cancel <-chan struct{}, h *fuse.InHeader, name string) fuse.Status {
+	return f.failed("rmdir", f.remove(cancel, h, name, true), "dir", h.NodeId, "name", name)
+}
+
+func (f *FS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName, newName string) fuse.Status {
+	if in.Flags != 0 {
+		// RENAME_NOREPLACE and RENAME_EXCHANGE: the file system layer
+		// has neither.
+		return f.failed("rename with flags", fuse.EINVAL, "flags", in.Flags, "name", oldName, "to_name", newName)
+	}
+	return f.failed("rename", f.do(cancel, func(ctx context.Context) error {
+		_, _, err := f.vfs.Rename(ctx, f.cred(&in.InHeader), in.NodeId, oldName, in.Newdir, newName)
+		return err
+	}), "dir", in.NodeId, "name", oldName, "to_dir", in.Newdir, "to_name", newName)
+}
+
+func (f *FS) Link(cancel <-chan struct{}, in *fuse.LinkIn, name string, out *fuse.EntryOut) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error {
+		if _, err := f.vfs.Link(ctx, f.cred(&in.InHeader), in.Oldnodeid, in.NodeId, name); err != nil {
+			return err
+		}
+		a, err := f.vfs.GetAttr(ctx, in.Oldnodeid)
+		if err == nil {
+			f.entry(out, a)
+		}
+		return err
+	})
+}
+
+func (f *FS) Symlink(cancel <-chan struct{}, h *fuse.InHeader, target, name string, out *fuse.EntryOut) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error {
+		a, _, err := f.vfs.Symlink(ctx, f.cred(h), h.NodeId, name, target)
+		if err == nil {
+			f.entry(out, a)
+		}
+		return err
+	})
+}
+
+func (f *FS) Readlink(cancel <-chan struct{}, h *fuse.InHeader) (out []byte, st fuse.Status) {
+	st = f.do(cancel, func(ctx context.Context) error {
+		target, err := f.vfs.ReadLink(ctx, h.NodeId)
+		out = []byte(target)
+		return err
+	})
+	return out, st
+}
+
+func (f *FS) Access(cancel <-chan struct{}, in *fuse.AccessIn) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error {
+		want := in.Mask & 7
+		got, err := f.vfs.Access(ctx, f.cred(&in.InHeader), in.NodeId, want)
+		if err == nil && got&want != want {
+			return vfs.ErrAccess
+		}
+		return err
+	})
+}
+
+// open marks the file as open, after a check of what the flags ask for.
+func (f *FS) open(ctx context.Context, c vfs.Cred, ino uint64, flags uint32, check bool) error {
+	if check {
+		var want uint32
+		switch flags & syscall.O_ACCMODE {
+		case syscall.O_RDONLY:
+			want = vfs.AccessRead
+		case syscall.O_WRONLY:
+			want = vfs.AccessWrite
+		default:
+			want = vfs.AccessRead | vfs.AccessWrite
+		}
+		got, err := f.vfs.Access(ctx, c, ino, want)
+		if err != nil {
+			return err
+		}
+		if got&want != want {
+			return vfs.ErrAccess
+		}
+	}
+	return f.vfs.Hold(ctx, ino)
+}
+
+func (f *FS) Create(cancel <-chan struct{}, in *fuse.CreateIn, name string, out *fuse.CreateOut) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error {
+		c := f.cred(&in.InHeader)
+		a, created, _, err := f.vfs.Create(ctx, c, in.NodeId, name, in.Mode&0o7777, in.Flags&syscall.O_EXCL != 0)
+		if err != nil {
+			return err
+		}
+		// The one who creates a file may open it as asked, whatever
+		// the mode of the file.
+		if err := f.open(ctx, c, a.Ino, in.Flags, !created); err != nil {
+			return err
+		}
+		if !created && in.Flags&syscall.O_TRUNC != 0 {
+			var zero uint64
+			if a, err = f.vfs.SetAttr(ctx, c, a.Ino, vfs.SetAttr{Size: &zero}); err != nil {
+				_ = f.vfs.Release(ctx, a.Ino)
+				return err
+			}
+		}
+		f.entry(&out.EntryOut, a)
+		return nil
+	})
+}
+
+// Tmpfile creates a file without a name (O_TMPFILE), open from the start.
+// The kernel gives it a name with Link, or lets it go with Release.
+func (f *FS) Tmpfile(cancel <-chan struct{}, in *fuse.CreateIn, out *fuse.CreateOut) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error {
+		a, err := f.vfs.CreateUnnamed(ctx, f.cred(&in.InHeader), in.NodeId, in.Mode&0o7777)
+		if err == nil {
+			f.entry(&out.EntryOut, a)
+		}
+		return err
+	})
+}
+
+func (f *FS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
+	// Nothing but the mount changes a file: what the kernel has of it
+	// from an earlier open is still right.
+	out.OpenFlags = fuse.FOPEN_KEEP_CACHE
+	return f.do(cancel, func(ctx context.Context) error {
+		if err := f.open(ctx, f.cred(&in.InHeader), in.NodeId, in.Flags, true); err != nil {
+			return err
+		}
+		if in.Mode&fuse.OPEN_KILL_SUIDGID != 0 {
+			if err := f.killSetID(ctx, in.NodeId); err != nil {
+				_ = f.vfs.Release(ctx, in.NodeId)
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (f *FS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {
+	_ = f.vfs.Release(context.Background(), in.NodeId)
+}
+
+func (f *FS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buf []byte) (res fuse.ReadResult, st fuse.Status) {
+	st = f.do(cancel, func(ctx context.Context) error {
+		// The file is open: whether its opener may read was checked then.
+		data, _, err := f.vfs.Read(ctx, vfs.Cred{}, in.NodeId, in.Offset, int(in.Size))
+		res = fuse.ReadResultData(data)
+		return err
+	})
+	return res, st
+}
+
+func (f *FS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (n uint32, st fuse.Status) {
+	st = f.do(cancel, func(ctx context.Context) error {
+		if err := f.vfs.Write(ctx, vfs.Cred{}, in.NodeId, in.Offset, data, false); err != nil {
+			return err
+		}
+		if in.WriteFlags&fuse.WRITE_KILL_SUIDGID != 0 {
+			return f.killSetID(ctx, in.NodeId)
+		}
+		return nil
+	})
+	if st == fuse.OK {
+		n = uint32(len(data))
+	}
+	return n, st
+}
+
+// Flush is a close: what was written is committed, as a client of NFS does.
+func (f *FS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error { return f.vfs.Commit(ctx, in.NodeId) })
+}
+
+func (f *FS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error { return f.vfs.Commit(ctx, in.NodeId) })
+}
+
+// FsyncDir has nothing to do: a change of a directory is committed when it
+// is answered.
+func (f *FS) FsyncDir(cancel <-chan struct{}, in *fuse.FsyncIn) fuse.Status { return fuse.OK }
+
+func (f *FS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) fuse.Status {
+	const keepSize, punchHole = 1, 2
+	return f.do(cancel, func(ctx context.Context) error {
+		c := vfs.Cred{}
+		switch in.Mode {
+		case 0:
+			return f.vfs.Allocate(ctx, c, in.NodeId, in.Offset, in.Length)
+		case keepSize | punchHole:
+			return f.vfs.Deallocate(ctx, c, in.NodeId, in.Offset, in.Length)
+		}
+		return errNotSupported
+	})
+}
+
+var errNotSupported = errors.New("fusefs: not supported")
+
+func (f *FS) Lseek(cancel <-chan struct{}, in *fuse.LseekIn, out *fuse.LseekOut) fuse.Status {
+	const seekData, seekHole = 3, 4
+	if in.Whence != seekData && in.Whence != seekHole {
+		return fuse.EINVAL
+	}
+	return f.do(cancel, func(ctx context.Context) error {
+		pos, _, err := f.vfs.Seek(ctx, vfs.Cred{}, in.NodeId, in.Offset, in.Whence == seekHole)
+		out.Offset = pos
+		return err
+	})
+}
+
+func (f *FS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) (n uint32, st fuse.Status) {
+	st = f.do(cancel, func(ctx context.Context) error {
+		// One answer has 32 bits for what was copied.
+		count := min(in.Len, 1<<30)
+		done, err := f.vfs.Copy(ctx, vfs.Cred{}, in.NodeId, in.OffIn, in.NodeIdOut, in.OffOut, count)
+		n = uint32(done)
+		return err
+	})
+	return n, st
+}
+
+func (f *FS) OpenDir(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error {
+		got, err := f.vfs.Access(ctx, f.cred(&in.InHeader), in.NodeId, vfs.AccessRead)
+		if err == nil && got&vfs.AccessRead == 0 {
+			return vfs.ErrAccess
+		}
+		return err
+	})
+}
+
+func (f *FS) ReleaseDir(in *fuse.ReleaseIn) {}
+
+func (f *FS) ReadDir(cancel <-chan struct{}, in *fuse.ReadIn, out *fuse.DirEntryList) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error {
+		cookie := in.Offset
+		for {
+			entries, eof, err := f.vfs.ReadDir(ctx, f.cred(&in.InHeader), in.NodeId, cookie, 256)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				typ := mode(vfs.Attr{Type: e.Type})
+				if !out.AddDirEntry(fuse.DirEntry{Mode: typ, Name: e.Name, Ino: e.Ino, Off: e.Cookie}) {
+					return nil
+				}
+				cookie = e.Cookie
+			}
+			if eof || len(entries) == 0 {
+				return nil
+			}
+		}
+	})
+}
+
+// ReadDirPlus lists with the attributes, which saves a program that looks
+// at every file of a directory a request for each.
+func (f *FS) ReadDirPlus(cancel <-chan struct{}, in *fuse.ReadIn, out *fuse.DirEntryList) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error {
+		cookie := in.Offset
+		for {
+			entries, eof, err := f.vfs.ReadDir(ctx, f.cred(&in.InHeader), in.NodeId, cookie, 256)
+			if err != nil {
+				return err
+			}
+			for _, e := range entries {
+				a, err := f.vfs.GetAttr(ctx, e.Ino)
+				if errors.Is(err, vfs.ErrStale) {
+					// Removed since it was listed.
+					cookie = e.Cookie
+					continue
+				}
+				if err != nil {
+					return err
+				}
+				entry := out.AddDirLookupEntry(fuse.DirEntry{Mode: mode(a), Name: e.Name, Ino: e.Ino, Off: e.Cookie})
+				if entry == nil {
+					return nil
+				}
+				f.entry(entry, a)
+				cookie = e.Cookie
+			}
+			if eof || len(entries) == 0 {
+				return nil
+			}
+		}
+	})
+}
+
+func (f *FS) StatFs(cancel <-chan struct{}, h *fuse.InHeader, out *fuse.StatfsOut) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error {
+		s, err := f.vfs.StatFS(ctx)
+		if err != nil {
+			return err
+		}
+		const block = 4096
+		out.Bsize, out.Frsize = block, block
+		out.Blocks = s.BytesTotal / block
+		out.Bfree, out.Bavail = s.BytesFree/block, s.BytesFree/block
+		out.Files, out.Ffree = s.FilesTotal, s.FilesFree
+		out.NameLen = 255
+		return nil
+	})
+}
+
+// xattrName is the name of an extended attribute as the file system layer
+// has it: that of the user namespace without its prefix, as a client of NFS
+// sends it. There are no others.
+func xattrName(name string) (string, error) {
+	rest, ok := strings.CutPrefix(name, xattrUser)
+	if !ok || rest == "" {
+		return "", errNotSupported
+	}
+	return rest, nil
+}
+
+const xattrUser = "user."
+
+func (f *FS) GetXAttr(cancel <-chan struct{}, h *fuse.InHeader, name string, dest []byte) (n uint32, st fuse.Status) {
+	st = f.do(cancel, func(ctx context.Context) error {
+		name, err := xattrName(name)
+		if err != nil {
+			return err
+		}
+		v, err := f.vfs.GetXattr(ctx, f.cred(h), h.NodeId, name)
+		if err != nil {
+			return err
+		}
+		n = uint32(len(v))
+		if len(dest) == 0 {
+			return nil
+		}
+		if len(v) > len(dest) {
+			return errRange
+		}
+		copy(dest, v)
+		return nil
+	})
+	if st == fuse.EIO && n > 0 {
+		st = fuse.ERANGE
+	}
+	return n, st
+}
+
+var errRange = errors.New("fusefs: buffer too small")
+
+func (f *FS) ListXAttr(cancel <-chan struct{}, h *fuse.InHeader, dest []byte) (n uint32, st fuse.Status) {
+	st = f.do(cancel, func(ctx context.Context) error {
+		names, err := f.vfs.ListXattrs(ctx, f.cred(h), h.NodeId)
+		if err != nil {
+			return err
+		}
+		var all []byte
+		for _, name := range names {
+			all = append(all, xattrUser...)
+			all = append(all, name...)
+			all = append(all, 0)
+		}
+		n = uint32(len(all))
+		if len(dest) == 0 {
+			return nil
+		}
+		if len(all) > len(dest) {
+			return errRange
+		}
+		copy(dest, all)
+		return nil
+	})
+	if st == fuse.EIO && n > 0 {
+		st = fuse.ERANGE
+	}
+	return n, st
+}
+
+func (f *FS) SetXAttr(cancel <-chan struct{}, in *fuse.SetXAttrIn, name string, data []byte) fuse.Status {
+	const create, replace = 1, 2
+	m := vfs.XattrEither
+	switch in.Flags {
+	case create:
+		m = vfs.XattrCreate
+	case replace:
+		m = vfs.XattrReplace
+	}
+	return f.do(cancel, func(ctx context.Context) error {
+		name, err := xattrName(name)
+		if err != nil {
+			return err
+		}
+		_, err = f.vfs.SetXattr(ctx, f.cred(&in.InHeader), in.NodeId, name, data, m)
+		return err
+	})
+}
+
+func (f *FS) RemoveXAttr(cancel <-chan struct{}, h *fuse.InHeader, name string) fuse.Status {
+	return f.do(cancel, func(ctx context.Context) error {
+		name, err := xattrName(name)
+		if err != nil {
+			return err
+		}
+		_, err = f.vfs.RemoveXattr(ctx, f.cred(h), h.NodeId, name)
+		return err
+	})
+}

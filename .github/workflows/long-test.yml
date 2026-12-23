@@ -96,6 +96,10 @@ jobs:
             id: pjdfstest
             target: test-pjdfstest
             timeout: 75
+          - name: pjdfstest (FUSE)
+            id: pjdfstest-fuse
+            target: test-fuse-pjdfstest
+            timeout: 75
           - name: Connectathon
             id: cthon
             target: test-cthon

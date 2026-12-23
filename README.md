@@ -21,6 +21,7 @@ Work in progress. The server can be mounted, clients keep their open files and l
 | `internal/xdr` | XDR encoder and decoder |
 | `internal/rpc` | ONC RPC server over TCP with AUTH_SYS |
 | `internal/nfs4` | NFSv4.1 and NFSv4.2 server: COMPOUND, sessions with a reply cache, attributes, named attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
+| `internal/fusefs` | FUSE front end on the same file system layer: a mount on the host of the process, with the kernel checking permissions and keeping locks |
 
 What the system is and how its parts fit is in [docs/design.md](docs/design.md); why each thing was decided, and what was measured, in the ADRs of [docs/ADR/](docs/ADR/).
 
@@ -40,6 +41,14 @@ Mount it from Linux with NFS version 4.1 or 4.2. With 4.2 the client can make an
 ```console
 # mount -t nfs4 -o vers=4.2 server:/ /mnt
 ```
+
+To use the file system on the host of the process itself, mount it through FUSE instead of serving NFS. This is for a program that runs next to it and works on files, such as an S3 gateway or an SFTP server. It needs Linux with `fusermount3`, and no root:
+
+```console
+$ nfs4s3 --bucket my-bucket --fs-id fs1 serve --fuse-mount /mnt/fs1
+```
+
+The mount is there until the process ends. Everything else is as with NFS: what waits for S3, `--async`, a standby. Only one process has a file system, so it is NFS or a FUSE mount, not both; see the [design](docs/design.md#fuse) for what differs.
 
 From macOS, mount with `namedattr`. macOS sets extended attributes on the files it creates, and without that option its client keeps them in a file `._name` next to each file; with it they are named attributes on the server. FreeBSD reaches them with `runat`.
 
@@ -162,6 +171,7 @@ $ curl -X POST http://127.0.0.1:9090/promote    # or: kill -USR1 <pid>
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
+| `--fuse-mount` | | Mount the file system at this directory through FUSE, on this host, instead of serving NFS |
 | `--async` | `none` | Which changes are acknowledged before they are in S3; see [Acknowledging before S3 has it](#acknowledging-before-s3-has-it) |
 | `--async-interval` | `1s` | With `--async`, how long a change of the namespace may wait for its upload |
 | `--s3-max-connections` | `128` | How many connections to S3 there may be at a time. Requests that find them all in use wait. Lower it for a server that takes fewer; raise it when many clients read at once and the server takes more |
@@ -220,6 +230,7 @@ $ make test-linux-client CLIENT=alma-9  # the same with another distribution
 $ make test-freebsd-client  # the same from a FreeBSD VM
 $ make test-macos-client  # the same on a Mac, with its own client
 $ make test-pjdfstest     # run pjdfstest (POSIX semantics) on a mount in the Linux VM
+$ make test-fuse-pjdfstest  # the same on a FUSE mount of a server inside the VM
 $ make test-cthon         # run the Connectathon suite on a mount in the Linux VM
 $ make test-nfstest       # run NFStest (posix, lock) in the Linux VM
 $ make test-xfstests      # run xfstests on mounts in the Linux VM

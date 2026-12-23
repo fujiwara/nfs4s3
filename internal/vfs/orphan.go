@@ -34,6 +34,53 @@ func (fs *FS) Hold(ctx context.Context, ino uint64) error {
 	return nil
 }
 
+// CreateUnnamed creates a regular file that has no name, for a temporary
+// file (O_TMPFILE), with the owner and the group a file created in dir
+// would get. It is held as by Hold: the matching Release deletes it, unless
+// Link has given it a name by then. A file left without a name when the
+// process stops is deleted by ReclaimOrphans.
+func (fs *FS) CreateUnnamed(ctx context.Context, cred Cred, dir uint64, mode uint32) (Attr, error) {
+	cred = fs.squash(cred)
+	// Reserve the number before taking the lock: it may need a commit.
+	ino, err := fs.allocIno(ctx)
+	if err != nil {
+		return Attr{}, err
+	}
+	defer fs.lock(dir, ino)()
+	d, err := fs.getDir(ctx, dir)
+	if err != nil {
+		return Attr{}, err
+	}
+	if d.Role != RolePlain {
+		return Attr{}, ErrInvalid
+	}
+	if err := checkAccess(cred, d, AccessWrite|AccessExecute); err != nil {
+		return Attr{}, err
+	}
+	now := fs.now()
+	n := &inode{
+		Ino: ino, Type: TypeRegular, Mode: mode & modeAll, UID: cred.UID, GID: cred.GID,
+		Generation: newGeneration(), Atime: now, Mtime: now, Ctime: now, Change: fs.nextChange(),
+	}
+	if d.Mode&ModeSetGID != 0 {
+		n.GID = d.GID
+	}
+	if !cred.isRoot() && !cred.inGroup(n.GID) {
+		n.Mode &^= ModeSetGID
+	}
+	var b metastore.Batch
+	putInode(&b, n)
+	// The mark lets a restart find it.
+	b.Put(orphanKey(ino), []byte{1})
+	if err := fs.commitLazy(ctx, &b); err != nil {
+		return Attr{}, err
+	}
+	fs.holdMu.Lock()
+	fs.holds[ino]++
+	fs.holdMu.Unlock()
+	return n.attr(), nil
+}
+
 // Release ends a Hold. The last one deletes the file if it has no name
 // left.
 func (fs *FS) Release(ctx context.Context, ino uint64) error {

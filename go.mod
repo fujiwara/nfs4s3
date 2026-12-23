@@ -11,6 +11,7 @@ require (
 	github.com/aws/smithy-go v1.31.0
 	github.com/benbjohnson/litestream v0.5.21
 	github.com/fujiwara/s3fault v0.0.3
+	github.com/hanwen/go-fuse/v2 v2.12.1
 	github.com/superfly/ltx v0.5.3
 	go.opentelemetry.io/contrib/bridges/prometheus v0.73.0
 	go.opentelemetry.io/otel v1.48.0

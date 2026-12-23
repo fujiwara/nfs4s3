@@ -57,3 +57,60 @@ clone() {
     echo "could not clone $1" >&2
     return 1
 }
+
+# guest_server NAME ARGS... runs a server of its own in the guest, on a new
+# file system NAME in the S3 of the test, with ARGS for the serve command,
+# and leaves its process id in guest_server_pid. The harness passes the
+# binary and the port of S3; with a real bucket (S3_BUCKET) there is none.
+guest_server() {
+    local name=$1
+    shift
+    if [ -z "${S3_PORT:-}" ]; then
+        echo "no S3 server of the test for a server in the guest" >&2
+        return 1
+    fi
+    if [ ! -x /root/nfs4s3 ]; then
+        curl -fsS -o /root/nfs4s3 "http://10.0.2.2:$HTTP_PORT/nfs4s3" || return 1
+        chmod +x /root/nfs4s3
+    fi
+    export AWS_ACCESS_KEY_ID=nfs4s3test AWS_SECRET_ACCESS_KEY=nfs4s3testsecret AWS_REGION=us-east-1
+    guest_server_common=(/root/nfs4s3 --bucket nfs4s3-test --fs-id "$name" --endpoint "http://10.0.2.2:$S3_PORT" --path-style --dir "/root/meta-$name" --log-format text)
+    "${guest_server_common[@]}" init --root-mode 1777 || return 1
+    "${guest_server_common[@]}" serve "$@" >"/root/server-$name.log" 2>&1 &
+    guest_server_pid=$!
+    guest_server_name=$name
+}
+
+# fuse_mount NAME ARGS... is guest_server with the file system mounted
+# through FUSE at /mnt/NAME, and waits for the mount.
+fuse_mount() {
+    local name=$1
+    shift
+    mkdir -p "/mnt/$name"
+    guest_server "$name" --fuse-mount "/mnt/$name" "$@" || return 1
+    local _
+    for _ in $(seq 300); do
+        if grep -q " /mnt/$name fuse" /proc/mounts; then
+            return 0
+        fi
+        if ! kill -0 "$guest_server_pid" 2>/dev/null; then
+            break
+        fi
+        sleep 0.1
+    done
+    tail -n 20 "/root/server-$name.log" >&2
+    return 1
+}
+
+# guest_server_stop stops the server of the guest and checks the file
+# system it leaves.
+guest_server_stop() {
+    kill "$guest_server_pid"
+    wait "$guest_server_pid" || {
+        echo "the server in the guest ended with an error" >&2
+        tail -n 20 "/root/server-$guest_server_name.log" >&2
+        return 1
+    }
+    "${guest_server_common[@]}" fsck | tee /root/fsck.log
+    grep -q '^0 problems' /root/fsck.log
+}

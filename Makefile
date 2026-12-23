@@ -1,4 +1,4 @@
-.PHONY: clean test test-linux-client test-freebsd-client test-macos-client test-pjdfstest test-cthon test-nfstest test-xfstests test-pynfs test-soak test-stress test-tla bench install dist
+.PHONY: clean test test-linux-client test-freebsd-client test-macos-client test-pjdfstest test-fuse-pjdfstest test-cthon test-nfstest test-xfstests test-pynfs test-soak test-stress test-tla bench install dist
 
 nfs4s3: go.* *.go
 	go build -o $@ ./cmd/nfs4s3
@@ -27,6 +27,10 @@ test-freebsd-client:
 # Runs pjdfstest on a mount in the Linux virtual machine.
 test-pjdfstest:
 	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-pjdfstest.sh TIMEOUT=3000 scripts/linux-client-test.sh
+
+# Runs pjdfstest on a FUSE mount of a server in the Linux virtual machine.
+test-fuse-pjdfstest:
+	GUEST_SCRIPT=$(CURDIR)/scripts/linux-fuse-pjdfstest.sh TIMEOUT=3000 scripts/linux-client-test.sh
 
 # Runs the Connectathon suite (cthon04) on a mount in the Linux virtual machine.
 test-cthon:

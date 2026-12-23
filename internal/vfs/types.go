@@ -75,9 +75,15 @@ type Cred struct {
 	UID    uint32
 	GID    uint32
 	Groups []uint32
+
+	// Checked says that whoever calls has checked already what these
+	// credentials may do, as the kernel does for a FUSE mount: they then
+	// only name the owner of what is created. Only such a caller may
+	// give a name to a file that was created without one.
+	Checked bool
 }
 
-func (c Cred) isRoot() bool { return c.UID == 0 }
+func (c Cred) isRoot() bool { return c.UID == 0 || c.Checked }
 
 func (c Cred) inGroup(gid uint32) bool {
 	if c.GID == gid {

@@ -19,6 +19,7 @@ import (
 	"github.com/alecthomas/kong"
 
 	"github.com/fujiwara/nfs4s3/internal/blockcache"
+	"github.com/fujiwara/nfs4s3/internal/fusefs"
 	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/metastore/sqlitestore"
 	"github.com/fujiwara/nfs4s3/internal/nfs4"
@@ -54,6 +55,7 @@ type InitCmd struct {
 
 // ServeCmd serves a file system.
 type ServeCmd struct {
+	FuseMount     string        `name:"fuse-mount" help:"Mount the file system at this directory through FUSE, on this host, instead of serving NFS. Needs fusermount3." placeholder:"DIR" env:"NFS4S3_FUSE_MOUNT"`
 	Listen        string        `help:"Address to listen on." default:"0.0.0.0:2049" env:"NFS4S3_LISTEN"`
 	NoRootSquash  bool          `help:"Do not map UID 0 and GID 0 to 65534." env:"NFS4S3_NO_ROOT_SQUASH"`
 	FlushInterval time.Duration `help:"How long written data may stay in memory before it is uploaded." default:"5s" env:"NFS4S3_FLUSH_INTERVAL"`
@@ -96,6 +98,8 @@ type ServeCmd struct {
 	// exported.
 	metricReader sdkmetric.Reader
 	onListen     func(net.Addr)
+	// onMount, if set, is called with the directory once it is mounted.
+	onMount func(string)
 }
 
 // GCCmd runs the garbage collection.
@@ -613,10 +617,11 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 			"async", cli.Serve.Async, "async_interval", cli.Serve.AsyncInterval.String(), "flush_interval", cli.Serve.FlushInterval.String())
 	}
 	fs, err := vfs.Open(ctx, meta, objs, vfs.Options{
-		Async:             async,
-		FSID:              cli.FSID,
-		ObserveWait:       observeWait,
-		DisableRootSquash: cli.Serve.NoRootSquash,
+		Async:       async,
+		FSID:        cli.FSID,
+		ObserveWait: observeWait,
+		// With FUSE the kernel has checked who may do what.
+		DisableRootSquash: cli.Serve.NoRootSquash || cli.Serve.FuseMount != "",
 		GCInterval:        gcInterval,
 		SegmentTargetSize: int64(cli.Serve.SegmentSize),
 		Capacity:          uint64(cli.Serve.Capacity),
@@ -670,6 +675,33 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 			func() time.Time { return meta.Stats().PendingSince },
 			func(ctx context.Context) (vfs.GCStats, error) { return fs.GC(ctx, gcOpts) },
 		)
+	}
+	if cli.Serve.FuseMount != "" {
+		mounted, err := fusefs.New(fs, cli.Serve.FuseMount, fusefs.Options{
+			Timeout:  time.Second,
+			Logger:   logger,
+			OnFenced: fenced,
+		})
+		if err != nil {
+			return fmt.Errorf("fuse: %w", err)
+		}
+		logger.Info("mounted", "dir", cli.Serve.FuseMount, "bucket", cli.Bucket, "fs-id", cli.FSID)
+		if cli.Serve.onMount != nil {
+			cli.Serve.onMount(cli.Serve.FuseMount)
+		}
+		select {
+		case <-ctx.Done():
+		case <-mounted.Done():
+			logger.Info("unmounted", "dir", cli.Serve.FuseMount)
+		}
+		if err := mounted.Close(cli.Serve.ShutdownTimeout); err != nil {
+			logger.Warn("unmounting failed", "error", err)
+		}
+		if cause := context.Cause(ctx); errors.Is(cause, metastore.ErrFenced) {
+			return fmt.Errorf("another server has taken over the file system: %w", cause)
+		}
+		logger.Info("shutting down")
+		return nil
 	}
 	l, err := net.Listen("tcp", cli.Serve.Listen)
 	if err != nil {

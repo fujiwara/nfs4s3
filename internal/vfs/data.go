@@ -209,6 +209,36 @@ func (fs *FS) visibleAttr(n *inode) Attr {
 	return attr
 }
 
+// BufferRoom returns a channel that is closed the next time buffered writes
+// have been persisted. A caller that got ErrBusy waits for it instead of
+// trying again by the clock; it takes the channel before it tries, so that
+// room made in between is not missed.
+func (fs *FS) BufferRoom() <-chan struct{} { return fs.room.wait() }
+
+// broadcast wakes whoever waits for something that happens again and again.
+type broadcast struct {
+	mu sync.Mutex
+	ch chan struct{}
+}
+
+func (b *broadcast) wait() <-chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ch == nil {
+		b.ch = make(chan struct{})
+	}
+	return b.ch
+}
+
+func (b *broadcast) signal() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.ch != nil {
+		close(b.ch)
+		b.ch = nil
+	}
+}
+
 // Write writes data to a file at an offset. With sync false the data is only
 // buffered, as for an UNSTABLE write: it is persisted by Commit, by a later
 // flush, or lost in a crash. With sync true it is persisted before Write
@@ -501,6 +531,7 @@ func (fs *FS) commit(ctx context.Context, ino uint64) error {
 	defer b.mu.Unlock()
 	if done {
 		fs.buffered.Add(-chunksBytes(b.flushing))
+		fs.room.signal()
 		b.flushing = nil
 		if len(b.dirty) == 0 {
 			// Nothing was written meanwhile, so the inode now
