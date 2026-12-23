@@ -695,6 +695,7 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
 	if cli.Serve.FuseMount != "" {
 		mounted, err := fusefs.New(fs, cli.Serve.FuseMount, fusefs.Options{
 			Timeout:  time.Second,
+			Source:   cli.FSID,
 			Logger:   logger,
 			OnFenced: fenced,
 		})

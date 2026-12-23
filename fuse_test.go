@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -85,6 +86,14 @@ func TestServeFuseMount(t *testing.T) {
 	dir1, wait1 := startFuse(t, ctx1, newCLI())
 	if !isMounted(t, dir1) {
 		t.Fatal("the directory is not a mount")
+	}
+	// The list of mounts names the file system.
+	mounts, err := os.ReadFile("/proc/self/mounts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mounts), "fuse "+dir1+" fuse.nfs4s3 ") {
+		t.Errorf("no mount of the device fuse at %s in:\n%s", dir1, mounts)
 	}
 	if err := os.WriteFile(filepath.Join(dir1, "file"), []byte("content"), 0o644); err != nil {
 		t.Fatal(err)

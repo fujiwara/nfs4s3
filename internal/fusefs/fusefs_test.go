@@ -716,3 +716,203 @@ func TestSetIDBitsAreCleared(t *testing.T) {
 	must(t, f.Close())
 	cleared("an open that truncates")
 }
+
+// names lists a directory as the kernel gives it, with "." and "..".
+func names(t *testing.T, dir string) []string {
+	t.Helper()
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	must(t, err)
+	defer unix.Close(fd)
+	var got []string
+	// A small buffer, so that a listing takes several requests.
+	buf := make([]byte, 1024)
+	for {
+		n, err := unix.Getdents(fd, buf)
+		must(t, err)
+		if n == 0 {
+			return got
+		}
+		for b := buf[:n]; len(b) > 0; {
+			reclen := int(b[16]) | int(b[17])<<8
+			name := b[19:reclen]
+			got = append(got, string(name[:bytes.IndexByte(name, 0)]))
+			b = b[reclen:]
+		}
+	}
+}
+
+// A listing has "." and ".." once, and every name once, however many
+// requests it takes.
+func TestListingHasDots(t *testing.T) {
+	e := mount(t)
+	must(t, os.Mkdir(e.path("d"), 0o755))
+	want := []string{".", ".."}
+	for i := range 300 {
+		name := fmt.Sprintf("file-%03d", i)
+		must(t, os.WriteFile(filepath.Join(e.path("d"), name), nil, 0o644))
+		want = append(want, name)
+	}
+	got := names(t, e.path("d"))
+	if !slices.Equal(got[:2], want[:2]) {
+		t.Errorf("the listing begins with %q", got[:2])
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("%d names, want %d: %q", len(got), len(want), got)
+	}
+	if got := names(t, e.dir); !slices.Equal(got, []string{".", "..", "d"}) {
+		t.Errorf("the root lists %q", got)
+	}
+	// ".." is the directory above.
+	up, err := os.Stat(filepath.Join(e.path("d"), ".."))
+	must(t, err)
+	root, err := os.Stat(e.dir)
+	must(t, err)
+	if !os.SameFile(up, root) {
+		t.Error("d/.. is not the root")
+	}
+}
+
+// The set-ID bits go with every change of the content by someone who is
+// not root, also with those that the kernel says nothing about.
+func TestSetIDBitsAreClearedByOtherChanges(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root keeps the bits")
+	}
+	e := mount(t)
+	p := e.path("f")
+	must(t, os.WriteFile(p, pattern(8192, 1), 0o644))
+	must(t, os.WriteFile(e.path("src"), pattern(8192, 2), 0o644))
+	// Without a bit for execution the bit of the group means something
+	// else and stays.
+	for name, change := range map[string]func(fd int) error{
+		"a direct write": func(int) error {
+			fd, err := unix.Open(p, unix.O_WRONLY|unix.O_DIRECT, 0)
+			if err != nil {
+				return err
+			}
+			defer unix.Close(fd)
+			// Direct I/O wants its memory aligned.
+			buf, err := unix.Mmap(-1, 0, 4096, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
+			if err != nil {
+				return err
+			}
+			defer unix.Munmap(buf)
+			_, err = unix.Pwrite(fd, buf, 0)
+			return err
+		},
+		"an allocation": func(fd int) error { return unix.Fallocate(fd, 0, 0, 16384) },
+		"a hole": func(fd int) error {
+			return unix.Fallocate(fd, unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE, 0, 4096)
+		},
+		"a copy": func(fd int) error {
+			src, err := unix.Open(e.path("src"), unix.O_RDONLY, 0)
+			if err != nil {
+				return err
+			}
+			defer unix.Close(src)
+			var in, out int64
+			_, err = unix.CopyFileRange(src, &in, fd, &out, 4096, 0)
+			return err
+		},
+	} {
+		must(t, os.Chmod(p, 0o644|os.ModeSetuid|os.ModeSetgid))
+		fd, err := unix.Open(p, unix.O_WRONLY, 0)
+		must(t, err)
+		if err := change(fd); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		must(t, unix.Close(fd))
+		// Only the mode is asked for, as stat(1) does for its %A: asked
+		// for more, the kernel gets all of it from the server again.
+		var st unix.Statx_t
+		must(t, unix.Statx(unix.AT_FDCWD, p, 0, unix.STATX_MODE, &st))
+		if st.Mode&(unix.S_ISUID|unix.S_ISGID) != unix.S_ISGID {
+			t.Errorf("mode %o after %s", st.Mode, name)
+		}
+	}
+}
+
+// Without a bit for execution the bit of the group stays only for a member
+// of the group of the file, as far as the kernel names their groups.
+func TestSetGroupIDOfAnotherGroup(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root keeps the bits")
+	}
+	groups, err := os.Getgroups()
+	must(t, err)
+	other := -1
+	for _, g := range groups {
+		if g != os.Getegid() {
+			other = g
+		}
+	}
+	if other < 0 {
+		t.Skip("needs a second group")
+	}
+	e := mount(t)
+	p := e.path("f")
+	must(t, os.WriteFile(p, pattern(8192, 1), 0o644))
+	must(t, os.Chown(p, -1, other))
+	must(t, os.Chmod(p, 0o644|os.ModeSetuid|os.ModeSetgid))
+	fd, err := unix.Open(p, unix.O_WRONLY, 0)
+	must(t, err)
+	must(t, unix.Fallocate(fd, 0, 0, 16384))
+	must(t, unix.Close(fd))
+	var st unix.Statx_t
+	must(t, unix.Statx(unix.AT_FDCWD, p, 0, unix.STATX_MODE, &st))
+	if st.Mode&(unix.S_ISUID|unix.S_ISGID) != 0 {
+		t.Errorf("mode %o after an allocation by someone of another group", st.Mode)
+	}
+}
+
+// A directory that is removed, or replaced by a rename, while a program
+// has it open still says what it is, with no link.
+func TestRemovedDirectoryThatIsOpen(t *testing.T) {
+	e := mount(t)
+	for name, remove := range map[string]func(dir string) error{
+		"removed": os.Remove,
+		"replaced": func(dir string) error {
+			other := e.path("other")
+			if err := os.Mkdir(other, 0o755); err != nil {
+				return err
+			}
+			// os.Rename refuses a directory as the target itself.
+			return unix.Rename(other, dir)
+		},
+	} {
+		dir := e.path("d-" + name)
+		must(t, os.Mkdir(dir, 0o750))
+		fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY, 0)
+		must(t, err)
+		if err := remove(dir); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		var st unix.Stat_t
+		if err := unix.Fstat(fd, &st); err != nil {
+			t.Errorf("%s: fstat: %v", name, err)
+		} else if st.Nlink != 0 || st.Mode != unix.S_IFDIR|0o750 {
+			t.Errorf("%s: %d links, mode %o", name, st.Nlink, st.Mode)
+		}
+		must(t, unix.Close(fd))
+	}
+}
+
+// A time that an inode cannot hold becomes the nearest that it can.
+func TestTimesOutOfRange(t *testing.T) {
+	e := mount(t)
+	p := e.path("f")
+	must(t, os.WriteFile(p, nil, 0o644))
+	// The year 3000, in seconds: os.Chtimes counts nanoseconds itself.
+	far := unix.Timespec{Sec: time.Date(3000, 1, 1, 0, 0, 0, 0, time.UTC).Unix()}
+	must(t, unix.UtimesNanoAt(unix.AT_FDCWD, p, []unix.Timespec{far, far}, 0))
+	// The kernel goes on showing the time that it was given. What the
+	// next mount will show is what the inode holds.
+	st, err := os.Stat(p)
+	must(t, err)
+	a, err := e.fs.GetAttr(context.Background(), st.Sys().(*syscall.Stat_t).Ino)
+	must(t, err)
+	if got := a.Mtime.UTC().Year(); got != 2262 {
+		t.Errorf("the year 3000 was stored as %v", a.Mtime.UTC())
+	}
+}

@@ -422,10 +422,14 @@ With `--fuse-mount` the process mounts the file system at a directory of its own
 - **No state of clients.** A node of the kernel is an inode. The front end keeps which files are open, and nothing else; there are no sessions, no leases, no grace period and nothing to reclaim.
 - **Permissions are checked by the kernel**, against the mode bits, before it asks. The file system layer takes the caller only as the owner of what is created. Root is root: there is no squashing.
 - **What is acknowledged.** A change of the namespace or of attributes waits for S3 as it does for NFS. Written data is in S3 when `fsync` returns and when `close` returns. `--async` weakens both as it does for NFS.
-- **Small writes are gathered by the kernel** in its page cache and sent together, a megabyte at a time; it sends them before a file is synced or closed. The set-ID bits of a file are cleared by the front end when the kernel says that a write, a truncation or a change of owner calls for it.
+- **Small writes are gathered by the kernel** in its page cache and sent together, a megabyte at a time; it sends them before a file is synced or closed. The set-ID bits of a file are cleared by the front end when the kernel says that a write, a truncation or a change of owner calls for it, and after an allocation, a hole or a copy by anyone but root, for which the kernel says nothing. The bit of the group goes when the group may execute the file, or when the one who changed it is neither root nor of that group by the one group that the kernel names. The kernel is told not to keep the attributes of a file that has such a bit: it does not ask for the mode again after those changes.
 - **A failing S3 is a slow file system**, as for NFS: a request waits until the store is reachable or the write buffer has room, and is not failed. A signal ends such a wait with `EINTR`; a request that is under way is finished.
 - **Locks** (`flock`, `fcntl`) are kept by the kernel. One host is all there is.
 - **Extended attributes** are those of the `user` namespace, the same that a client of NFS sees. Others are refused.
+- **A directory that is removed while open** is gone, unlike a file. The front end remembers what an open directory was, and answers a question for its attributes with that and no link.
+- **A listing has `.` and `..`**, and both can be looked up, so that the kernel can hand out file handles (`open_by_handle_at`) and find a file again that it has forgotten.
+- **The mount is named after the file system**: its device, as `/proc/mounts` and `df` show it, is the `--fs-id`, and its type is `fuse.nfs4s3`.
+- **Times** that an inode cannot hold, before 1678 or after 2262, become the nearest that it can.
 - **A file without a name** (`O_TMPFILE`) is an inode with no link and the mark of a file removed while open. Giving it a name removes the mark in the same commit.
 - **When the process ends**, it unmounts. While programs have files open, the directory is detached instead and their requests are answered until `--shutdown-timeout`. When the process dies, the mount is dead: programs get `ENOTCONN` until the next start, which clears the dead mount and mounts again. Their open files are gone; an NFS client would have waited and reclaimed.
 - **A start** deletes the files that were removed while open, or never named, before the last process stopped: nobody has them open any more.
@@ -597,7 +601,7 @@ The models are written by hand and are not connected to the code. Time is not in
 | A killed process | A server process is killed while clients write, and everything they were promised must be there |
 | Takeover | Starts with lost replies, rivals, gaps of the pipeline, standbys and chains |
 | NFSv4.1 conformance | pynfs, including its tests that restart the server, with a list of expected failures |
-| POSIX conformance | pjdfstest on a mount from a Linux client, and on a FUSE mount |
+| POSIX conformance | pjdfstest and xfstests on a mount from a Linux client, and on a FUSE mount |
 | A real client | A Linux client in a virtual machine: file operations, `git`, locks held across a restart of the server |
 | Long-running | Random operations checked against a model while S3 fails, the garbage collection runs and the server is killed and restarted, with and without a client ([ADR 0013](ADR/0013-long-running-test.md)) |
 

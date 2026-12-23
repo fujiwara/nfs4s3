@@ -12,4 +12,7 @@ import "github.com/hanwen/go-fuse/v2/fuse"
 // write, a truncation or a change of the owner. Otherwise the kernel asks
 // before every write whether the file has capabilities to drop, one
 // request for each write.
-const capabilities = fuse.CAP_WRITEBACK_CACHE | fuse.CAP_HANDLE_KILLPRIV_V2
+//
+// With export support the kernel can open a file by a handle of it that a
+// program kept: it looks up "." of the node, which is the inode.
+const capabilities = fuse.CAP_WRITEBACK_CACHE | fuse.CAP_HANDLE_KILLPRIV_V2 | fuse.CAP_EXPORT_SUPPORT
