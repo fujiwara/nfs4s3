@@ -110,9 +110,8 @@ func (fs *FS) Clone(ctx context.Context, cred Cred, src, srcOff, dst, dstOff, co
 	if buf != nil {
 		buf.mu.Lock()
 		size = max(size, chunksEnd(buf.dirty))
-		before := chunksBytes(buf.dirty)
-		buf.dirty = punchChunks(buf.dirty, dstOff, dstEnd)
-		fs.buffered.Add(chunksBytes(buf.dirty) - before)
+		chunks := punchChunks(buf.dirty, dstOff, dstEnd)
+		fs.setDirty(buf, chunks, chunksBytes(chunks))
 		buf.mtime = false
 		buf.mu.Unlock()
 	}

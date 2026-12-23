@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fujiwara/nfs4s3/internal/objstore"
 	"github.com/fujiwara/nfs4s3/internal/xdr"
 )
 
@@ -456,4 +457,37 @@ func TestVerify(t *testing.T) {
 	c.fail(ErrAttrnotsupp, putfh(fh), bad(opVerify, 70))
 	// Attributes that do not decode as sent are not the same.
 	c.fail(ErrNotSame, putfh(fh), bad(opVerify, attrSize))
+}
+
+// The lease of a client runs from the answer to its last request, not
+// from when the request came: a request that the object store kept
+// waiting for longer than the lease must not cost the client its state.
+func TestLeaseRunsFromTheAnswer(t *testing.T) {
+	clock := newFakeClock()
+	stores := newTestStores(t)
+	s := startTestServer(t, stores.open(t), Config{Now: clock.Now, LeaseTime: time.Hour})
+	c := s.connect(t, alice)
+	fh, id := c.createFile("f", shareAccessBoth, shareDenyNone)
+
+	// The upload of the write takes two hours.
+	var once sync.Once
+	stores.objs.SetHook(func(op objstore.Op, _ string) error {
+		if op == objstore.OpPut {
+			once.Do(func() { clock.advance(2 * time.Hour) })
+		}
+		return nil
+	})
+	var w writeResult
+	c.ok(putfh(fh), write(id, 0, fileSync4, pattern(100_000, 1), &w))
+	stores.objs.SetHook(nil)
+
+	s.srv.expireClients()
+	c.ok(putfh(fh), write(id, 0, fileSync4, pattern(10, 2), &w))
+
+	// From then on the lease runs as usual.
+	clock.advance(61 * time.Minute)
+	s.srv.expireClients()
+	if res := c.raw(1, c.sequence(c.seq+1, 0), putrootfh()); res.status != ErrBadsession {
+		t.Errorf("a request after the lease ran out: status %d", res.status)
+	}
 }

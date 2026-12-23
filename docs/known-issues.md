@@ -28,8 +28,8 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 - **When the process dies, programs lose their open files.** The mount is dead until the next start; an NFS client waits and goes on. A program in front of the mount has to be started again.
 - **A rename that must not replace, or that exchanges two names** (`renameat2` with `RENAME_NOREPLACE` or `RENAME_EXCHANGE`) fails with `EINVAL`. Programs fall back to a plain rename (`mv -n` checks first).
 - **`cp --reflink=always` fails**: the kernel has no way to ask a FUSE file system for a clone. `cp` without it copies with `copy_file_range`, which the server does itself, for large files in S3.
-- **Many threads that sync one file do not add up.** The kernel lets one of them at a time write to a file and sync it: 16 jobs with `fsync` on one file did 2,500 writes a second, on 16 files 7,900 (NFS over the loopback: 5,100 and 10,800).
-- **Small writes at random places of a large file, not synced, are a quarter of what NFS does** (5,200 a second against 19,000 in a virtual machine). Not explained. What was found on the way holds for NFS too: the buffer of a file is copied for every write to it, so a write costs more the more pieces of the file wait to be uploaded.
+- **Many threads that sync one file do not add up.** The kernel lets one of them at a time write to a file and sync it: 16 jobs with `fsync` on one file did 3,400 writes a second, on 16 files 7,800 (NFS over the loopback: 9,100 and 12,500).
+- **Small writes at random places of a large file, not synced, are six tenths of what NFS does** (11,700 a second against 19,600 in a virtual machine). Not explained.
 - **Only pjdfstest and the tests of the repository run on a FUSE mount.** xfstests does not yet, and nothing ran for longer than minutes.
 - **Not tried on macOS** (macFUSE), and not in a container, where it needs `/dev/fuse` and the right to mount.
 - **Measured in a virtual machine only**, against NFS over the loopback of the same machine ([ADR 0043](ADR/0043-fuse.md)).

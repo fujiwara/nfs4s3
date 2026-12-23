@@ -245,7 +245,7 @@ func TestWriteChunks(t *testing.T) {
 		// writes do not change data that was handed out.
 		before := slices.Clone(chunks)
 		snapshot := apply(make([]byte, 100), before)
-		chunks = writeChunks(chunks, uint64(off), []byte(data))
+		chunks, _ = writeChunks(chunks, uint64(off), []byte(data))
 		copy(want[off:], data)
 		for i := range data {
 			covered[off+i] = true

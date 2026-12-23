@@ -367,7 +367,7 @@ Opens, locks and sessions are in memory. Only the names of the clients that may 
 ### Clients and leases
 
 - A client is its owner ID. The same owner with another verifier is a client that restarted, and its old state is discarded.
-- The lease is `--lease-time` (90 s), renewed by every `SEQUENCE`. A client whose lease ran out loses its sessions, opens and locks at once; the server is not courteous. A client with a request in progress is not expired ([ADR 0005](ADR/0005-m3-open-state-and-leases.md)).
+- The lease is `--lease-time` (90 s), renewed by every `SEQUENCE` and again when its request is answered, so that it runs from the last answer. A client whose lease ran out loses its sessions, opens and locks at once; the server is not courteous. A client with a request in progress is not expired ([ADR 0005](ADR/0005-m3-open-state-and-leases.md)).
 - A client must send `RECLAIM_COMPLETE` before it is given a new open.
 
 ### Opens

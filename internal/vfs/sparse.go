@@ -74,9 +74,8 @@ func (fs *FS) Deallocate(ctx context.Context, cred Cred, ino, offset, length uin
 	if buf != nil {
 		buf.mu.Lock()
 		size = max(size, chunksEnd(buf.dirty))
-		before := chunksBytes(buf.dirty)
-		buf.dirty = punchChunks(buf.dirty, offset, end)
-		fs.buffered.Add(chunksBytes(buf.dirty) - before)
+		chunks := punchChunks(buf.dirty, offset, end)
+		fs.setDirty(buf, chunks, chunksBytes(chunks))
 		// The modification time set here is later than the buffered
 		// writes, so their flush must leave it alone.
 		buf.mtime = false

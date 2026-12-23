@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sort"
 	"sync"
 	"time"
 
@@ -37,47 +38,60 @@ func chunksEnd(chunks []chunk) uint64 {
 	return chunks[len(chunks)-1].end()
 }
 
-// writeChunks returns the sorted, non-overlapping chunks with data written
-// at off. The caller must not use data afterwards.
-func writeChunks(chunks []chunk, off uint64, data []byte) []chunk {
+// writeChunks writes data at off into the sorted, non-overlapping chunks,
+// which it changes in place, and returns them with the bytes they hold more
+// than before. The caller must not use data afterwards.
+//
+// It looks only at the chunks that the write touches: a file that is
+// written at random places has tens of thousands of them between two
+// flushes, and every write would pay for all.
+func writeChunks(chunks []chunk, off uint64, data []byte) ([]chunk, int64) {
 	end := off + uint64(len(data))
-	out := make([]chunk, 0, len(chunks)+2)
-	placed := false
-	place := func() {
-		if placed {
-			return
+	// The chunks from..to are those that the write overlaps.
+	from := sort.Search(len(chunks), func(i int) bool { return chunks[i].end() > off })
+	to := from + sort.Search(len(chunks)-from, func(i int) bool { return chunks[from+i].off >= end })
+	added := int64(len(data))
+	var (
+		put     [3]chunk
+		n       int
+		tail    chunk
+		hasTail bool
+	)
+	for _, c := range chunks[from:to] {
+		added -= int64(len(c.data))
+		if c.off < off {
+			// Cap the head so that growing it cannot write into
+			// bytes its tail still uses.
+			h := off - c.off
+			put[n] = chunk{c.off, c.data[:h:h]}
+			n++
+			added += int64(h)
 		}
-		placed = true
-		// Grow the previous chunk when the write continues it, so that
-		// sequential writes become few large extents.
-		if n := len(out); n > 0 && out[n-1].end() == off && len(out[n-1].data)+len(data) <= MaxExtentSize {
-			out[n-1].data = append(out[n-1].data, data...)
-			return
-		}
-		out = append(out, chunk{off, data})
-	}
-	for _, c := range chunks {
-		switch {
-		case c.end() <= off:
-			out = append(out, c)
-		case c.off >= end:
-			place()
-			out = append(out, c)
-		default:
-			if c.off < off {
-				// Cap the head so that growing it cannot write
-				// into bytes its tail still uses.
-				n := off - c.off
-				out = append(out, chunk{c.off, c.data[:n:n]})
-			}
-			place()
-			if c.end() > end {
-				out = append(out, chunk{end, c.data[end-c.off:]})
-			}
+		if c.end() > end {
+			tail, hasTail = chunk{end, c.data[end-c.off:]}, true
+			added += int64(len(tail.data))
 		}
 	}
-	place()
-	return out
+	// Grow the chunk before when the write continues it, so that
+	// sequential writes become few large extents.
+	var before *chunk
+	switch {
+	case n > 0:
+		before = &put[n-1]
+	case from > 0:
+		before = &chunks[from-1]
+	}
+	if before != nil && before.end() == off && len(before.data)+len(data) <= MaxExtentSize {
+		before.data = append(before.data, data...)
+	} else {
+		put[n] = chunk{off, data}
+		n++
+	}
+	if hasTail {
+		put[n] = tail
+		n++
+	}
+	return slices.Replace(chunks, from, to, put[:n]...), added
 }
 
 // truncateChunks drops the buffered bytes from size on.
@@ -104,6 +118,9 @@ type fileBuf struct {
 	mu       sync.Mutex
 	dirty    []chunk // written since the last flush started
 	flushing []chunk // being flushed; dirty lies on top of it
+	// The bytes that dirty and flushing hold, kept beside them so that
+	// nobody has to add them up.
+	dirtyBytes, flushingBytes int64
 
 	// What the buffered writes do to the attributes of the file once
 	// they are flushed.
@@ -164,14 +181,20 @@ func (fs *FS) unlockBuffer(ino uint64, b *fileBuf) {
 	b.flushMu.Unlock()
 }
 
+// setDirty replaces the chunks written since the last flush started, which
+// hold the given number of bytes. The caller holds the lock of the buffer.
+func (fs *FS) setDirty(b *fileBuf, chunks []chunk, bytes int64) {
+	fs.buffered.Add(bytes - b.dirtyBytes)
+	b.dirty, b.dirtyBytes = chunks, bytes
+}
+
 // truncateBuffer drops the buffered writes of a file from size on. The
 // caller holds the buffer.
 func (fs *FS) truncateBuffer(b *fileBuf, size uint64) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	before := chunksBytes(b.dirty)
-	b.dirty = truncateChunks(b.dirty, size)
-	fs.buffered.Add(chunksBytes(b.dirty) - before)
+	chunks := truncateChunks(b.dirty, size)
+	fs.setDirty(b, chunks, chunksBytes(chunks))
 }
 
 // visibleAttr returns the attributes of an inode as clients must see them:
@@ -195,7 +218,7 @@ func (fs *FS) visibleAttr(n *inode) Attr {
 	attr.Size = max(attr.Size, chunksEnd(b.dirty), chunksEnd(b.flushing))
 	// What is buffered may replace what is stored, so this can count
 	// bytes twice until the flush; never more than the file is long.
-	attr.Used = min(attr.Size, attr.Used+uint64(chunksBytes(b.dirty)+chunksBytes(b.flushing)))
+	attr.Used = min(attr.Size, attr.Used+uint64(b.dirtyBytes+b.flushingBytes))
 	attr.Change = max(attr.Change, b.change)
 	if b.wtime > n.Ctime {
 		attr.Ctime = time.Unix(0, b.wtime)
@@ -276,9 +299,8 @@ func (fs *FS) Write(ctx context.Context, cred Cred, ino, offset uint64, data []b
 	// buffer cannot be forgotten as empty in between.
 	b.mu.Lock()
 	fs.bufMu.Unlock()
-	before := chunksBytes(b.dirty)
-	b.dirty = writeChunks(b.dirty, offset, slices.Clone(data))
-	fs.buffered.Add(chunksBytes(b.dirty) - before)
+	chunks, added := writeChunks(b.dirty, offset, slices.Clone(data))
+	fs.setDirty(b, chunks, b.dirtyBytes+added)
 	b.wtime = fs.now()
 	b.mtime = true
 	b.change = fs.nextChange()
@@ -522,6 +544,7 @@ func (fs *FS) commit(ctx context.Context, ino uint64) error {
 		return fs.persisted(ctx)
 	}
 	b.flushing, b.dirty = b.dirty, nil
+	b.flushingBytes, b.dirtyBytes = b.dirtyBytes, 0
 	chunks := b.flushing
 	pending := pendingAttr{wtime: b.wtime, mtime: b.mtime, change: b.change, killPriv: b.killPriv}
 	b.mu.Unlock()
@@ -530,9 +553,9 @@ func (fs *FS) commit(ctx context.Context, ino uint64) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if done {
-		fs.buffered.Add(-chunksBytes(b.flushing))
+		fs.buffered.Add(-b.flushingBytes)
 		fs.room.signal()
-		b.flushing = nil
+		b.flushing, b.flushingBytes = nil, 0
 		if len(b.dirty) == 0 {
 			// Nothing was written meanwhile, so the inode now
 			// holds all that the buffer said about it.
@@ -541,13 +564,16 @@ func (fs *FS) commit(ctx context.Context, ino uint64) error {
 		return err
 	}
 	// Put the chunks back below what has been written meanwhile.
-	before := chunksBytes(b.flushing) + chunksBytes(b.dirty)
-	merged := b.flushing
+	merged, bytes := b.flushing, b.flushingBytes
 	for _, c := range b.dirty {
-		merged = writeChunks(merged, c.off, c.data)
+		var added int64
+		merged, added = writeChunks(merged, c.off, c.data)
+		bytes += added
 	}
-	b.dirty, b.flushing = merged, nil
-	fs.buffered.Add(chunksBytes(merged) - before)
+	// What the two held together is counted as buffered already.
+	b.dirtyBytes += b.flushingBytes
+	b.flushing, b.flushingBytes = nil, 0
+	fs.setDirty(b, merged, bytes)
 	return err
 }
 
