@@ -309,9 +309,15 @@ func (fs *FS) Link(ctx context.Context, cred Cred, ino, dir uint64, name string)
 	} else if found {
 		return ChangeInfo{}, ErrExist
 	}
+	var b metastore.Batch
 	if n.Nlink == 0 {
-		// Removed, and only kept for those who have it open.
-		return ChangeInfo{}, ErrNotExist
+		// Removed, and only kept for those who have it open; or made
+		// without a name, which the kernel tells apart for a mount of
+		// its own and no client of NFS can ask for.
+		if !cred.Checked || !fs.held(ino) {
+			return ChangeInfo{}, ErrNotExist
+		}
+		b.Delete(orphanKey(ino))
 	}
 	if n.Nlink >= MaxLinks {
 		return ChangeInfo{}, ErrTooManyLink
@@ -322,7 +328,6 @@ func (fs *FS) Link(ctx context.Context, cred Cred, ino, dir uint64, name string)
 	fs.touchModified(d)
 	cinfo.After = d.Change
 
-	var b metastore.Batch
 	putInode(&b, n)
 	putInode(&b, d)
 	b.Put(direntKey(dir, name), dirent{Ino: ino, Type: n.Type}.encode())

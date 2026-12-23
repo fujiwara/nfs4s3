@@ -4,7 +4,7 @@ This document describes the current design of nfs4s3. The decisions and their re
 
 ## Overview
 
-nfs4s3 is an NFSv4.1 and NFSv4.2 server, written in Go, that runs as a single process and keeps a file system in an S3 bucket. S3 is the only durable store. Metadata is an ordered key-value store, held in a SQLite database that is replicated to S3; file data is in immutable segments in S3. The local disk holds a working copy of the metadata and caches, all of which are rebuilt from S3, so the machine is disposable.
+nfs4s3 is an NFSv4.1 and NFSv4.2 server, written in Go, that runs as a single process and keeps a file system in an S3 bucket. S3 is the only durable store. Metadata is an ordered key-value store, held in a SQLite database that is replicated to S3; file data is in immutable segments in S3. The local disk holds a working copy of the metadata and caches, all of which are rebuilt from S3, so the machine is disposable. Instead of serving NFS, the process can mount the file system on its own host through FUSE.
 
 ### What it promises
 
@@ -21,10 +21,12 @@ nfs4s3 is an NFSv4.1 and NFSv4.2 server, written in Go, that runs as a single pr
 - Share reservations and byte-range locks.
 - One file system per process. Several file systems are several processes, each with its own key prefix.
 - `AUTH_SYS` and `AUTH_NONE`.
+- Instead of NFS, a [FUSE](#fuse) mount on the host of the process.
 
 ### Not in scope
 
 - More than one serving node. A standby prepares to take over and serves nothing.
+- NFS and a FUSE mount from one process.
 - NFSv3, NFSv4.0, NFSv4.2.
 - Delegations, pNFS.
 - Kerberos, RPC over TLS.
@@ -398,7 +400,24 @@ A record stands for "this client may hold something that nobody else was given s
 
 ### Files removed while open
 
-When the last name of an open file is removed, the inode stays with no links, and the same commit marks it. The file is read and written as before. The last close deletes the inode, its extents and the mark in one commit. Marked files that are left after a restart are deleted at the end of the grace period, when clients have had their chance to reclaim their opens ([ADR 0005](ADR/0005-m3-open-state-and-leases.md), [ADR 0006](ADR/0006-m4-locks-grace-and-reclaim.md)).
+When the last name of an open file is removed, the inode stays with no links, and the same commit marks it. The file is read and written as before. The last close deletes the inode, its extents and the mark in one commit. Marked files that are left after a restart are deleted at the end of the grace period, when clients have had their chance to reclaim their opens; with a FUSE mount, at the start ([ADR 0005](ADR/0005-m3-open-state-and-leases.md), [ADR 0006](ADR/0006-m4-locks-grace-and-reclaim.md)).
+
+## FUSE
+
+With `--fuse-mount` the process mounts the file system at a directory of its own host instead of serving NFS ([ADR 0043](ADR/0043-fuse.md)). It is for a program that runs on that host and works on files: an S3 gateway, an SFTP server, a batch job. Everything below the front end is the same: what is stored where, what waits for S3, takeover and fencing, the garbage collection, the standby.
+
+- **One or the other.** A process serves NFS or mounts through FUSE. The kernel of the host caches names, attributes and data of the mount, and nothing would tell it of a change that came in over NFS.
+- **No state of clients.** A node of the kernel is an inode. The front end keeps which files are open, and nothing else; there are no sessions, no leases, no grace period and nothing to reclaim.
+- **Permissions are checked by the kernel**, against the mode bits, before it asks. The file system layer takes the caller only as the owner of what is created. Root is root: there is no squashing.
+- **What is acknowledged.** A change of the namespace or of attributes waits for S3 as it does for NFS. Written data is in S3 when `fsync` returns and when `close` returns. `--async` weakens both as it does for NFS.
+- **Small writes are gathered by the kernel** in its page cache and sent together, a megabyte at a time; it sends them before a file is synced or closed. The set-ID bits of a file are cleared by the front end when the kernel says that a write, a truncation or a change of owner calls for it.
+- **A failing S3 is a slow file system**, as for NFS: a request waits until the store is reachable or the write buffer has room, and is not failed. A signal ends such a wait with `EINTR`; a request that is under way is finished.
+- **Locks** (`flock`, `fcntl`) are kept by the kernel. One host is all there is.
+- **Extended attributes** are those of the `user` namespace, the same that a client of NFS sees. Others are refused.
+- **A file without a name** (`O_TMPFILE`) is an inode with no link and the mark of a file removed while open. Giving it a name removes the mark in the same commit.
+- **When the process ends**, it unmounts. While programs have files open, the directory is detached instead and their requests are answered until `--shutdown-timeout`. When the process dies, the mount is dead: programs get `ENOTCONN` until the next start, which clears the dead mount and mounts again. Their open files are gone; an NFS client would have waited and reclaimed.
+- **A start** deletes the files that were removed while open, or never named, before the last process stopped: nobody has them open any more.
+- **Fenced**, the process unmounts and ends, as a server of NFS does.
 
 ## VFS
 
@@ -411,7 +430,7 @@ A file handle holds a version, the ID of the file system, the inode number, the 
 - Regular files, directories, symbolic links, FIFOs, sockets and device files. Hard links, but not to directories.
 - A rename replaces an existing target of a fitting type, within a directory and across directories. A directory cannot be moved below itself.
 - Names are up to 255 bytes.
-- Permissions are checked against the mode bits with the credentials of the request, after root squash: UID 0 and GID 0 become 65534 unless `--no-root-squash` is given.
+- For NFS, permissions are checked against the mode bits with the credentials of the request, after root squash: UID 0 and GID 0 become 65534 unless `--no-root-squash` is given. For a FUSE mount the kernel has checked them.
 - The owner of a file may always read and write it, because NFS clients check permissions at open. Whoever may execute a file may read it, because a client reads a program to run it and the server cannot tell that from another read. Sticky directories, set-group-ID directories, and the rules for changing owner, group, mode and times follow Linux. A write by anyone but root clears the set-ID bits, and so does a request that sets the owner or the group of a file, also to what they are ([ADR 0003](ADR/0003-m1-vfs.md), [ADR 0034](ADR/0034-permissions-found-by-xfstests.md)).
 
 ### Locking inside the server
@@ -517,6 +536,7 @@ Every setting is a flag with an environment variable. There is no configuration 
 | `--buffer-limit`, `--cache-memory`, `--cache-disk` | 256 MiB, 256 MiB, 1 GiB | Memory and disk for data |
 | `--gc-interval`, `--gc-grace`, `--gc-stray-age` | 10 min, 1 h, 24 h | The garbage collection |
 | `--standby` | off | Follow and wait instead of serving |
+| `--fuse-mount` | | Mount at this directory through FUSE instead of serving NFS |
 
 The inline threshold decides the size of the metadata database, and with it the time of a start; see [sizing.md](sizing.md).
 
@@ -525,7 +545,7 @@ The inline threshold decides the size of the metadata database, and with it the 
 | Command | |
 | --- | --- |
 | `init` | Creates an empty file system: its identity and its root directory |
-| `serve` | Serves the file system. Takes it over from a server that serves it |
+| `serve` | Serves the file system over NFS, or mounts it through FUSE. Takes it over from a server that serves it |
 | `fsck` | Checks the consistency of the file system and changes nothing. It reads a snapshot of the metadata without becoming the writer, so a running server is not disturbed. `--verify-data` also downloads every segment and verifies its checksums ([ADR 0010](ADR/0010-fsck.md)) |
 | `gc` | Runs the garbage collection until nothing is left to do, without serving and without the grace time. It takes the file system over, so a running server stops |
 
@@ -563,7 +583,7 @@ The models are written by hand and are not connected to the code. Time is not in
 | A killed process | A server process is killed while clients write, and everything they were promised must be there |
 | Takeover | Starts with lost replies, rivals, gaps of the pipeline, standbys and chains |
 | NFSv4.1 conformance | pynfs, including its tests that restart the server, with a list of expected failures |
-| POSIX conformance | pjdfstest on a mount from a Linux client |
+| POSIX conformance | pjdfstest on a mount from a Linux client, and on a FUSE mount |
 | A real client | A Linux client in a virtual machine: file operations, `git`, locks held across a restart of the server |
 | Long-running | Random operations checked against a model while S3 fails, the garbage collection runs and the server is killed and restarted, with and without a client ([ADR 0013](ADR/0013-long-running-test.md)) |
 

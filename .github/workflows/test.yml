@@ -22,9 +22,17 @@ jobs:
           go-version: ${{ matrix.go }}
         id: go
 
+      - name: Install FUSE
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends fuse3
+
       - name: Build & Test
         # Tests talk to an S3 server in a container, which the cache of
         # test results knows nothing about: always run them.
+        # The tests that mount through FUSE must not be skipped here.
+        env:
+          NFS4S3_REQUIRE_FUSE: "1"
         run: |
           go test -count=1 -race ./...
 

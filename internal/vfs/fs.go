@@ -302,6 +302,8 @@ type FS struct {
 	bufMu    sync.Mutex
 	bufs     map[uint64]*fileBuf
 	buffered atomic.Int64
+	// room tells those who wait for the buffer to shrink.
+	room broadcast
 
 	packer *packer
 	// flushNow wakes the background flush before its time.

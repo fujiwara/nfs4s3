@@ -26,7 +26,7 @@
 
 - `make test` before every commit. It needs docker for the S3 server; without docker those tests are skipped, not passed.
 - A test for a guarantee must fail when the code that gives the guarantee is removed. Check that once.
-- The tests with a client (`make test-linux-client`, `test-freebsd-client`, `test-macos-client`, `test-pjdfstest`, `test-cthon`, `test-nfstest`, `test-xfstests`, `test-pynfs`, `test-soak`) need KVM, or a Mac for `test-macos-client`, and take long. Run the ones a change touches; all of them run weekly in the `long test` workflow.
+- The tests with a client (`make test-linux-client`, `test-freebsd-client`, `test-macos-client`, `test-pjdfstest`, `test-fuse-pjdfstest`, `test-cthon`, `test-nfstest`, `test-xfstests`, `test-pynfs`, `test-soak`) need KVM, or a Mac for `test-macos-client`, and take long. Run the ones a change touches; all of them run weekly in the `long test` workflow.
 - To see the latency of a real S3 locally, put the proxy in front: `S3FAULT_ARGS="-delay-reply 50ms"`.
 
 ## Tests that fail now and then
@@ -39,6 +39,7 @@ A test that fails on a busy runner and passes when it runs again hides the failu
 - A writer, a server or a client that the test replaced and has no more use for is stopped before the test counts what is left. One that goes on does things whenever it likes.
 - Work that runs on the clock (compaction, the garbage collection, flushes, checks for fencing) is off unless the test is about it, and then the test starts it itself or waits for it.
 - Sleeping to see that something does *not* happen is fine: on a slow machine it sees less, and does not fail.
+- A test that mounts through FUSE does not start a program, and does not map a file of the mount, while its own process has a file of that mount open. The process answers the kernel for the mount, and both hold it until the kernel is answered: with a garbage collection at that moment the test hangs, and cannot be killed. Another process holds the files.
 
 `make test-stress` runs the tests of every package with the race detector, several copies at once on two CPUs, which makes such a test fail within minutes. Run it for the package of a test that is new or changed and has goroutines, waits or timeouts in it (`STRESS_PACKAGES=./internal/vfs`, `RUN=TestName`, `COUNT=20`). All packages run weekly in the `long test` workflow. When a test fails there or on a runner, do not only run it again: make it fail with the script, find which of the above it does, and fix that.
 

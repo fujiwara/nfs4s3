@@ -17,6 +17,8 @@
 #   S3_BUCKET     use this bucket of a real S3 instead of an S3 server in a container
 #   S3FAULT_ARGS  arguments for the s3fault proxy between the server and S3,
 #                 such as "-delay-reply 50ms -fault SlowDown:1%"
+#   VM_MEMORY     memory of the virtual machine in MiB (default 2048), and
+#   VM_CPUS       its processors (default 2), for a script that runs a server in it
 #   KEEP          set to keep the work directory for inspection
 set -euo pipefail
 
@@ -73,6 +75,13 @@ admin_port=$(free_port)
 # shellcheck disable=SC2086
 start_nfs --no-root-squash --admin-listen "127.0.0.1:$admin_port" ${SERVE_ARGS:-}
 
+# Where a server in the guest finds the S3 of the test, through the proxy
+# when there is one.
+s3_guest_port=
+for arg in "${s3_args[@]}"; do
+    case $arg in http://127.0.0.1:*) s3_guest_port=${arg##*:} ;; esac
+done
+
 # The seed that cloud-init fetches: it runs the guest script and powers off.
 seed=$work/seed
 mkdir "$seed"
@@ -90,11 +99,13 @@ write_files:
     encoding: b64
     content: $(base64 --wrap=0 "$root/scripts/linux-client-lib.sh")
 runcmd:
-  - [bash, -c, "NFS_PORT=$nfs_port HTTP_PORT=$http_port NFS_VERS=${NFS_VERS:-4.1} ${GUEST_ENV:-} /root/guest.sh >/root/guest.log 2>&1; rc=\$?; (cat /root/guest.log; dmesg | grep -i nfs | tail -n 20; echo NFS4S3-TEST-EXIT=\$rc) >/dev/ttyS0; poweroff -f"]
+  - [bash, -c, "NFS_PORT=$nfs_port HTTP_PORT=$http_port S3_PORT=$s3_guest_port NFS_VERS=${NFS_VERS:-4.1} ${GUEST_ENV:-} /root/guest.sh >/root/guest.log 2>&1; rc=\$?; (cat /root/guest.log; dmesg | grep -i nfs | tail -n 20; echo NFS4S3-TEST-EXIT=\$rc) >/dev/ttyS0; poweroff -f"]
 YAML
 } >"$seed/user-data"
 touch "$seed/vendor-data"
 # Files that guest scripts fetch.
+# The server itself, for the scripts that run one in the guest.
+cp "$work/nfs4s3" "$seed/nfs4s3"
 cp "$root"/scripts/linux-client-*.py "$seed/"
 python3 "$root/scripts/test-httpd.py" "$http_port" "$seed" "$work" >"$work/http.log" 2>&1 &
 pids+=($!)
@@ -108,7 +119,7 @@ if [ "$(qemu-img info --output=json "$work/disk.qcow2" | python3 -c 'import json
     qemu-img resize -q "$work/disk.qcow2" 8G
 fi
 echo "booting the virtual machine (log: $work/console.log)"
-timeout "$timeout" qemu-system-x86_64 -enable-kvm -cpu host -m 2048 -smp 2 \
+timeout "$timeout" qemu-system-x86_64 -enable-kvm -cpu host -m "${VM_MEMORY:-2048}" -smp "${VM_CPUS:-2}" \
     -display none -serial "file:$work/console.log" \
     -drive "file=$work/disk.qcow2,if=virtio" \
     -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
