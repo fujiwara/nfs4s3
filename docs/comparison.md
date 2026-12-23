@@ -2,18 +2,19 @@
 
 For someone who wants to know whether `nfs4s3` fits, and what it costs in speed against what else there is. The measurements behind it, with what went wrong and what is not understood, are in [bench-results.md](bench-results.md).
 
-- **`nfs4s3`**: commit [`7e6d0f4ab70c790ed5f240098049bfeeb66cf678`](https://github.com/fujiwara/nfs4s3/commit/7e6d0f4ab70c790ed5f240098049bfeeb66cf678), measured on 2026-12-20.
-- **The others**: measured on 2026-12-18 on the same instances. ZeroFS 2.3.7, Mountpoint for Amazon S3 1.26.0, Amazon EFS (General Purpose, Elastic throughput), an EBS gp3 volume at its baseline (3,000 IOPS, 125 MiB/s).
+- **`nfs4s3`**: where every change waits for S3, commit [`78fd8c7`](https://github.com/fujiwara/nfs4s3/commit/78fd8c7), measured on 2026-12-22; with `--async all`, commit [`60e9c76c415f39b6e0d7f6f1d24cf3b696f36644`](https://github.com/fujiwara/nfs4s3/commit/60e9c76c415f39b6e0d7f6f1d24cf3b696f36644), measured on 2026-12-23. The second reads its metadata faster ([ADR 0041](ADR/0041-reads-of-the-metadata.md)), which changes little where a write waits for S3. The takeover is that of 2026-12-20.
+- **The others**: measured on 2026-12-22 and 2026-12-23 on the same instances. ZeroFS 2.3.7, Mountpoint for Amazon S3 1.26.0, Amazon EFS (General Purpose, Elastic throughput), and the NFS server of Linux on an EBS gp3 volume at its baseline (ext4, 3,000 IOPS, 125 MiB/s).
 - **Where**: one availability zone of `ap-northeast-1`. Server `m7gd.xlarge`, client `c7g.xlarge`, Ubuntu 26.04 (kernel 7.0), fio 3.41. A request to S3 takes 20 to 40 ms there.
 
 `nfs4s3` is work in progress, and this is a benchmark of hours on one day: see [what this does not say](#what-this-does-not-say).
 
 ## In short
 
-- **If every change must be in durable storage when it is acknowledged**, `nfs4s3` does 25 synced writes a second per writer: each is a request to S3. EFS does 116, a local volume 376. Use `nfs4s3` here for what writes large or seldom, not for a database.
-- **With the same promise on S3, `nfs4s3` is 8 to 20 times faster than ZeroFS** with `sync_writes`.
-- **If a crash of the server may cost the last seconds** (`--async all`), `nfs4s3` unpacks and commits a source tree three to seven times faster than EFS, and is level with or ahead of ZeroFS.
-- **Large files are read at 280 to 550 MiB/s**, about what EFS gives; Mountpoint, which is not a POSIX file system, reads and writes whole files at 1 GiB/s.
+- **If every change must be in durable storage when it is acknowledged**, `nfs4s3` does 24 synced writes a second per writer: each is a request to S3. EFS does 115, the NFS server of Linux on a volume 351. Use `nfs4s3` here for what writes large or seldom, not for a database.
+- **With the same promise on S3, `nfs4s3` is 6 to 22 times faster than ZeroFS** with `sync_writes`.
+- **If a crash of the server may cost the last seconds** (`--async all`), `nfs4s3` unpacks and commits a source tree three to seven times faster than EFS, and is level with or ahead of ZeroFS. The NFS server of Linux on a volume, which then promises as little, is two to four times faster again.
+- **Large files are read at 230 to 460 MiB/s**, about what EFS gives; Mountpoint, which is not a POSIX file system, reads and writes whole files at 1 GiB/s.
+- **What the server has in its cache is read in 0.33 ms**, 3,000 reads a second one at a time and 25,000 with 16 under way; EFS does 440 and 33,000, the NFS server of Linux 5,500 and 58,000.
 - **The server is one process and can be replaced**: a standby takes over in half a second, and a Linux client goes on after 3 s without an error.
 
 ## What is compared
@@ -26,9 +27,10 @@ For someone who wants to know whether `nfs4s3` fits, and what it costs in speed 
 | **ZeroFS** | The same with its defaults | on the server, in S3 later | yes |
 | **Amazon EFS** | The managed NFS service | in EFS, in several zones | yes |
 | **Mountpoint for Amazon S3** | A FUSE client that shows a bucket as files | in S3 once the file is closed | no: whole files are created and read; in an ordinary bucket nothing is renamed or changed in place |
-| **EBS gp3** | A volume with ext4, on the client itself | on the volume, in one zone | yes, but for one machine |
+| **Linux NFS server on gp3** | The NFS server of the kernel on a volume with ext4, exported `sync` | on the volume, in one zone | yes |
+| **Linux NFS server on gp3, `async`** | The same, exported `async` | in the memory of the server, on the volume later | yes |
 
-Only rows with the same answer in the third column can be compared for speed. EBS is there as a yardstick: it is not shared and does not leave its zone.
+Only rows with the same answer in the third column can be compared for speed. The NFS server of Linux is there as a yardstick for a file system behind a network: its volume does not leave its zone, has a size that is chosen, and goes with its server.
 
 ## Writes that must be safe
 
@@ -36,9 +38,9 @@ A program writes 4 KiB and calls `fsync`, again and again: a database, a log tha
 
 ![Writes that are safe when acknowledged](img/durable-writes.svg)
 
-- `nfs4s3` needs one `PUT` to S3 per synced write, 35 to 40 ms. That is the floor of anything that keeps its promise in S3, and why EFS and a volume are 5 to 15 times faster.
-- Writers do not wait for each other: 16 of them get 167 a second together, and 267 with `--commit-pipeline 8`.
-- ZeroFS with `sync_writes` takes 116 ms and more per write.
+- `nfs4s3` needs one `PUT` to S3 per synced write, 35 to 40 ms. That is the floor of anything that keeps its promise in S3, and why EFS and a volume are 5 to 16 times faster.
+- Writers do not wait for each other: 16 of them get 166 a second together, and 269 with `--commit-pipeline 8`.
+- ZeroFS with `sync_writes` takes 117 ms and more per write.
 
 The same job when the server may answer first and upload later:
 
@@ -50,10 +52,11 @@ What `nfs4s3` acknowledged in the last second, or the last five for file data, i
 
 ![Large files](img/sequential.svg)
 
-- Writing is bounded by the upload: 160 MiB/s, or 270 with `--async all`.
-- Reading from S3 with one reader is 280 MiB/s and scales with readers to what the instance carries. Read again, it comes from the cache of the server at 590 MiB/s.
+- Writing is bounded by the upload: 160 MiB/s, or 240 with `--async all`.
+- Reading from S3 with one reader is 230 to 250 MiB/s and nearly twice that with four. Read again, it comes from the cache of the server at 590 MiB/s.
 - Mountpoint is the fastest by far, for what it does: whole objects, written once.
-- "Read from storage" is the first read after the server started with empty caches. For ZeroFS the two runs of that day differed, so a range is given.
+- "Read from storage" is the first read after the server started with empty caches. For `nfs4s3` it is the range of two days.
+- The volume of the NFS server of Linux gives 125 MiB/s; a faster volume costs more and reads faster.
 
 ### Random reads
 
@@ -61,13 +64,17 @@ What `nfs4s3` acknowledged in the last second, or the last five for file data, i
 
 | | One at a time | 16 at a time |
 |---|---:|---:|
-| `nfs4s3`, not in the cache of the server | 14 | 6,500 |
-| `nfs4s3`, in the cache | 3,000 | 10,100 |
-| Amazon EFS | 347 | 7,128 |
-| Mountpoint for S3 | 9 | 10 |
-| EBS gp3 | 1,766 | 3,000 (its limit) |
+| `nfs4s3`, not in the cache of the server | 11 | 13,400 |
+| `nfs4s3`, in the cache | 3,018 | 25,283 |
+| ZeroFS over NFS | 295 | 1,954 |
+| Amazon EFS, the first run | 336 | 5,398 |
+| Amazon EFS, again | 441 | 33,113 |
+| Mountpoint for S3 | 12 | 11 |
+| Mountpoint for S3 with its cache, again | 209 | 212 |
+| Linux NFS server on gp3, from the volume | 1,341 | 3,000 (its limit) |
+| Linux NFS server on gp3, from its memory | 5,483 | 58,346 |
 
-A read of data that `nfs4s3` has not cached fetches a block of 1 MiB from S3, 70 ms. After that it is local. The cache was 1 GiB of memory and 10 GiB of disk here; a working set that fits is served like the second row.
+A read of data that `nfs4s3` has not cached fetches a block of 1 MiB from S3, 70 to 90 ms. After that it is local. The cache was 1 GiB of memory and 10 GiB of disk here; a working set that fits is served like the second row.
 
 ## Many small files
 
@@ -75,15 +82,16 @@ Seconds per 1,000 files, one process, a file of 4 KiB each:
 
 | | Created | Removed |
 |---|---:|---:|
-| `nfs4s3` | 82 | 41 |
-| `nfs4s3 --async namespace` | 44 | 0.7 |
+| `nfs4s3` | 84 | 42 |
+| `nfs4s3 --async namespace` | 42 | 0.8 |
 | `nfs4s3 --async all` | 1.7 | 0.7 |
-| ZeroFS, `sync_writes` | 900 | 570 |
-| ZeroFS over NFS | 1.9 | 1.5 |
-| ZeroFS over 9P | 9.5 | 0.8 |
-| Amazon EFS | 8.0 | 3.4 |
-| Mountpoint for S3 | 334 | 77 |
-| EBS gp3 | 0.1 | 0.01 |
+| ZeroFS, `sync_writes` | 950 | 520 |
+| ZeroFS over NFS | 2.1 | 1.4 |
+| ZeroFS over 9P | 9.8 | 0.9 |
+| Amazon EFS | 8.3 | 3.6 |
+| Mountpoint for S3 | 321 | 75 |
+| Linux NFS server on gp3 | 5.4 | 2.3 |
+| Linux NFS server on gp3, `async` | 0.8 | 0.2 |
 
 - By default every create and remove is in S3 before the next begins: two requests per file that is written, one per file that is removed. Eight processes together create 1,000 files in 25 s.
 - `--async namespace` keeps `fsync` honest and gives up the wait for creates, removes and renames.
@@ -92,7 +100,7 @@ A source tree is the same at scale: Linux 6.8, 85,000 files in 5,000 directories
 
 ![A source tree](img/tree.svg)
 
-`git status` on that tree takes 17 s on `nfs4s3`, 12 s on EFS, 55 s on ZeroFS over NFS. Where every change waits for S3, `nfs4s3` writes about four files a second per process, and the tree was not run.
+`git status` asks about every file, from up to 20 threads. Where every change waits for S3, `nfs4s3` writes about four files a second per process, and the tree was not run.
 
 ## Starting and replacing the server
 
@@ -101,10 +109,10 @@ A source tree is the same at scale: Linux 6.8, 85,000 files in 5,000 directories
 | Metadata database | A start | A standby takes over |
 |---|---:|---:|
 | 0.5 MB | 0.6 to 0.8 s | 0.5 s |
-| 63 MB | 1.6 s | 0.5 s |
-| 1.3 GB | 27 to 38 s | 0.5 s |
+| 60 MB | 1.6 s | 0.5 s |
+| 1.4 GB | 29 to 47 s | 0.5 s |
 
-ZeroFS started in 1.6 to 3.7 s after the same writes.
+ZeroFS started in 1.6 to 3.6 s after the same writes. How large the database gets is a setting: with `--inline-threshold 900` the same writes left 60 MB ([sizing.md](sizing.md)).
 
 ![Replacing the server](img/takeover.svg)
 
@@ -128,8 +136,9 @@ What `nfs4s3` is not: it serves from one node, it has no NFSv3 and no Kerberos, 
 ## What this does not say
 
 - **One day, one region, one size of instance.** Most jobs ran three times for 60 s; the spread was 3% in the median. A difference of a tenth is noise.
-- **The others were measured two days before `nfs4s3`**, on the same instances. Nothing but `nfs4s3` changed in between.
-- **Nobody tuned the others.** ZeroFS and Mountpoint ran with their defaults and the same cache sizes as `nfs4s3`; EFS with Elastic throughput; the volume without provisioned IOPS.
+- **Not everything ran in the same hours.** `nfs4s3` where it waits for S3 and the NFS server of Linux ran on 2026-12-22, the others the night after, `nfs4s3 --async all` the morning after that, all on the same instances. The same server measured on two days differed by a tenth.
+- **Listing a large directory is slow from this client on every server**: the `ls` of Ubuntu 26.04 asks about each file ([known issues](known-issues.md)). It is left out here.
+- **Nobody tuned the others.** ZeroFS and Mountpoint ran with their defaults and the same cache sizes as `nfs4s3`; EFS with Elastic throughput; the NFS server of Linux with 16 threads on a volume without provisioned IOPS.
 - **No prices.** S3 bills requests: a synced write on `nfs4s3` is a `PUT`. EFS bills what is read and written.
 - **No long run.** `nfs4s3` has run for hours on Amazon S3, and its failure tests run against an S3 server in a container.
 - **One client.** Nothing here is about many clients at once.

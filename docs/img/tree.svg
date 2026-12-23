@@ -1,50 +1,77 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="760" height="571" viewBox="0 0 760 571" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
-<rect width="760" height="571" fill="#ffffff"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="842" viewBox="0 0 760 842" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect width="760" height="842" fill="#ffffff"/>
 <text x="16" y="30" font-size="17" font-weight="600" fill="#191919">A source tree: Linux 6.8, 85,000 files</text>
-<text x="16" y="50" font-size="12.5" fill="#666666">Seconds. nfs4s3 and ZeroFS acknowledge before S3 has the change here; EFS does not.</text>
+<text x="16" y="50" font-size="12.5" fill="#666666">Seconds. All but EFS acknowledge before the change is in S3 or on the volume.</text>
 <text x="16" y="90" font-size="13.5" font-weight="600" fill="#191919">Unpacking the archive</text>
 <path d="M273,104.5 h-22 M257,99.5 l-7,5 l7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="280" y="109.0" font-size="12.5" font-weight="600" fill="#191919">shorter is better</text>
-<line x1="250" y1="119" x2="250" y2="227" stroke="#e4e4e4"/>
+<line x1="250" y1="119" x2="250" y2="254" stroke="#e4e4e4"/>
 <text x="240" y="137.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
-<path d="M250,123.5 h56.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-56.0 z" fill="#257de0"/>
-<text x="317.0" y="137.0" font-size="13" fill="#191919" font-weight="600">224</text>
+<path d="M250,123.5 h55.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-55.0 z" fill="#257de0"/>
+<text x="316.0" y="137.0" font-size="13" fill="#191919" font-weight="600">228</text>
 <text x="240" y="164.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
-<path d="M250,150.5 h129.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-129.0 z" fill="#8f8f8f"/>
-<text x="390.0" y="164.0" font-size="13" fill="#191919">497</text>
+<path d="M250,150.5 h115.6 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-115.6 z" fill="#8f8f8f"/>
+<text x="376.6" y="164.0" font-size="13" fill="#191919">462</text>
 <text x="240" y="191.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over 9P</text>
-<path d="M250,177.5 h76.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-76.0 z" fill="#8f8f8f"/>
-<text x="337.0" y="191.0" font-size="13" fill="#191919">299</text>
+<path d="M250,177.5 h75.2 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-75.2 z" fill="#8f8f8f"/>
+<text x="336.2" y="191.0" font-size="13" fill="#191919">306</text>
 <text x="240" y="218.0" font-size="13" text-anchor="end" fill="#191919">Amazon EFS</text>
 <path d="M250,204.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#8f8f8f"/>
-<text x="677.0" y="218.0" font-size="13" fill="#191919">1,569</text>
-<text x="16" y="253" font-size="13.5" font-weight="600" fill="#191919">git add of all files</text>
-<path d="M273,267.5 h-22 M257,262.5 l-7,5 l7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="280" y="272.0" font-size="12.5" font-weight="600" fill="#191919">shorter is better</text>
-<line x1="250" y1="282" x2="250" y2="390" stroke="#e4e4e4"/>
-<text x="240" y="300.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
-<path d="M250,286.5 h141.6 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-141.6 z" fill="#257de0"/>
-<text x="402.6" y="300.0" font-size="13" fill="#191919" font-weight="600">515</text>
-<text x="240" y="327.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
-<path d="M250,313.5 h243.3 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-243.3 z" fill="#8f8f8f"/>
-<text x="504.3" y="327.0" font-size="13" fill="#191919">875</text>
-<text x="240" y="354.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over 9P</text>
-<path d="M250,340.5 h372.5 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-372.5 z" fill="#8f8f8f"/>
-<text x="633.5" y="354.0" font-size="13" fill="#191919">1,332</text>
-<text x="240" y="381.0" font-size="13" text-anchor="end" fill="#191919">Amazon EFS</text>
-<path d="M250,367.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#8f8f8f"/>
-<text x="677.0" y="381.0" font-size="13" fill="#191919">1,486</text>
-<text x="16" y="416" font-size="13.5" font-weight="600" fill="#191919">Removing the tree</text>
-<path d="M273,430.5 h-22 M257,425.5 l-7,5 l7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="280" y="435.0" font-size="12.5" font-weight="600" fill="#191919">shorter is better</text>
-<line x1="250" y1="445" x2="250" y2="553" stroke="#e4e4e4"/>
-<text x="240" y="463.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
-<path d="M250,449.5 h95.8 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-95.8 z" fill="#257de0"/>
-<text x="356.8" y="463.0" font-size="13" fill="#191919" font-weight="600">148</text>
-<text x="240" y="490.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
-<path d="M250,476.5 h113.3 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-113.3 z" fill="#8f8f8f"/>
-<text x="374.3" y="490.0" font-size="13" fill="#191919">174</text>
-<text x="240" y="517.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over 9P</text>
-<path d="M250,503.5 h118.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-118.0 z" fill="#8f8f8f"/>
-<text x="379.0" y="517.0" font-size="13" fill="#191919">181</text>
-<text x="240" y="544.0" font-size="13" text-anchor="end" fill="#191919">Amazon EFS</text>
+<text x="677.0" y="218.0" font-size="13" fill="#191919">1,622</text>
+<text x="240" y="245.0" font-size="13" text-anchor="end" fill="#191919">Linux NFS server on gp3, async</text>
+<path d="M250,231.5 h25.8 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-25.8 z" fill="#8f8f8f"/>
+<text x="286.8" y="245.0" font-size="13" fill="#191919">115</text>
+<text x="16" y="280" font-size="13.5" font-weight="600" fill="#191919">git add of all files</text>
+<path d="M273,294.5 h-22 M257,289.5 l-7,5 l7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="280" y="299.0" font-size="12.5" font-weight="600" fill="#191919">shorter is better</text>
+<line x1="250" y1="309" x2="250" y2="444" stroke="#e4e4e4"/>
+<text x="240" y="327.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
+<path d="M250,313.5 h138.7 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-138.7 z" fill="#257de0"/>
+<text x="399.7" y="327.0" font-size="13" fill="#191919" font-weight="600">526</text>
+<text x="240" y="354.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
+<path d="M250,340.5 h212.5 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-212.5 z" fill="#8f8f8f"/>
+<text x="473.5" y="354.0" font-size="13" fill="#191919">798</text>
+<text x="240" y="381.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over 9P</text>
+<path d="M250,367.5 h361.7 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-361.7 z" fill="#8f8f8f"/>
+<text x="622.7" y="381.0" font-size="13" fill="#191919">1,348</text>
+<text x="240" y="408.0" font-size="13" text-anchor="end" fill="#191919">Amazon EFS</text>
+<path d="M250,394.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#8f8f8f"/>
+<text x="677.0" y="408.0" font-size="13" fill="#191919">1,548</text>
+<text x="240" y="435.0" font-size="13" text-anchor="end" fill="#191919">Linux NFS server on gp3, async</text>
+<path d="M250,421.5 h45.7 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-45.7 z" fill="#8f8f8f"/>
+<text x="306.7" y="435.0" font-size="13" fill="#191919">183</text>
+<text x="16" y="470" font-size="13.5" font-weight="600" fill="#191919">git status</text>
+<path d="M273,484.5 h-22 M257,479.5 l-7,5 l7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="280" y="489.0" font-size="12.5" font-weight="600" fill="#191919">shorter is better</text>
+<line x1="250" y1="499" x2="250" y2="634" stroke="#e4e4e4"/>
+<text x="240" y="517.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
+<path d="M250,503.5 h61.2 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-61.2 z" fill="#257de0"/>
+<text x="322.2" y="517.0" font-size="13" fill="#191919" font-weight="600">8.3</text>
+<text x="240" y="544.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
 <path d="M250,530.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#8f8f8f"/>
-<text x="677.0" y="544.0" font-size="13" fill="#191919">623</text>
+<text x="677.0" y="544.0" font-size="13" fill="#191919">54</text>
+<text x="240" y="571.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over 9P</text>
+<path d="M250,557.5 h299.8 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-299.8 z" fill="#8f8f8f"/>
+<text x="560.8" y="571.0" font-size="13" fill="#191919">39</text>
+<text x="240" y="598.0" font-size="13" text-anchor="end" fill="#191919">Amazon EFS</text>
+<path d="M250,584.5 h94.1 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-94.1 z" fill="#8f8f8f"/>
+<text x="355.1" y="598.0" font-size="13" fill="#191919">12.5</text>
+<text x="240" y="625.0" font-size="13" text-anchor="end" fill="#191919">Linux NFS server on gp3, async</text>
+<path d="M250,611.5 h25.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-25.0 z" fill="#8f8f8f"/>
+<text x="286.0" y="625.0" font-size="13" fill="#191919">3.7</text>
+<text x="16" y="660" font-size="13.5" font-weight="600" fill="#191919">Removing the tree</text>
+<path d="M273,674.5 h-22 M257,669.5 l-7,5 l7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="280" y="679.0" font-size="12.5" font-weight="600" fill="#191919">shorter is better</text>
+<line x1="250" y1="689" x2="250" y2="824" stroke="#e4e4e4"/>
+<text x="240" y="707.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
+<path d="M250,693.5 h91.1 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-91.1 z" fill="#257de0"/>
+<text x="352.1" y="707.0" font-size="13" fill="#191919" font-weight="600">147</text>
+<text x="240" y="734.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
+<path d="M250,720.5 h106.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-106.0 z" fill="#8f8f8f"/>
+<text x="367.0" y="734.0" font-size="13" fill="#191919">170</text>
+<text x="240" y="761.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over 9P</text>
+<path d="M250,747.5 h115.7 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-115.7 z" fill="#8f8f8f"/>
+<text x="376.7" y="761.0" font-size="13" fill="#191919">185</text>
+<text x="240" y="788.0" font-size="13" text-anchor="end" fill="#191919">Amazon EFS</text>
+<path d="M250,774.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#8f8f8f"/>
+<text x="677.0" y="788.0" font-size="13" fill="#191919">649</text>
+<text x="240" y="815.0" font-size="13" text-anchor="end" fill="#191919">Linux NFS server on gp3, async</text>
+<path d="M250,801.5 h19.3 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-19.3 z" fill="#8f8f8f"/>
+<text x="280.3" y="815.0" font-size="13" fill="#191919">36</text>
 </svg>

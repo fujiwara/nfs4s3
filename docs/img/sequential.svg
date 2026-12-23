@@ -6,60 +6,60 @@
 <path d="M626,85.5 h22 M642,80.5 l7,5 l-7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="656" y="90.0" font-size="12.5" font-weight="600" fill="#191919">longer is better</text>
 <line x1="250" y1="100" x2="250" y2="289" stroke="#e4e4e4"/>
 <text x="240" y="118.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3</text>
-<path d="M250,104.5 h65.6 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-65.6 z" fill="#257de0"/>
-<text x="326.6" y="118.0" font-size="13" fill="#191919" font-weight="600">162</text>
+<path d="M250,104.5 h61.1 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-61.1 z" fill="#257de0"/>
+<text x="322.1" y="118.0" font-size="13" fill="#191919" font-weight="600">162</text>
 <text x="240" y="145.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
-<path d="M250,131.5 h111.6 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-111.6 z" fill="#257de0"/>
-<text x="372.6" y="145.0" font-size="13" fill="#191919" font-weight="600">269</text>
+<path d="M250,131.5 h92.5 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-92.5 z" fill="#257de0"/>
+<text x="353.5" y="145.0" font-size="13" fill="#191919" font-weight="600">240</text>
 <text x="240" y="172.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS, sync_writes</text>
-<path d="M250,158.5 h0.0 a3.439099283520983,3.439099283520983 0 0 1 3.439099283520983,3.439099283520983 v11.121801432958033 a3.439099283520983,3.439099283520983 0 0 1 -3.439099283520983,3.439099283520983 h-0.0 z" fill="#8f8f8f"/>
-<text x="260.4" y="172.0" font-size="13" fill="#191919">8</text>
+<path d="M250,158.5 h0.0 a2.813397129186603,2.813397129186603 0 0 1 2.813397129186603,2.813397129186603 v12.373205741626794 a2.813397129186603,2.813397129186603 0 0 1 -2.813397129186603,2.813397129186603 h-0.0 z" fill="#8f8f8f"/>
+<text x="259.8" y="172.0" font-size="13" fill="#191919">7</text>
 <text x="240" y="199.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
-<path d="M250,185.5 h83.3 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-83.3 z" fill="#8f8f8f"/>
-<text x="344.3" y="199.0" font-size="13" fill="#191919">203</text>
+<path d="M250,185.5 h73.6 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-73.6 z" fill="#8f8f8f"/>
+<text x="334.6" y="199.0" font-size="13" fill="#191919">193</text>
 <text x="240" y="226.0" font-size="13" text-anchor="end" fill="#191919">Amazon EFS</text>
-<path d="M250,212.5 h194.6 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-194.6 z" fill="#8f8f8f"/>
-<text x="455.6" y="226.0" font-size="13" fill="#191919">462</text>
+<path d="M250,212.5 h219.9 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-219.9 z" fill="#8f8f8f"/>
+<text x="480.9" y="226.0" font-size="13" fill="#191919">557</text>
 <text x="240" y="253.0" font-size="13" text-anchor="end" fill="#191919">Mountpoint for S3</text>
 <path d="M250,239.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#8f8f8f"/>
-<text x="677.0" y="253.0" font-size="13" fill="#191919">977</text>
-<text x="240" y="280.0" font-size="13" text-anchor="end" fill="#191919">EBS gp3, one zone</text>
-<path d="M250,266.5 h50.2 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-50.2 z" fill="#8f8f8f"/>
-<text x="311.2" y="280.0" font-size="13" fill="#191919">126</text>
+<text x="677.0" y="253.0" font-size="13" fill="#191919">1,045</text>
+<text x="240" y="280.0" font-size="13" text-anchor="end" fill="#191919">Linux NFS server on gp3</text>
+<path d="M250,266.5 h46.6 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-46.6 z" fill="#8f8f8f"/>
+<text x="307.6" y="280.0" font-size="13" fill="#191919">126</text>
 <text x="16" y="315" font-size="13.5" font-weight="600" fill="#191919">Read from storage, one job</text>
 <path d="M626,310.5 h22 M642,305.5 l7,5 l-7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="656" y="315.0" font-size="12.5" font-weight="600" fill="#191919">longer is better</text>
 <line x1="250" y1="325" x2="250" y2="460" stroke="#e4e4e4"/>
 <text x="240" y="343.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3</text>
-<path d="M250,329.5 h102.7 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-102.7 z" fill="#257de0"/>
-<text x="363.7" y="343.0" font-size="13" fill="#191919" font-weight="600">283</text>
+<path d="M250,329.5 h82.1 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-82.1 z" fill="#257de0"/>
+<text x="343.1" y="343.0" font-size="13" fill="#191919" font-weight="600">226–255</text>
 <text x="240" y="370.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
-<path d="M250,356.5 h44.3 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-44.3 z" fill="#8f8f8f"/>
-<text x="305.3" y="370.0" font-size="13" fill="#191919">106–150</text>
+<path d="M250,356.5 h43.3 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-43.3 z" fill="#8f8f8f"/>
+<text x="304.3" y="370.0" font-size="13" fill="#191919">132</text>
 <text x="240" y="397.0" font-size="13" text-anchor="end" fill="#191919">Amazon EFS</text>
-<path d="M250,383.5 h59.7 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-59.7 z" fill="#8f8f8f"/>
-<text x="320.7" y="397.0" font-size="13" fill="#191919">169</text>
+<path d="M250,383.5 h50.9 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-50.9 z" fill="#8f8f8f"/>
+<text x="311.9" y="397.0" font-size="13" fill="#191919">153</text>
 <text x="240" y="424.0" font-size="13" text-anchor="end" fill="#191919">Mountpoint for S3</text>
 <path d="M250,410.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#8f8f8f"/>
-<text x="677.0" y="424.0" font-size="13" fill="#191919">1,114</text>
-<text x="240" y="451.0" font-size="13" text-anchor="end" fill="#191919">EBS gp3, one zone</text>
-<path d="M250,437.5 h43.9 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-43.9 z" fill="#8f8f8f"/>
-<text x="304.9" y="451.0" font-size="13" fill="#191919">127</text>
+<text x="677.0" y="424.0" font-size="13" fill="#191919">1,171</text>
+<text x="240" y="451.0" font-size="13" text-anchor="end" fill="#191919">Linux NFS server on gp3</text>
+<path d="M250,437.5 h41.6 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-41.6 z" fill="#8f8f8f"/>
+<text x="302.6" y="451.0" font-size="13" fill="#191919">127</text>
 <text x="16" y="486" font-size="13.5" font-weight="600" fill="#191919">Read from storage, four jobs</text>
 <path d="M626,481.5 h22 M642,476.5 l7,5 l-7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="656" y="486.0" font-size="12.5" font-weight="600" fill="#191919">longer is better</text>
 <line x1="250" y1="496" x2="250" y2="631" stroke="#e4e4e4"/>
 <text x="240" y="514.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3</text>
-<path d="M250,500.5 h200.9 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-200.9 z" fill="#257de0"/>
-<text x="461.9" y="514.0" font-size="13" fill="#191919" font-weight="600">545</text>
+<path d="M250,500.5 h171.4 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-171.4 z" fill="#257de0"/>
+<text x="432.4" y="514.0" font-size="13" fill="#191919" font-weight="600">443–464</text>
 <text x="240" y="541.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
-<path d="M250,527.5 h45.6 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-45.6 z" fill="#8f8f8f"/>
-<text x="306.6" y="541.0" font-size="13" fill="#191919">125–138</text>
+<path d="M250,527.5 h45.9 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-45.9 z" fill="#8f8f8f"/>
+<text x="306.9" y="541.0" font-size="13" fill="#191919">129</text>
 <text x="240" y="568.0" font-size="13" text-anchor="end" fill="#191919">Amazon EFS</text>
-<path d="M250,554.5 h199.8 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-199.8 z" fill="#8f8f8f"/>
-<text x="460.8" y="568.0" font-size="13" fill="#191919">542</text>
+<path d="M250,554.5 h208.9 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-208.9 z" fill="#8f8f8f"/>
+<text x="469.9" y="568.0" font-size="13" fill="#191919">550</text>
 <text x="240" y="595.0" font-size="13" text-anchor="end" fill="#191919">Mountpoint for S3</text>
 <path d="M250,581.5 h416.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-416.0 z" fill="#8f8f8f"/>
-<text x="677.0" y="595.0" font-size="13" fill="#191919">1,117</text>
-<text x="240" y="622.0" font-size="13" text-anchor="end" fill="#191919">EBS gp3, one zone</text>
-<path d="M250,608.5 h43.8 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-43.8 z" fill="#8f8f8f"/>
-<text x="304.8" y="622.0" font-size="13" fill="#191919">127</text>
+<text x="677.0" y="595.0" font-size="13" fill="#191919">1,085</text>
+<text x="240" y="622.0" font-size="13" text-anchor="end" fill="#191919">Linux NFS server on gp3</text>
+<path d="M250,608.5 h45.2 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-45.2 z" fill="#8f8f8f"/>
+<text x="306.2" y="622.0" font-size="13" fill="#191919">127</text>
 </svg>

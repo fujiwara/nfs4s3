@@ -3,8 +3,8 @@
 
     python3 bench/charts.py
 
-The numbers are those of docs/bench-results.md: nfs4s3 as measured on
-2026-12-20, the others on 2026-12-18. nfs4s3 is drawn in blue, what it is
+The numbers are those of docs/bench-results.md, of 2026-12-22 and 2026-12-23;
+the takeover is that of 2026-12-20. nfs4s3 is drawn in blue, what it is
 compared with in grey; every bar is labelled with its system and its value.
 """
 import html
@@ -79,29 +79,31 @@ chart("durable-writes.svg",
       "Writes that are safe when acknowledged",
       "4 KiB at random places of a file, fsync after each. Writes per second.",
       [("One writer", [
-          ("nfs4s3", 25, True, None),
-          ("ZeroFS, sync_writes", 3, False, None),
-          ("Amazon EFS", 116, False, None),
-          ("EBS gp3, one zone", 376, False, None)]),
+          ("nfs4s3", 24, True, None),
+          ("ZeroFS, sync_writes", 4, False, None),
+          ("Amazon EFS", 115, False, None),
+          ("Linux NFS server on gp3, one zone", 351, False, None)]),
        ("16 writers", [
-          ("nfs4s3", 167, True, None),
-          ("nfs4s3, --commit-pipeline 8", 267, True, None),
-          ("ZeroFS, sync_writes", 12, False, None),
-          ("Amazon EFS", 1865, False, None),
-          ("EBS gp3, one zone", 2647, False, None)])],
+          ("nfs4s3", 166, True, None),
+          ("nfs4s3, --commit-pipeline 8", 269, True, None),
+          ("ZeroFS, sync_writes", 14, False, None),
+          ("Amazon EFS", 1839, False, None),
+          ("Linux NFS server on gp3, one zone", 2630, False, None)])],
       longer=True)
 
 chart("early-writes.svg",
       "Writes that are acknowledged before S3 has them",
       "The same job. A crash of the server can lose what was acknowledged. Writes per second.",
       [("One writer", [
-          ("nfs4s3, --async all", 2372, True, None),
-          ("ZeroFS over NFS", 489, False, None),
-          ("ZeroFS over 9P", 4, False, None)]),
+          ("nfs4s3, --async all", 2302, True, None),
+          ("ZeroFS over NFS", 431, False, None),
+          ("ZeroFS over 9P", 4, False, None),
+          ("Linux NFS server on gp3, async", 5457, False, None)]),
        ("16 writers", [
-          ("nfs4s3, --async all", 4432, True, None),
-          ("ZeroFS over NFS", 1768, False, None),
-          ("ZeroFS over 9P", 19, False, None)])],
+          ("nfs4s3, --async all", 4289, True, None),
+          ("ZeroFS over NFS", 1880, False, None),
+          ("ZeroFS over 9P", 17, False, None),
+          ("Linux NFS server on gp3, async", 48122, False, None)])],
       longer=True)
 
 chart("sequential.svg",
@@ -109,51 +111,60 @@ chart("sequential.svg",
       "A file of 8 GiB in blocks of 1 MiB (128 MiB where every change waits for S3). MiB per second.",
       [("Written, one job", [
           ("nfs4s3", 162, True, None),
-          ("nfs4s3, --async all", 269, True, None),
-          ("ZeroFS, sync_writes", 8, False, None),
-          ("ZeroFS over NFS", 203, False, None),
-          ("Amazon EFS", 462, False, None),
-          ("Mountpoint for S3", 977, False, None),
-          ("EBS gp3, one zone", 126, False, None)]),
+          ("nfs4s3, --async all", 240, True, None),
+          ("ZeroFS, sync_writes", 7, False, None),
+          ("ZeroFS over NFS", 193, False, None),
+          ("Amazon EFS", 557, False, None),
+          ("Mountpoint for S3", 1045, False, None),
+          ("Linux NFS server on gp3", 126, False, None)]),
        ("Read from storage, one job", [
-          ("nfs4s3", 283, True, None),
-          ("ZeroFS over NFS", 128, False, "106–150"),
-          ("Amazon EFS", 169, False, None),
-          ("Mountpoint for S3", 1114, False, None),
-          ("EBS gp3, one zone", 127, False, None)]),
+          ("nfs4s3", 240, True, "226–255"),
+          ("ZeroFS over NFS", 132, False, None),
+          ("Amazon EFS", 153, False, None),
+          ("Mountpoint for S3", 1171, False, None),
+          ("Linux NFS server on gp3", 127, False, None)]),
        ("Read from storage, four jobs", [
-          ("nfs4s3", 545, True, None),
-          ("ZeroFS over NFS", 132, False, "125–138"),
-          ("Amazon EFS", 542, False, None),
-          ("Mountpoint for S3", 1117, False, None),
-          ("EBS gp3, one zone", 127, False, None)])],
+          ("nfs4s3", 453, True, "443–464"),
+          ("ZeroFS over NFS", 129, False, None),
+          ("Amazon EFS", 550, False, None),
+          ("Mountpoint for S3", 1085, False, None),
+          ("Linux NFS server on gp3", 127, False, None)])],
       longer=True)
 
 chart("tree.svg",
       "A source tree: Linux 6.8, 85,000 files",
-      "Seconds. nfs4s3 and ZeroFS acknowledge before S3 has the change here; EFS does not.",
+      "Seconds. All but EFS acknowledge before the change is in S3 or on the volume.",
       [("Unpacking the archive", [
-          ("nfs4s3, --async all", 224, True, None),
-          ("ZeroFS over NFS", 497, False, None),
-          ("ZeroFS over 9P", 299, False, None),
-          ("Amazon EFS", 1569, False, None)]),
+          ("nfs4s3, --async all", 228, True, None),
+          ("ZeroFS over NFS", 462, False, None),
+          ("ZeroFS over 9P", 306, False, None),
+          ("Amazon EFS", 1622, False, None),
+          ("Linux NFS server on gp3, async", 115, False, None)]),
        ("git add of all files", [
-          ("nfs4s3, --async all", 515, True, None),
-          ("ZeroFS over NFS", 875, False, None),
-          ("ZeroFS over 9P", 1332, False, None),
-          ("Amazon EFS", 1486, False, None)]),
+          ("nfs4s3, --async all", 526, True, None),
+          ("ZeroFS over NFS", 798, False, None),
+          ("ZeroFS over 9P", 1348, False, None),
+          ("Amazon EFS", 1548, False, None),
+          ("Linux NFS server on gp3, async", 183, False, None)]),
+       ("git status", [
+          ("nfs4s3, --async all", 8.3, True, "8.3"),
+          ("ZeroFS over NFS", 53.5, False, "54"),
+          ("ZeroFS over 9P", 38.7, False, "39"),
+          ("Amazon EFS", 12.5, False, "12.5"),
+          ("Linux NFS server on gp3, async", 3.7, False, "3.7")]),
        ("Removing the tree", [
-          ("nfs4s3, --async all", 148, True, None),
-          ("ZeroFS over NFS", 174, False, None),
-          ("ZeroFS over 9P", 181, False, None),
-          ("Amazon EFS", 623, False, None)])],
+          ("nfs4s3, --async all", 147, True, None),
+          ("ZeroFS over NFS", 170, False, None),
+          ("ZeroFS over 9P", 185, False, None),
+          ("Amazon EFS", 649, False, None),
+          ("Linux NFS server on gp3, async", 36, False, None)])],
       longer=False)
 
 chart("takeover.svg",
       "Replacing the server",
       "Seconds from the kill of the server.",
-      [("Until the new server answers: metadata database of 1.3 GB, no client", [
-          ("nfs4s3, started again", 32, True, "27–38"),
+      [("Until the new server answers: metadata database of 1.4 GB, no client", [
+          ("nfs4s3, started again", 38, True, "29–47"),
           ("nfs4s3, a standby takes over", 0.5, True, "0.5")]),
        ("Until a Linux client that reads and writes goes on: small database", [
           ("nfs4s3, started again", 3.1, True, "3.1"),

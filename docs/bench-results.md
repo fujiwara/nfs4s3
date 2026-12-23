@@ -642,6 +642,33 @@ After the runs above, on the same instances: the server as it was (`c52d173`) an
 - Sequential reads and writes and `git add` did not change. Nothing got slower.
 - The writes with `fsync` from 16 jobs are where they were: the tenth since 2026-12-20 is something else.
 
+Then `full` with the changes, `nfs4s3 --async all` alone, 65 minutes (`bench/results/20261223-025405-full`), beside the same target of the day before:
+
+| | 2026-12-22 | with the changes | |
+|---|---:|---:|---:|
+| Random read, 4 KiB, 16 under way, IOPS | 9,836 | 25,283 | 2.6 times |
+| the same, right after a start | 6,191 | 13,417 | 2.2 times |
+| Random read, 4 KiB, one at a time, IOPS | 2,352 | 3,018 | +28 % |
+| Random read, 64 KiB, one at a time, IOPS | 1,863 | 2,237 | +20 % |
+| Random write, buffered, IOPS | 58,763 | 68,536 | +17 % |
+| Random write with `fsync`, one job and 16, IOPS | 2,060 and 4,126 | 2,302 and 4,289 | +12 % and +4 % |
+| Sequential read after a start, one job and four, MiB/s | 255 and 464 | 226 and 443 | |
+| Sequential write, one job and four, MiB/s | 246 and 257 | 240 and 266 | |
+| 10,000 small files created, one job and eight, s | 20.6 and 10.5 | 17.3 and 8.1 | −16 % and −23 % |
+| listed, s | 4.9 | 3.6 | −26 % |
+| removed, s | 9.1 | 7.1 | −23 % |
+| The tree unpacked, s | 262 | 228 | −13 % |
+| `git add`, s | 551 | 526 | |
+| `git status`, s | 18.9 | 8.3 | −56 % |
+| The tree removed, s | 178 | 147 | −18 % |
+| Start after the writes, s | 39.3 | 46.8 | |
+| Most memory of the server, MiB | 5,272 | 4,854 | |
+
+- **`git status` takes less than half**, and less than on EFS (12.5 s): it is the `LOOKUP` from many threads.
+- One request takes 0.33 ms where it took 0.42, and the listing, which is one request a file from this client, a quarter less.
+- **The start after the writes took 7 s longer.** The change does not touch the restore, and starts of this database took 29 to 43 s before; not looked into.
+- Right after a start, while it reads from S3, the server had more memory than the day before in some jobs (4.7 GB against 3.3 GB with four sequential readers). That it has more than it should right after a start was seen the day before and is not explained.
+
 ## What went wrong on 2026-12-18
 
 | What | Effect | State |
