@@ -1,8 +1,8 @@
-# Benchmark on EC2, 2026-12-18 to 2026-12-22
+# Benchmark on EC2, 2026-12-18 to 2026-12-23
 
 For what the numbers mean to someone who chooses a file system, see [comparison.md](comparison.md). This is the record of the runs.
 
-The first run of the plan in [bench-plan.md](bench-plan.md), with the scripts in [`bench/`](../bench/README.md). What was run, what came out, what went wrong, and what to look into next. `nfs4s3` was measured again a day later, after the changes that the first run led to: [`nfs4s3` again](#nfs4s3-again-2026-12-19), and once more after the next ones, with a standby that takes over: [2026-12-20](#nfs4s3-again-2026-12-20). On 2026-12-22 it ran beside the NFS server of Linux, with NFSv4.2 and with its memory recorded: [2026-12-22](#nfs4s3-again-2026-12-22-beside-the-nfs-server-of-linux).
+The first run of the plan in [bench-plan.md](bench-plan.md), with the scripts in [`bench/`](../bench/README.md). What was run, what came out, what went wrong, and what to look into next. `nfs4s3` was measured again a day later, after the changes that the first run led to: [`nfs4s3` again](#nfs4s3-again-2026-12-19), and once more after the next ones, with a standby that takes over: [2026-12-20](#nfs4s3-again-2026-12-20). On 2026-12-22 it ran beside the NFS server of Linux, with NFSv4.2 and with its memory recorded: [2026-12-22](#nfs4s3-again-2026-12-22-beside-the-nfs-server-of-linux). The other file systems ran on the same instances the night after: [2026-12-23](#the-other-file-systems-2026-12-23-on-the-same-instances).
 
 ## Setup
 
@@ -513,10 +513,134 @@ Resident memory, the most during a job, in MiB. 1 GiB of memory cache, `--buffer
 
 - **A read of what the server has takes 0.42 ms, a `READ` of the NFS server of Linux 0.18**; with 16 requests under way it does a sixth.
 - **Listing a directory and `git status`**, three to five times the NFS server of Linux.
+  - Looked into on 2026-12-23, in a virtual machine: the `ls` of Ubuntu 26.04 (uutils) reads the whole directory before it looks at a file, and the NFS client then sends one `LOOKUP` for each file, to any server (see the known issues). The listing is therefore the time of one request, 10,000 times; with GNU `ls` on the same client it is 12 requests. `git status` sends one `LOOKUP` a file to both servers, from up to 20 threads.
 - **The memory above `GOMEMLIMIT` in the seconds after a start.**
 - Writes with `fsync` from 16 jobs, a tenth lower than with the server of 2026-12-20.
 - Whether 900 bytes becomes the default of `--inline-threshold` is still not decided. For it: the start, the memory, the synced writes. Against it: the lone writer of small files that waits for S3.
 - ZeroFS, EFS and Mountpoint on these instances, and `knfsd-gp3-async` in `full`; `variations` has still not run.
+
+## The other file systems, 2026-12-23, on the same instances
+
+ZeroFS, EFS and Mountpoint, and the NFS server of Linux with the export `async`, on the instances of 2026-12-22 and with its scripts, from 01:08 to 10:06 (the directories of the results are named in UTC, `20261222-16*` and `20261222-22*`). The client is Ubuntu 26.04 with the kernel 7.0, as the day before.
+
+| Run | What | Time |
+|---|---|---:|
+| `sync` | `zerofs-nfs-sync` | 19 min |
+| `full` | `knfsd-gp3-async`, `zerofs-nfs`, `zerofs-9p`, `efs`, `mountpoint`, `mountpoint-cache` | 369 min |
+| `variations` | `nfs4s3`, with `nconnect=4`, and without the read-ahead of the client | 149 min |
+
+No job failed. The columns of `nfs4s3` below are those of 2026-12-22, half a day earlier on the same instances.
+
+### What each promises
+
+`nfs4s3 --async all`, ZeroFS and the export `async` answer before the change is in S3 or on the volume. EFS answers when it is in several zones. Mountpoint has a file in S3 when it is closed, and cannot change one.
+
+### Large files, 8 GiB
+
+| | `nfs4s3 --async all` | ZeroFS, NFS | ZeroFS, 9p | EFS | Mountpoint | with its cache | NFS of Linux, `async` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Random read, 4 KiB, one at a time, IOPS | 2,352 | 295 | 738 | 441 | 12 | 209 | 5,483 |
+| the same, 16 under way | 9,836 | 1,954 | 799 | 33,113 | 11 | 212 | 58,346 |
+| Random read, 64 KiB, 16 under way, MiB/s | 532 | 115 | 46 | 357 | 0.7 | 14 | 590 |
+| Random read right after a start, 4 KiB, one at a time, IOPS | 12 | 10 | 12 | 336 | 10 | 9 | 1,341 |
+| Sequential read after a start, one job, MiB/s | 255 | 132 | 150 | 153 | 1,171 | 147 | 127 |
+| the same, four jobs | 464 | 129 | 94 | 550 | 1,085 | 144 | 127 |
+| Sequential read again, four jobs, MiB/s | 592 | 312 | 160 | 561 | 1,276 | 127 | 592 |
+| Sequential write, one job, MiB/s | 246 | 193 | 27 | 557 | 1,045 | 1,038 | 124 |
+| the same, four jobs | 257 | 248 | 29 | 568 | 999 | 984 | 125 |
+| Random write with `fsync`, one job, IOPS | 2,060 | 431 | 4 | 115 | | | 5,457 |
+| the same, 16 jobs | 4,126 | 1,880 | 17 | 1,839 | | | 48,122 |
+| Random write, buffered, IOPS | 58,763 | 34,771 | 2,371 | 2,059 | | | 104,983 |
+
+- **Among those on S3, `nfs4s3` reads what it has three to twelve times as fast as ZeroFS** and writes with `fsync` twice to five times as fast. A single read from S3 right after a start costs all of them the same, 80 to 100 ms.
+- **Mountpoint is for another use**: whole files, read or written in order, at 1 GiB/s. A random read goes to S3 every time, with the cache from the second time on not; it does not write into a file.
+- **EFS reads with 16 requests under way three times as fast as `nfs4s3`** (33,113 against 9,836), and writes large files twice as fast. One request at a time it is five times slower, 2.3 ms.
+- The export `async` of the NFS server of Linux reads like the export `sync` of the day before, and writes with `fsync` 15 to 18 times as fast as it: with 16 jobs that is twelve times `nfs4s3 --async all`.
+
+### Small files and a tree
+
+10,000 files of 4 KiB (1,000 on Mountpoint), and the source tree of Linux. Seconds.
+
+| | `nfs4s3 --async all` | ZeroFS, NFS | ZeroFS, 9p | EFS | Mountpoint | with its cache | NFS of Linux, `async` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Create, one job | 20.6 | 21.4 | 98.0 | 83.3 | 321 | 245 | 8.0 |
+| List | 4.9 | 12.3 | 20.9 | 7.7 | 0.2 | 0.2 | 1.75 |
+| Remove | 9.1 | 13.8 | 9.1 | 35.5 | 74.6 | 34.9 | 1.8 |
+| Create, eight jobs | 10.5 | 17.9 | 58.4 | 15.8 | 89.1 | 45.9 | 3.6 |
+| Unpack the tree | 262 | 462 | 306 | 1,622 | | | 115 |
+| `git add` | 551 | 798 | 1,348 | 1,548 | | | 183 |
+| `git status` | 18.9 | 53.5 | 38.7 | 12.5 | | | 3.7 |
+| Remove the tree | 178 | 170 | 185 | 649 | | | 35.9 |
+
+- **With small files and a tree `nfs4s3 --async all` is as fast as ZeroFS or faster, and three to six times as fast as EFS**, which waits for every change.
+- **`git status` is the exception**: EFS 12.5 s, `nfs4s3` 18.9 s. It is one `LOOKUP` a file from up to 20 threads, and so the reads that do not scale (see below).
+- **The time of the listing is the client's.** The `ls` of Ubuntu 26.04 asks about every file, one after the other (see the known issues), so the row is 10,000 times one request of each target: 0.18 ms for the NFS server of Linux, 0.49 ms for `nfs4s3`, 0.77 ms for EFS. With 200 files, which one answer holds, it was 0.04 s on all.
+
+### ZeroFS when it waits for S3
+
+`zerofs-nfs-sync`, with the sizes of `sync` (128 MiB, 200 files), beside `nfs4s3` as it is by default, from the day before.
+
+| | `nfs4s3` | ZeroFS, synchronous |
+|---|---:|---:|
+| Random write with `fsync`, one job, IOPS | 24 | 4 |
+| the same, 16 jobs | 166 | 14 |
+| Random write, buffered, IOPS | 10,643 | 721 |
+| Sequential write, one job, MiB/s | 162 | 7.3 |
+| Sequential read after a start, one job, MiB/s | 160 | 22 |
+| Random read, 4 KiB, one at a time, IOPS | 2,840 | 1,797 |
+| 200 small files created, one job, s | 16.7 | 190.7 |
+| 200 small files removed, s | 8.3 | 103.3 |
+
+Where both wait for S3, `nfs4s3` writes 6 to 22 times as fast.
+
+### The mount options of the client
+
+`nfs4s3` by default (it waits for S3), 8 GiB.
+
+| | default | `nconnect=4` | read-ahead of the client off |
+|---|---:|---:|---:|
+| Random read, 4 KiB, one at a time, IOPS | 2,271 | 2,562 | 2,593 |
+| the same, 16 under way | 10,273 | 11,384 | 11,595 |
+| Sequential read after a start, one job, MiB/s | 245 | 241 | 34 |
+| the same, four jobs | 438 | 348 | 134 |
+| Random write, buffered, IOPS | 48,418 | 52,623 | 48,058 |
+| Random write with `fsync`, 16 jobs, IOPS | 164 | 159 | 161 |
+
+- **`nconnect=4` changes a tenth, up or down.** More connections do not make the reads of what the server has scale: what holds them is in the server.
+- Without the read-ahead of the client the sequential read is a seventh, and nothing gains.
+
+### What holds the reads, found in between
+
+Looked into on the machine of the developer while these runs went on, and then measured on the instances.
+
+- **A read of the metadata opened a connection to the database each time, once more than two were under way.** The pool of the readers kept two connections and closed every other after its read. A `READ`, a `LOOKUP` and a `GETATTR` each read the metadata, so 16 at a time did four times one, where the NFS server of Linux does ten times.
+- The statements were parsed for every read, and every read started a goroutine that watched for its cancellation.
+- With the three changed, in one process with a client: 16 reads of 4 KiB at a time 100,000 a second where they were 16,000, one at a time 4,850 where it was 3,470; a `LOOKUP` with `GETATTR` 86,000 and 5,700 where they were 14,000 and 3,400. Through a client in a virtual machine, where the network of the machine holds most: reads 15 to 38 % more, writes with `fsync` 11 to 20 % more.
+- The writes with `fsync` from 16 jobs, a tenth lower since 2026-12-20, did not show in the virtual machine: 8,449 and 8,537 with the server of that day, 8,328 and 8,373 with this one.
+
+After the runs above, on the same instances: the server as it was (`c52d173`) and with the three changes ([ADR 0041](ADR/0041-reads-of-the-metadata.md)), in turns, twice each, with the profile `ab` of the day before (`bench/results/20261223-*-ab`: `010709` and `015745` without, `013233` and `022309` with).
+
+| | without | with | |
+|---|---:|---:|---:|
+| Random read, 4 KiB, 16 under way, IOPS | 10,191 and 9,946 | 26,564 and 26,977 | 2.7 times |
+| the same, right after a start | 10,502 and 9,959 | 26,332 and 27,024 | 2.6 times |
+| Random read, 4 KiB, one at a time, IOPS | 2,554 and 2,518 | 3,056 and 3,066 | +21 % |
+| Random read, 64 KiB, one at a time, IOPS | 1,991 and 1,953 | 2,248 and 2,263 | +14 % |
+| the same, 16 under way | 8,897 and 8,577 | 9,445 and 9,445 | +8 %, the network |
+| Random write, buffered, IOPS | 58,826 and 58,312 | 68,892 and 67,384 | +16 % |
+| Random write with `fsync`, one job, IOPS | 2,116 and 2,068 | 2,262 and 2,343 | +10 % |
+| the same, 16 jobs | 5,000 and 5,260 | 5,011 and 4,868 | within the spread |
+| 2,000 small files created, one job, s | 3.95 and 4.38 | 3.77 and 3.73 | −10 % |
+| the same, eight jobs | 2.52 and 2.55 | 1.96 and 1.97 | −22 % |
+| 2,000 small files listed, s | 0.74 and 0.79 | 0.68 and 0.70 | −10 % |
+| A tree unpacked, s | 2.28 and 2.27 | 1.94 and 1.95 | −15 % |
+| `git status`, s | 0.43 and 0.42 | 0.35 and 0.35 | −18 % |
+| Start after the writes, s | 23.8 and 24.8 | 26.8 and 24.9 | |
+| Most memory of the server while reading, MiB | 2,189 | 2,197 | |
+
+- **Reads with 16 under way are 2.7 times as fast**, and one request takes 0.33 ms where it took 0.39. The NFS server of Linux still does twice as many with 16, and takes 0.18 ms; what holds the reads now is not looked into.
+- Sequential reads and writes and `git add` did not change. Nothing got slower.
+- The writes with `fsync` from 16 jobs are where they were: the tenth since 2026-12-20 is something else.
 
 ## What went wrong on 2026-12-18
 
