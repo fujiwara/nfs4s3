@@ -135,6 +135,24 @@ A Linux client in a virtual machine, every answer of S3 delayed by 35 ms: 4 KiB 
 
 Where a writer waits, the head alone would halve what it syncs; where none waits, it costs a tenth of the appends and nothing else, and the database stays a seventeenth. Not measured on EC2.
 
+### The segments of small writes
+
+With `--async all` those writes are segments, which the garbage collection merges and, once overwritten, deletes. A Linux client in a virtual machine, S3 delayed by 35 ms, `--async all`, the garbage collection every 10 minutes (the default) with a grace time of 10 minutes instead of an hour. A file of 64 MiB got 20 writes of 4 KiB a second with `fsync` for 12 minutes; then a file of 256 MiB got such writes from 16 jobs as fast as they went for 8 minutes (5,430 a second, 21 MB/s, the file 34 times over); then nothing for 22 minutes.
+
+| | 20 writes a second | 16 jobs, as fast as they go | afterwards |
+|---|---:|---:|---:|
+| New segments | 12 a minute, of 0.4 MB | 36 a minute, of 30 MB | |
+| Segments when a run began | 121 | 415 | 468, 488 |
+| What that run did | merged 110 small ones (30 MB) into one | merged 80, rewrote 22 (53 MB) | deleted 306 (5.8 GB), then the other 149 |
+| Bucket, for 320 MB of files | 0.32 to 0.41 GB | up to 9.1 GB | 0.40 GB, 33 segments |
+| Database, MB | 8 | 44 | 15 |
+| Memory of the server, MB | 49 | 251 | 60 |
+
+- A flush is one segment for all files that wait, every five seconds: a writer that syncs each write makes 12 segments a minute, not one per write. One run merged the 110 of ten minutes.
+- What is overwritten stays in the bucket until a run has seen it dead and the grace time has passed after that: with the defaults between one hour and 80 minutes. A file system holds what its files take plus what was overwritten in that time, here 28 times the file; that is so for writes of any size, and is now so for small ones with `--async all` as well.
+- At the end the bucket was 1.2 times the files, and the check found nothing wrong.
+- With a run every minute and a grace time of one minute, the same writes kept the bucket at 3 to 4 GB and the segments at 150 to 210.
+
 ## Choosing
 
 - Few, large files (logs, media, backups, images of disks and databases): leave it. The database is a few hundred bytes per file.

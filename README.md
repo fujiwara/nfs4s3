@@ -73,7 +73,7 @@ The report also counts what a server that stopped at a bad moment may leave behi
 
 Data in S3 is never overwritten. A file that is overwritten, truncated or removed leaves bytes in its segments that nothing refers to. The server reclaims them in the background, every `--gc-interval` (default 10m):
 
-- A segment that nothing refers to is deleted, after it has been so for `--gc-grace` (default 1h).
+- A segment that nothing refers to is deleted, after it has been so for `--gc-grace` (default 1h). Until then the bucket holds what was overwritten or removed as well: count on the size of the files plus what is rewritten in an hour and a half.
 - A segment of which less than `--repack-threshold` (default 0.5) is still in use is rewritten: what is in use is copied into a new segment, and the old one becomes unreferenced.
 - Segments with less than `--gc-merge-below` (default 1MiB) in use are copied together into segments of the usual size, once there is that much to copy. Files that are written one at a time get a segment each, and without this a read of each that is not cached takes a request to S3.
 - An object that the metadata does not know, which a server leaves behind when it stops right after an upload, is deleted when it is older than `--gc-stray-age` (default 24h).
