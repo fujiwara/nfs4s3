@@ -22,7 +22,7 @@ Files in directories of 1,000, with names of 26 characters, written once.
 
 ### Why 1 KiB to 4 KiB costs a page
 
-A write up to `--inline-threshold` (4 KiB) is stored in the database with its extent. The table has no rowids (`WITHOUT ROWID`), and SQLite keeps at most about 1,000 bytes of such a row in the tree: a longer value goes to a page of its own, of 4 KiB, whatever its length.
+Data up to `--inline-threshold` (4 KiB) is stored in the database with its extent, at the head of a file and, unless `--async all` is set, wherever a small write lands ([where that is](#where-data-is-stored-inline)). The table has no rowids (`WITHOUT ROWID`), and SQLite keeps at most about 1,000 bytes of such a row in the tree: a longer value goes to a page of its own, of 4 KiB, whatever its length.
 
 | Value | Database per file | Times the keys and values |
 |---|---:|---:|
@@ -70,7 +70,7 @@ Without `--async`, where every change waits for S3:
 | Sequential read after the random writes, MiB/s | 174 | 99 | 104 | 90 |
 | Start after the random writes, s | 2.8 | 1.7 | 1.7 | 1.9 |
 
-With `--async all`:
+With `--async all`, as it was before [ADR 0042](ADR/0042-inline-where-it-saves-a-wait.md), when it stored every small write inline:
 
 | | 4 KiB | 900 B |
 |---|---:|---:|
@@ -91,7 +91,7 @@ These runs were made before the garbage collection merged small segments ([ADR 0
 
 On 2026-12-19, 2026-12-20 and 2026-12-22, in one zone of a region, where a request to S3 takes 25 to 40 ms ([bench-results.md](bench-results.md#nfs4s3-again-2026-12-22-beside-the-nfs-server-of-linux)).
 
-With `--async all`, after random writes of 4 KiB to a file of 256 MiB for nine minutes:
+With `--async all`, after random writes of 4 KiB to a file of 256 MiB for nine minutes, before [ADR 0042](ADR/0042-inline-where-it-saves-a-wait.md):
 
 | | 4 KiB | 900 B |
 |---|---:|---:|
@@ -104,15 +104,60 @@ With `--async all`, after random writes of 4 KiB to a file of 256 MiB for nine m
 | Writes of 4 KiB, buffered, per second | 63,417 | 54,911 |
 | Most memory of the server, 2026-12-22, GB | 5.8 | 2.1 |
 
-Every such write is inline with the default, thousands a second. The data is moved to segments once a file has gathered 1 MiB of it (`--inline-limit`), but the file of the database keeps the size it reached, and a start restores all of it. On the first day a start also uploaded all of it again before it served; since [ADR 0032](ADR/0032-chain-of-generations.md) it does that in the background, which is the difference between the days, and a [standby](../README.md#a-standby) saves the restore.
+Every such write was inline with the default then, thousands a second. The data is moved to segments once a file has gathered 1 MiB of it (`--inline-limit`), but the file of the database keeps the size it reached, and a start restores all of it. On the first day a start also uploaded all of it again before it served; since [ADR 0032](ADR/0032-chain-of-generations.md) it does that in the background, which is the difference between the days, and a [standby](../README.md#a-standby) saves the restore.
 
 Without `--async`, a tree of 4,463 files: writes of 4 KiB with `fsync` and one job are 24 a second with the default and 13 with 900 B, 162 and 160 with 16 jobs; reading the tree after a restart takes 1.8 and 1.7 s; the start after the writes 1.5 and 1.0 s. Creating 200 small files one after the other takes 16.5 s with the default and 23.7 s with 900 B (82 and 119 ms a file), 5.0 and 5.2 s with 8 writers; unpacking the tree 1,012 and 1,082 s.
+
+## Where data is stored inline
+
+The measurements above led to [ADR 0042](ADR/0042-inline-where-it-saves-a-wait.md). Up to the threshold, data is stored inline:
+
+- **in the first 4 KiB of a file**, always: a small file is one upload instead of two, and is read without a segment;
+- **anywhere in a file, when the writer waits for S3**: without `--async`, and with `--async namespace`. Its sync is then one upload instead of two.
+
+With `--async all` nobody waits, and a small write beyond the head of a file goes to a segment. A file then holds at most 4 KiB inline, whatever is written to it.
+
+A Linux client in a virtual machine, every answer of S3 delayed by 35 ms: 4 KiB at random places of a file of 256 MiB for 30 s each with one job and `fsync`, 16 jobs and `fsync`, and buffered; 200 bytes appended with `fsync` for 20 s; 300 files of 3 KiB. "Head only" is the rule of `--async all`, "every small write" that of the other modes; each was tried in both.
+
+| | every small write | head only |
+|---|---:|---:|
+| **`--async all`** | *before* | *now* |
+| Database after the run, MB | 70.8 | 4.1 |
+| Writes of 4 KiB with `fsync`, 1 / 16 jobs, per second | 1,374 / 4,670 | 1,483 / 5,545 |
+| Writes of 4 KiB, buffered, per second | 18,100 | 22,100 |
+| Appends of 200 bytes with `fsync`, per second | 1,222 | 1,087 |
+| 300 small files created / read / removed, s | 1.16 / 0.35 / 0.23 | 1.14 / 0.37 / 0.23 |
+| **Every change waits for S3** | *now, as before* | *not chosen* |
+| Database after the run, MB | 14.7 | 1.5 |
+| Writes of 4 KiB with `fsync`, 1 / 16 jobs, per second | 21 / 85 | 11 / 66 |
+| Appends of 200 bytes with `fsync`, per second | 19 | 11 |
+| 300 small files created / read / removed, s | 15.7 / 0.37 / 14.8 | 15.4 / 0.36 / 14.6 |
+
+Where a writer waits, the head alone would halve what it syncs; where none waits, it costs a tenth of the appends and nothing else, and the database stays a seventeenth. Not measured on EC2.
+
+### The segments of small writes
+
+With `--async all` those writes are segments, which the garbage collection merges and, once overwritten, deletes. A Linux client in a virtual machine, S3 delayed by 35 ms, `--async all`, the garbage collection every 10 minutes (the default) with a grace time of 10 minutes instead of an hour. A file of 64 MiB got 20 writes of 4 KiB a second with `fsync` for 12 minutes; then a file of 256 MiB got such writes from 16 jobs as fast as they went for 8 minutes (5,430 a second, 21 MB/s, the file 34 times over); then nothing for 22 minutes.
+
+| | 20 writes a second | 16 jobs, as fast as they go | afterwards |
+|---|---:|---:|---:|
+| New segments | 12 a minute, of 0.4 MB | 36 a minute, of 30 MB | |
+| Segments when a run began | 121 | 415 | 468, 488 |
+| What that run did | merged 110 small ones (30 MB) into one | merged 80, rewrote 22 (53 MB) | deleted 306 (5.8 GB), then the other 149 |
+| Bucket, for 320 MB of files | 0.32 to 0.41 GB | up to 9.1 GB | 0.40 GB, 33 segments |
+| Database, MB | 8 | 44 | 15 |
+| Memory of the server, MB | 49 | 251 | 60 |
+
+- A flush is one segment for all files that wait, every five seconds: a writer that syncs each write makes 12 segments a minute, not one per write. One run merged the 110 of ten minutes.
+- What is overwritten stays in the bucket until a run has seen it dead and the grace time has passed after that: with the defaults between one hour and 80 minutes. A file system holds what its files take plus what was overwritten in that time, here 28 times the file; that is so for writes of any size, and is now so for small ones with `--async all` as well.
+- At the end the bucket was 1.2 times the files, and the check found nothing wrong.
+- With a run every minute and a grace time of one minute, the same writes kept the bucket at 3 to 4 GB and the segments at 150 to 210.
 
 ## Choosing
 
 - Few, large files (logs, media, backups, images of disks and databases): leave it. The database is a few hundred bytes per file.
 - Many small files (source trees, packages, mail in directories): `--inline-threshold 900` makes the database about a quarter. Without `--async`, a writer that syncs small writes alone does about half as many a second; 16 of them do as many as before.
-- Many small writes that are synced, with `--async all` (a database, a log that is flushed often): `--inline-threshold 900`. With the default the database grows by what is written, to gigabytes, a start without a standby takes half a minute per gigabyte, and the server took nearly three times the memory. It cost a tenth of the buffered writes.
+- Many small writes that are synced, with `--async all` (a database, a log that is flushed often): nothing to set. They go to segments since [ADR 0042](ADR/0042-inline-where-it-saves-a-wait.md); before it they filled the database, to gigabytes.
 
 It can be changed at any start. It decides where a write goes when it is flushed, and a read finds data wherever it is, so a file system can hold both. What is inline already stays there until the file is written again, and the file of the database keeps its size: the gain is for what is written from then on.
 

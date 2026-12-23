@@ -152,7 +152,7 @@ Keys are binary: one byte for the kind, then big-endian integers, so that the by
 - An extent maps a range of a file to a record of a segment, or to a part of one: an overwrite or a truncation cuts extents and rewrites no data. An extent is at most 4 MiB long, so the extents of a range are found with one scan.
 - A range without an extent is a hole and reads as zeros. A file that is made longer gets one, and `DEALLOCATE` makes one by cutting the extents of its range, as a truncation does at the end of a file. `SEEK` finds data and holes by the extents and the buffered writes, so a range that was written with zeros is data. `ALLOCATE` only makes a file longer: there is no space to reserve. A hole shorter than 4 KiB is sent as zeros by `READ_PLUS`.
 - A read of a whole record verifies its checksum. A read of a part of a record does not.
-- A write up to `--inline-threshold` (4 KiB) is stored in the extent itself, in the metadata. It saves a writer that waits for S3 one of two uploads. Once a file has gathered `--inline-limit` (1 MiB) of inline data, the data is moved to a segment in the background ([ADR 0026](ADR/0026-read-path-and-flush-cost.md)).
+- Data up to `--inline-threshold` (4 KiB) is stored in the extent itself, in the metadata, in two places ([ADR 0042](ADR/0042-inline-where-it-saves-a-wait.md)). At the head of a file, that is within its first 4 KiB: a small file is then one upload and is read without a segment. And anywhere in a file when the writer waits for S3, which saves it one of two uploads; with `--async all` nobody waits, and it is not done. Once a file has gathered `--inline-limit` (1 MiB) of inline data, the data is moved to a segment in the background ([ADR 0026](ADR/0026-read-path-and-flush-cost.md)).
 - Bytes that a commit frees in a segment are recorded as a key of their own, not as a counter, because operations on different files free bytes of one segment at the same time. The garbage collection does not decide by these records.
 
 ## Becoming the writer: takeover and fencing
@@ -218,7 +218,7 @@ The write verifier is random at every start. A client that sees it change sends 
 
 1. A write goes into a buffer per file. Buffered writes are visible at once: reads lay the buffer over the extents, and attributes show the buffered size and times. A flush changes nothing a client can observe.
 2. A flush is started by a `COMMIT`, a synchronous write, the background flush (`--flush-interval`, 5 s), or a buffer above half of its limit.
-3. The flush hands its data to a packer, which fills segments with the records of whatever files are waiting and uploads them, four at a time. Data up to the inline threshold goes into the extent instead.
+3. The flush hands its data to a packer, which fills segments with the records of whatever files are waiting and uploads them, four at a time. Data that is stored inline goes into the extent instead.
 4. After the upload, the flush replaces the extents and updates the inode in one commit, under the lock of the inode.
 5. A flush that fails leaves its data in the buffer.
 

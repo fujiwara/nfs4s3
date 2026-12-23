@@ -111,6 +111,74 @@ func TestInlineAndSegmentExtents(t *testing.T) {
 	env.checkInvariants()
 }
 
+// Where no writer waits for S3, a small write is stored with the metadata
+// only at the head of its file: small writes all over a large file would
+// fill the metadata, which a start has to restore. Where a writer waits,
+// every small write is, so that its sync is one upload.
+func TestInlineOnlyAtTheHeadWhenNobodyWaits(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		async Async
+		// Whether a small write far into a file is stored inline.
+		far bool
+	}{
+		{"every change waits", AsyncNone, true},
+		{"names do not wait", AsyncNamespace, true},
+		{"nothing waits", AsyncAll, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := objstore.NewInject(objstore.NewMemory())
+			env := newEnvOn(t, objs, openLazyMeta(t, objs, time.Hour), func(o *Options) { o.Async = tc.async })
+			f := env.create(alice, RootIno, "f", 0o644)
+			// One piece at the head, one that ends at the threshold, one
+			// that crosses it, one far into the file.
+			pieces := []struct {
+				off    uint64
+				length int
+				inline bool
+			}{
+				{0, 1000, true},
+				{3000, 1096, true},
+				{4000, 1000, tc.far},
+				{1 << 20, 4096, tc.far},
+			}
+			for i, p := range pieces {
+				env.write(alice, f.Ino, p.off, pattern(p.length, byte(i+1)))
+				// A commit is acknowledged early where nothing waits; this
+				// flushes in every mode.
+				if err := env.fs.Sync(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := map[uint64]bool{}
+			for _, kv := range env.scanAll(extentPrefix(f.Ino)) {
+				off, _ := parseExtentKey(kv.Key)
+				e, err := decodeExtent(off, kv.Value)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got[off] = e.inline()
+			}
+			// The piece at 3000 cut the one at the head, and the one at
+			// 4000 cut that: what is checked is where each begins.
+			for _, p := range pieces {
+				inline, ok := got[p.off]
+				if !ok || inline != p.inline {
+					t.Errorf("the piece at %d of %d bytes: inline = %v (found %v), want %v", p.off, p.length, inline, ok, p.inline)
+				}
+			}
+			for i, p := range pieces[2:] {
+				data, _, err := env.fs.Read(t.Context(), alice, f.Ino, p.off, p.length)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantContent(t, data, pattern(p.length, byte(i+3)))
+			}
+			env.checkInvariants()
+		})
+	}
+}
+
 func TestSequentialWritesCoalesce(t *testing.T) {
 	env := newEnv(t)
 	f := env.create(alice, RootIno, "f", 0o644)
