@@ -426,7 +426,7 @@ With `--fuse-mount` the process mounts the file system at a directory of its own
 - **A failing S3 is a slow file system**, as for NFS: a request waits until the store is reachable or the write buffer has room, and is not failed. A signal ends such a wait with `EINTR`; a request that is under way is finished.
 - **Locks** (`flock`, `fcntl`) are kept by the kernel. One host is all there is.
 - **Extended attributes** are those of the `user` namespace, the same that a client of NFS sees. Others are refused.
-- **A directory that is removed while open** is gone, unlike a file. The front end remembers what an open directory was, and answers a question for its attributes with that and no link.
+- **A directory that is removed while open** is gone, unlike a file. The front end remembers what an open directory was, and answers a question for its attributes with that and no link. The kernel writes the times it keeps for an inode later, also for one that was removed in between: that is answered as done, so that a sync of the file system after a removal does not fail.
 - **A listing has `.` and `..`**, and both can be looked up, so that the kernel can hand out file handles (`open_by_handle_at`) and find a file again that it has forgotten.
 - **The mount is named after the file system**: its device, as `/proc/mounts` and `df` show it, is the `--fs-id`, and its type is `fuse.nfs4s3`.
 - **Times** that an inode cannot hold, before 1678 or after 2262, become the nearest that it can.
