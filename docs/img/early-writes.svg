@@ -6,8 +6,8 @@
 <path d="M626,85.5 h22 M642,80.5 l7,5 l-7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="656" y="90.0" font-size="12.5" font-weight="600" fill="#191919">longer is better</text>
 <line x1="250" y1="100" x2="250" y2="208" stroke="#e4e4e4"/>
 <text x="240" y="118.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
-<path d="M250,104.5 h173.2 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-173.2 z" fill="#257de0"/>
-<text x="434.2" y="118.0" font-size="13" fill="#191919" font-weight="600">2,302</text>
+<path d="M250,104.5 h269.7 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-269.7 z" fill="#257de0"/>
+<text x="530.7" y="118.0" font-size="13" fill="#191919" font-weight="600">3,556</text>
 <text x="240" y="145.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
 <path d="M250,131.5 h29.2 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-29.2 z" fill="#8f8f8f"/>
 <text x="290.2" y="145.0" font-size="13" fill="#191919">431</text>
@@ -21,8 +21,8 @@
 <path d="M626,229.5 h22 M642,224.5 l7,5 l-7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="656" y="234.0" font-size="12.5" font-weight="600" fill="#191919">longer is better</text>
 <line x1="250" y1="244" x2="250" y2="352" stroke="#e4e4e4"/>
 <text x="240" y="262.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
-<path d="M250,248.5 h33.4 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-33.4 z" fill="#257de0"/>
-<text x="294.4" y="262.0" font-size="13" fill="#191919" font-weight="600">4,289</text>
+<path d="M250,248.5 h125.6 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-125.6 z" fill="#257de0"/>
+<text x="386.6" y="262.0" font-size="13" fill="#191919" font-weight="600">14,851</text>
 <text x="240" y="289.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
 <path d="M250,275.5 h12.4 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-12.4 z" fill="#8f8f8f"/>
 <text x="273.4" y="289.0" font-size="13" fill="#191919">1,880</text>

@@ -35,6 +35,9 @@ Nothing of the order of commits changes.
 - Two tests: two reads that are submitted together are at the server together; a block that is read through the page cache while a direct write of it is held at the server is the written one after the write completed. Each fails without its half of the decision.
 - xfstests, the group `aio` (26 tests, 14 run): generic/451 passes. generic/551 fails as it does without this change: the test fills the memory that is free with its own buffers, and the kernel kills it.
 
+- On EC2 the same day, the same instances, before and after ([bench-results.md](../bench-results.md#through-fuse)), `--async all`: reads of 4 KiB from the cache at a depth of 16 went from 6,522 to 28,708 a second, and those that are not in the cache from 12 to 15,843; NFS has 31,008 and 16,488. Reads one at a time were 6 to 10 % fewer after the change, in all four runs that have both.
+- xfstests, the group `quick` on a FUSE mount: the same tests fail as before, those that the script expects to.
+
 ## Not verified
 
 - Other kernels than Linux 6.8.

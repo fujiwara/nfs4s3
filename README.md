@@ -50,6 +50,38 @@ $ nfs4s3 --bucket my-bucket --fs-id fs1 serve --fuse-mount /mnt/fs1
 
 The mount is there until the process ends. Everything else is as with NFS: what waits for S3, `--async`, a standby. Only one process has a file system, so it is NFS or a FUSE mount, not both; see the [design](docs/design.md#fuse) for what differs.
 
+#### NFS or FUSE
+
+A process does one or the other. What is stored, and what an acknowledged change means, is the same.
+
+| | NFS | FUSE mount |
+|---|---|---|
+| Who uses it | Other hosts over the network, any number of them | Programs on the host of the server |
+| What they need | An NFSv4.1 or 4.2 client: Linux, FreeBSD, macOS | Linux with `fusermount3`; nothing to mount, no root |
+| The server is restarted or replaced | Clients wait and go on, with their open files and locks | Open files are lost; the programs are started again |
+| A standby | Takes over; the clients go on once the address of the service is moved to it | Takes over and mounts on its own host, for the programs there |
+| Permissions | By the numbers the client sends | Checked by the kernel of the host |
+| Missing | | A clone (`cp --reflink=always`), a rename that must not replace or that exchanges |
+
+In speed, on EC2 on 2026-12-24 with `--async all` ([comparison](docs/comparison.md#without-nfs-on-the-machine-of-the-server)):
+
+| | NFS | FUSE mount |
+|---|---:|---:|
+| One read of 4 KiB that the server has cached | 0.29 ms | 0.16 ms |
+| Such reads a second, 16 at a time | 31,000 | 28,700 |
+| Synced writes of 4 KiB a second, one writer | 3,600 | 13,800 |
+| The same where every change waits for S3 | 24 | 25 |
+| Writes of 4 KiB a second, not synced | 57,700 | 25,700 |
+| A large file read again, MiB/s | 592 | 358 |
+| 10,000 small files: created / removed, s | 15.1 / 6.6 | 8.5 / 13.6 |
+
+- **One request at a time is about twice as fast through FUSE**: there is no network and no RPC on its way. Many at a time are level.
+- **Where a change waits for S3, the front end does not matter**: the request to S3 is what takes the time.
+- **Slower through FUSE**: writes that are not synced, reading a large file again, and removing files ([known issues](docs/known-issues.md#fuse)).
+- The workload of the FUSE numbers shared the 4 CPUs of the server; that of NFS had an instance of its own.
+
+Take the FUSE mount for one program beside the server that can be started again with it, and NFS for everything else.
+
 From macOS, mount with `namedattr`. macOS sets extended attributes on the files it creates, and without that option its client keeps them in a file `._name` next to each file; with it they are named attributes on the server. FreeBSD reaches them with `runat`.
 
 ```console

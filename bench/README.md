@@ -6,7 +6,7 @@ What is measured and why is in [docs/bench-plan.md](../docs/bench-plan.md). This
 |---|---|
 | `terraform/` | the VPC, the two instances, the bucket and EFS |
 | `run.sh` | drives a run from the local machine, through Systems Manager |
-| `profiles/` | the sizes and the targets of a run: `smoke.env`, `full.env`, `sync.env`, `variations.env`, `small.env`, `tree.env`, `writes.env`, `v42.env` |
+| `profiles/` | the sizes and the targets of a run: `smoke.env`, `full.env`, `full-notree.env`, `sync.env`, `variations.env`, `small.env`, `tree.env`, `writes.env`, `v42.env` |
 | `fio/` | the fio job files; the sizes come from the profile |
 | `remote/` | what runs on the instances: `targets.sh` says what each target is |
 | `summarize.py` | turns the results into tables |
@@ -46,6 +46,8 @@ $ OLD_COMMIT=abc1234 TARGETS="nfs4s3-async-all nfs4s3-async-all-old" bench/run.s
 ### Through FUSE
 
 `nfs4s3-fuse`, `nfs4s3-fuse-async-all` and `nfs4s3-fuse-async-all-memlimit` are mounted by the server itself, with `--fuse-mount`, and their workloads run on the instance of the server: there is no network and no NFS between them and the file system, and they share the CPUs and the memory of that instance with the server. Before a read, the workloads drop the page cache of that instance, which for these targets is also the one that holds the files of the server's disk cache. Nothing is taken over on these targets: a standby serves NFS.
+
+Where every change waits for S3, the tree of `full` is not for these targets, nor for `nfs4s3` over NFS: 85,000 files, each created, written and given its times with a round trip to S3, are hours. `full-notree` is `full` without it: `TARGETS=nfs4s3-fuse bench/run.sh full-notree`. `sync` has a small tree.
 
 The instances shut themselves down 12 hours after their first boot (`max_hours`), so that a run that was forgotten stops costing. After that, `terraform destroy` and `apply` again: the local disk of the server does not come back. Or start them and do by hand what the first boot did: format the local disk of the server and mount it at `/data`, mount its gp3 volume at `/export/gp3`, `mkdir /data/metrics` for the collector and restart it, and `shutdown -h +720` on both.
 
