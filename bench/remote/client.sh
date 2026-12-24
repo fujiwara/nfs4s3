@@ -1,6 +1,7 @@
 #!/bin/bash
 # One phase of one target, as root on the client: mount, run the workloads,
-# unmount, upload what they wrote down.
+# unmount, upload what they wrote down. For a target that the server mounts
+# itself through FUSE it runs on the server, and mounts nothing.
 #
 #   client.sh TARGET PHASE [last]
 #
@@ -23,10 +24,17 @@ out=results/$RUN_ID/$target/client
 cache=/mnt/gp3/mountpoint-cache
 mkdir -p $mnt "$out"
 
+# mounted is yes for what this script mounts and unmounts, server for what
+# the server mounted, and empty for a directory of a local volume.
+mounted=yes
 case $mount in
 gp3)
     dir=/mnt/gp3/$RUN_ID
     mounted=
+    ;;
+fuse)
+    mounted=server
+    mountpoint -q $mnt
     ;;
 nfs4)
     mount -t nfs4 -o "$mount_opts" "$SERVER_IP:/" $mnt
@@ -59,7 +67,7 @@ if [ $status != 0 ]; then
     echo "mounting $target failed" >&2
     exit 1
 fi
-if [ "${mounted-yes}" = yes ]; then
+if [ -n "$mounted" ]; then
     grep " $mnt " /proc/mounts | tee "$out/mount-$phase.txt"
 fi
 # With another version the client copies by reading and writing, and says
@@ -78,7 +86,7 @@ fi
 BENCH_WAITS=$waits remote/workloads.sh "$phase" "$dir" "$out" "$can"
 status=$?
 
-if [ "${mounted-yes}" = yes ]; then
+if [ "$mounted" = yes ]; then
     case $mount in
     nfs4 | nfs3 | efs) cp /proc/self/mountstats "$out/mountstats-$phase.txt" ;;
     esac
@@ -87,9 +95,11 @@ if [ "${mounted-yes}" = yes ]; then
         rm -rf "$dir"
     fi
     umount $mnt || status=1
-elif [ -n "$last" ]; then
+elif [ -z "$mounted" ] && [ -n "$last" ]; then
     rm -rf "$dir"
 fi
 aws s3 sync --only-show-errors "$out" "s3://$BUCKET/results/$RUN_ID/$target/client/"
-aws s3 cp --only-show-errors "results/$RUN_ID/versions-client.txt" "s3://$BUCKET/results/$RUN_ID/"
+if [ -f "results/$RUN_ID/versions-client.txt" ]; then
+    aws s3 cp --only-show-errors "results/$RUN_ID/versions-client.txt" "s3://$BUCKET/results/$RUN_ID/"
+fi
 exit $status

@@ -9,7 +9,7 @@ shutdown -h +${max_minutes}
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y curl sysstat unzip nfs-kernel-server
+apt-get install -y curl sysstat unzip nfs-kernel-server fio fuse3
 # It serves only while it is the target: nfs4s3 and ZeroFS take its port.
 systemctl disable --now nfs-server
 snap install aws-cli --classic

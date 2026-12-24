@@ -5,9 +5,12 @@
 # target_config NAME sets
 #   kind         the program on the server: nfs4s3, zerofs, knfsd (the NFS
 #                server of the kernel, on a gp3 volume) or none
+#   binary       the file of the program, for nfs4s3
 #   server_args  more arguments for it; for knfsd, sync or async of the export
 #   memlimit     yes to run nfs4s3 with GOMEMLIMIT, see server.sh
-#   mount        how the client mounts it: nfs4, nfs3, 9p, efs, gp3, mountpoint
+#   mount        how the client mounts it: nfs4, nfs3, 9p, efs, gp3, mountpoint;
+#                fuse is mounted by the server on its own host, and the
+#                workloads run there
 #   mount_opts   options of that mount
 #   can          posix, or objects for what only creates and reads whole files
 #   waits        yes when every change, or every file that is closed, waits
@@ -15,8 +18,15 @@
 target_config() {
     local nfs41=vers=4.1,hard,rsize=1048576,wsize=1048576
     local nfs42=vers=4.2,hard,rsize=1048576,wsize=1048576
-    kind=none server_args='' mount='' mount_opts='' can=posix waits='' memlimit=''
+    kind=none server_args='' mount='' mount_opts='' can=posix waits='' memlimit='' binary=nfs4s3
     case $1 in
+    # A target of nfs4s3 as the commit OLD_COMMIT of run.sh served it, to
+    # see on the same instances what has changed since.
+    *-old)
+        target_config "${1%-old}" || return 1
+        test "$kind" = nfs4s3 || return 1
+        binary=nfs4s3-old
+        ;;
     # The volume on the client itself: no network, and no server.
     gp3) mount=gp3 ;;
     # What nfs4s3 is compared with: the same volume behind the NFS server
@@ -34,6 +44,10 @@ target_config() {
     nfs4s3-async-all) kind=nfs4s3 server_args='--async all' mount=nfs4 mount_opts=$nfs41 ;;
     # With a limit for the memory of the Go runtime.
     nfs4s3-async-all-memlimit) kind=nfs4s3 server_args='--async all' memlimit=yes mount=nfs4 mount_opts=$nfs41 ;;
+    # Mounted through FUSE on the host of the server, without NFS.
+    nfs4s3-fuse) kind=nfs4s3 mount=fuse waits=yes ;;
+    nfs4s3-fuse-async-all) kind=nfs4s3 server_args='--async all' mount=fuse ;;
+    nfs4s3-fuse-async-all-memlimit) kind=nfs4s3 server_args='--async all' memlimit=yes mount=fuse ;;
     # Mounted with NFSv4.2, for the phase v42 of workloads.sh.
     nfs4s3-v42) kind=nfs4s3 mount=nfs4 mount_opts=$nfs42 waits=yes ;;
     nfs4s3-async-all-v42) kind=nfs4s3 server_args='--async all' mount=nfs4 mount_opts=$nfs42 ;;
