@@ -9,8 +9,8 @@
 <path d="M250,104.5 h61.1 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-61.1 z" fill="#257de0"/>
 <text x="322.1" y="118.0" font-size="13" fill="#191919" font-weight="600">162</text>
 <text x="240" y="145.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3, --async all</text>
-<path d="M250,131.5 h92.5 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-92.5 z" fill="#257de0"/>
-<text x="353.5" y="145.0" font-size="13" fill="#191919" font-weight="600">240</text>
+<path d="M250,131.5 h91.7 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-91.7 z" fill="#257de0"/>
+<text x="352.7" y="145.0" font-size="13" fill="#191919" font-weight="600">238</text>
 <text x="240" y="172.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS, sync_writes</text>
 <path d="M250,158.5 h0.0 a2.813397129186603,2.813397129186603 0 0 1 2.813397129186603,2.813397129186603 v12.373205741626794 a2.813397129186603,2.813397129186603 0 0 1 -2.813397129186603,2.813397129186603 h-0.0 z" fill="#8f8f8f"/>
 <text x="259.8" y="172.0" font-size="13" fill="#191919">7</text>
@@ -31,7 +31,7 @@
 <line x1="250" y1="325" x2="250" y2="460" stroke="#e4e4e4"/>
 <text x="240" y="343.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3</text>
 <path d="M250,329.5 h82.1 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-82.1 z" fill="#257de0"/>
-<text x="343.1" y="343.0" font-size="13" fill="#191919" font-weight="600">226–255</text>
+<text x="343.1" y="343.0" font-size="13" fill="#191919" font-weight="600">226–253</text>
 <text x="240" y="370.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
 <path d="M250,356.5 h43.3 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-43.3 z" fill="#8f8f8f"/>
 <text x="304.3" y="370.0" font-size="13" fill="#191919">132</text>
@@ -48,8 +48,8 @@
 <path d="M626,481.5 h22 M642,476.5 l7,5 l-7,5" fill="none" stroke="#257de0" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/><text x="656" y="486.0" font-size="12.5" font-weight="600" fill="#191919">longer is better</text>
 <line x1="250" y1="496" x2="250" y2="631" stroke="#e4e4e4"/>
 <text x="240" y="514.0" font-size="13" text-anchor="end" fill="#191919" font-weight="600">nfs4s3</text>
-<path d="M250,500.5 h171.4 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-171.4 z" fill="#257de0"/>
-<text x="432.4" y="514.0" font-size="13" fill="#191919" font-weight="600">443–464</text>
+<path d="M250,500.5 h171.0 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-171.0 z" fill="#257de0"/>
+<text x="432.0" y="514.0" font-size="13" fill="#191919" font-weight="600">414–490</text>
 <text x="240" y="541.0" font-size="13" text-anchor="end" fill="#191919">ZeroFS over NFS</text>
 <path d="M250,527.5 h45.9 a4,4 0 0 1 4,4 v10 a4,4 0 0 1 -4,4 h-45.9 z" fill="#8f8f8f"/>
 <text x="306.9" y="541.0" font-size="13" fill="#191919">129</text>

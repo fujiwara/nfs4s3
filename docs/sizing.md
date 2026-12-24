@@ -104,6 +104,8 @@ With `--async all`, after random writes of 4 KiB to a file of 256 MiB for nine m
 | Writes of 4 KiB, buffered, per second | 63,417 | 54,911 |
 | Most memory of the server, 2026-12-22, GB | 5.8 | 2.1 |
 
+The same writes on 2026-12-24, after ADR 0042 ([bench-results.md](bench-results.md#writes-small-and-tree)): the database is 77 MB with the default and 75 MB with 900 B, a start after a kill takes 2.0 to 3.0 s, the writes with `fsync` are 3,422 / 15,016 and 3,511 / 15,373 a second, buffered 56,834 and 56,858, and the server has 2.1 GB at most with either.
+
 Every such write was inline with the default then, thousands a second. The data is moved to segments once a file has gathered 1 MiB of it (`--inline-limit`), but the file of the database keeps the size it reached, and a start restores all of it. On the first day a start also uploaded all of it again before it served; since [ADR 0032](ADR/0032-chain-of-generations.md) it does that in the background, which is the difference between the days, and a [standby](../README.md#a-standby) saves the restore.
 
 Without `--async`, a tree of 4,463 files: writes of 4 KiB with `fsync` and one job are 24 a second with the default and 13 with 900 B, 162 and 160 with 16 jobs; reading the tree after a restart takes 1.8 and 1.7 s; the start after the writes 1.5 and 1.0 s. Creating 200 small files one after the other takes 16.5 s with the default and 23.7 s with 900 B (82 and 119 ms a file), 5.0 and 5.2 s with 8 writers; unpacking the tree 1,012 and 1,082 s.

@@ -1,0 +1,6 @@
+os: Ubuntu 26.04.1 LTS
+kernel: 7.0.0-1021-aws
+instance type: c7g.xlarge
+fio: fio-3.41
+mount-s3: mount-s3 1.26.0
+9p: available

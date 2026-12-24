@@ -1,8 +1,8 @@
-# Benchmark on EC2, 2026-12-18 to 2026-12-23
+# Benchmark on EC2, 2026-12-18 to 2026-12-24
 
 For what the numbers mean to someone who chooses a file system, see [comparison.md](comparison.md). This is the record of the runs.
 
-The first run of the plan in [bench-plan.md](bench-plan.md), with the scripts in [`bench/`](../bench/README.md). What was run, what came out, what went wrong, and what to look into next. `nfs4s3` was measured again a day later, after the changes that the first run led to: [`nfs4s3` again](#nfs4s3-again-2026-12-19), and once more after the next ones, with a standby that takes over: [2026-12-20](#nfs4s3-again-2026-12-20). On 2026-12-22 it ran beside the NFS server of Linux, with NFSv4.2 and with its memory recorded: [2026-12-22](#nfs4s3-again-2026-12-22-beside-the-nfs-server-of-linux). The other file systems ran on the same instances the night after: [2026-12-23](#the-other-file-systems-2026-12-23-on-the-same-instances).
+The first run of the plan in [bench-plan.md](bench-plan.md), with the scripts in [`bench/`](../bench/README.md). What was run, what came out, what went wrong, and what to look into next. `nfs4s3` was measured again a day later, after the changes that the first run led to: [`nfs4s3` again](#nfs4s3-again-2026-12-19), and once more after the next ones, with a standby that takes over: [2026-12-20](#nfs4s3-again-2026-12-20). On 2026-12-22 it ran beside the NFS server of Linux, with NFSv4.2 and with its memory recorded: [2026-12-22](#nfs4s3-again-2026-12-22-beside-the-nfs-server-of-linux). The other file systems ran on the same instances the night after: [2026-12-23](#the-other-file-systems-2026-12-23-on-the-same-instances). On 2026-12-24 `nfs4s3` alone ran beside its own server of the day before, and through FUSE: [2026-12-24](#nfs4s3-again-2026-12-24-beside-the-server-of-the-day-before-and-through-fuse).
 
 ## Setup
 
@@ -668,6 +668,127 @@ Then `full` with the changes, `nfs4s3 --async all` alone, 65 minutes (`bench/res
 - One request takes 0.33 ms where it took 0.42, and the listing, which is one request a file from this client, a quarter less.
 - **The start after the writes took 7 s longer.** The change does not touch the restore, and starts of this database took 29 to 43 s before; not looked into.
 - Right after a start, while it reads from S3, the server had more memory than the day before in some jobs (4.7 GB against 3.3 GB with four sequential readers). That it has more than it should right after a start was seen the day before and is not explained.
+
+## `nfs4s3` again, 2026-12-24, beside the server of the day before, and through FUSE
+
+After [ADR 0042](ADR/0042-inline-where-it-saves-a-wait.md) (what is stored inline), [ADR 0043](ADR/0043-fuse.md) with the changes of the write buffer and of the renewal of leases that came with it, and [ADR 0044](ADR/0044-leave-a-live-server-alone.md). Only `nfs4s3` ran; for the other file systems see the days before. New this time:
+
+- **The server of 2026-12-23 ran beside the new one**, on the same instances in the same hours: `60e9c76`, the commit of the `--async all` numbers of that day, as the targets with `-old` at the end of their names. The instances were made again for this run, and numbers of two days are not compared.
+- **The FUSE mount** ([ADR 0043](ADR/0043-fuse.md)): the server mounts the file system itself and the workloads run on its instance, with no network and no NFS in between, sharing its 4 CPUs and 16 GiB.
+
+| Run | What | Commit | Time |
+|---|---|---|---:|
+| `full` | `nfs4s3-async-all`, the same of 2026-12-23, the same with `GOMEMLIMIT=1792MiB` | `12fefe7` | 186 min |
+| `full` | the three targets through FUSE: `--async all`, the same with `GOMEMLIMIT`, the default | `3eb0b9e` | 210 min |
+| `sync` | `nfs4s3`, the same of 2026-12-23, `nfs4s3` through FUSE | `3eb0b9e` | 30 min |
+| `writes` | as on 2026-12-22 | `3eb0b9e` | 42 min |
+| `small` | as on 2026-12-22 | `3eb0b9e` | 132 min |
+| `tree` | the tree of Linux 6.8 unpacked and read after a restart, with and without the merging of small segments | `3eb0b9e` | 30 min |
+| `sync`, `full` | the FUSE targets again after two changes that the runs above led to; the default mode without the tree | `556b231` | 10 + 58 + 58 + 48 min |
+
+Between `12fefe7` and `556b231` only the FUSE front end changed. `fsck --verify-data` found no problem on any target. One step failed, stopped by hand: see [the tree where every change waits](#the-tree-where-every-change-waits-for-s3-was-stopped). The summaries are in `bench/results/20261224-*`.
+
+### What the changes since 2026-12-23 did
+
+`full`, `--async all`, the server of 2026-12-23 and the new one on the same instances. Median of three repetitions; reads that are not in the cache once.
+
+| | 2026-12-23 (`60e9c76`) | new (`12fefe7`) | new, `GOMEMLIMIT` |
+|---|---:|---:|---:|
+| Write 4 KiB at random with `fsync`, 1 job, per second | 2,126 | 3,556 | 3,514 |
+| the same, 16 jobs | 4,176 | 14,851 | 15,280 |
+| Write 4 KiB at random, not synced | 64,588 | 57,688 | 57,324 |
+| Read 4 KiB at random from the cache, 1 at a time | 3,165 | 3,446 | 3,423 |
+| the same, 16 at a time | 26,503 | 31,008 | 30,653 |
+| the same, not in the cache, 16 at a time | 14,176 | 16,488 | 16,777 |
+| Read 64 KiB at random from the cache, 1 / 16 at a time | 2,284 / 9,444 | 2,409 / 9,445 | 2,345 / 9,443 |
+| Write 8 GiB in sequence, 1 / 4 jobs, MiB/s | 285 / 264 | 238 / 262 | 239 / 263 |
+| Read 8 GiB from S3, 1 / 4 jobs, MiB/s | 242 / 479 | 226 / 414 | 253 / 490 |
+| the same from the cache | 592 / 592 | 592 / 592 | 592 / 592 |
+| 10,000 small files, one job: create / list / remove, s | 18.0 / 3.6 / 8.0 | 15.1 / 3.1 / 6.6 | 15.5 / 3.2 / 6.4 |
+| the same, eight jobs | 8.0 / 3.1 / 7.5 | 7.2 / 2.5 / 6.1 | 6.7 / 2.5 / 5.9 |
+| Linux 6.8: unpack / `git add` / `git status` / remove, s | 241 / 500 / 8.6 / 159 | 230 / 528 / 7.7 / 141 | 221 / 514 / 7.8 / 140 |
+| A start after the writes, s | 42.4 | 9.6 | 9.4 |
+| The metadata database after the writes | 1.4 GB | 425 MB | 425 MB |
+| Memory of the server, most of the run, MiB | 4,515 | 2,595 | 1,860 |
+
+- **Synced writes are 1.7 times as many from one job and 3.6 times from sixteen.** With [ADR 0042](ADR/0042-inline-where-it-saves-a-wait.md) such a write to a large file is no longer stored in the metadata database: the database after the writes is a third, a start after them takes 9.6 s where it took 42, and the server needs 2.6 GiB where it needed 4.5. How much of the gain is that, and how much the write buffer that is no longer walked for every write, was not measured.
+- **Reads of 4 KiB from the cache are a tenth to a sixth faster.**
+- **The rest is the same.** The three repetitions of the sequential write with one job were 287, 238 and 225 MiB/s with the new server and 285, 230 and 285 with the old one: the medians differ, the runs do not. Writes that are not synced were 55,000 to 67,000 a second with the new server and 62,000 to 68,000 with the old.
+- **`GOMEMLIMIT`** again costs nothing that can be seen, and the server then stays below 1.9 GiB.
+
+The server of 2026-12-23 was within a tenth of its numbers of that day in all but the sequential write with one job (285 MiB/s where it had 240).
+
+`sync`, where every change waits for S3, `nfs4s3` and `nfs4s3-old`: no difference. 24 and 25 synced writes a second from one job, 159 and 164 from sixteen, 162 and 161 MiB/s written in sequence, 200 small files created in 17.2 and 16.7 s.
+
+### `writes`, `small` and `tree`
+
+`writes` (`--async all`, the default threshold and `--inline-threshold 900`): 3,400 to 3,500 synced writes a second from one job and 15,000 to 15,400 from sixteen, as in `full`; the database after them is 75 to 77 MB with either setting, and a start after a kill takes 2.0 to 3.0 s. A standby had its copy 1.7 s after its start and took over in 0.55 s, three times of three.
+
+`small`: where every change waits, the tree of git 2.45 (4,464 files) is unpacked in 1,017 to 1,070 s, and 200 small files are created in 16.5 to 23.0 s by one job and 4.7 to 5.2 s by eight; with `--async all` in 10.4 to 11.6 s and 0.7 s. The tree read after a restart with empty caches, 16 files at a time: 4.5 s without the merging of small segments and 1.0 s with it where every change waits, 1.8 s and 0.9 s with `--async all`.
+
+`tree` (`--async all`, Linux 6.8): unpacked in 215 s without the merging and 273 s with it; read after a restart with empty caches in 33.2 s and 15.5 s, and again from the cache in 13.9 s and 12.4 s.
+
+### Through FUSE
+
+The first run of the FUSE targets found three things in the front end, which were changed, and the targets ran again:
+
+- **A sync of the file system after files were removed failed** with `Stale file handle` (found by `smoke`): the kernel wrote the times it keeps for an inode after the inode was removed. Fixed before `full`.
+- **A synced write was two commits**: the kernel sends the time of a write in a request of its own, before it asks for the sync, and that waited for S3 as the sync does. [ADR 0045](ADR/0045-the-time-of-a-write-with-the-write.md).
+- **Asynchronous direct I/O was done one request at a time**, so the random reads of the profiles, which queue 16, ran as if they queued one. [ADR 0046](ADR/0046-asynchronous-direct-io.md).
+
+`--async all`, `full`, on the same instances: the FUSE mount before the two changes (`3eb0b9e`) and after them (`556b231`), beside the NFS mount of the same day.
+
+| | FUSE before | FUSE after | NFS |
+|---|---:|---:|---:|
+| Read 4 KiB at random from the cache, 1 at a time, per second | 6,537 | 6,135 | 3,446 |
+| the same, 16 at a time | 6,522 | 28,708 | 31,008 |
+| the same, not in the cache, 16 at a time | 12 | 15,843 | 16,488 |
+| Read 64 KiB at random from the cache, 1 / 16 at a time | 6,013 / 5,982 | 5,703 / 18,017 | 2,409 / 9,445 |
+| the same, not in the cache, 16 at a time | 12 | 11,876 | 5,951 |
+| Write 4 KiB at random with `fsync`, 1 job | 9,590 | 13,810 | 3,556 |
+| the same, 16 jobs | 8,532 | 14,327 | 14,851 |
+| Write 4 KiB at random, not synced | 17,853 | 25,652 | 57,688 |
+| Write 8 GiB in sequence, 1 / 4 jobs, MiB/s | 172 / 190 | 277 / 275 | 238 / 262 |
+| Read 8 GiB from S3, 1 / 4 jobs, MiB/s | 247 / 423 | 269 / 449 | 226 / 414 |
+| the same from the cache | 360 / 361 | 358 / 367 | 592 / 592 |
+| 10,000 small files, one job: create / list / remove, s | 10.7 / 0.9 / 14.8 | 8.5 / 0.9 / 13.6 | 15.1 / 3.1 / 6.6 |
+| the same, eight jobs | 6.7 / 1.0 / 14.3 | 6.0 / 1.0 / 12.6 | 7.2 / 2.5 / 6.1 |
+| Linux 6.8: unpack / `git add` / `git status` / remove, s | 184 / 277 / 18.6 / 167 | 173 / 191 / 8.7 / 234 | 230 / 528 / 7.7 / 141 |
+| Memory of the server, most of the run, MiB | 2,369 | 2,360 | 2,595 |
+
+With `GOMEMLIMIT` the numbers after the changes are the same within a tenth, and the server stays below 1.9 GiB.
+
+- **One request at a time costs half of what it costs over NFS**: 0.16 ms for a read of 4 KiB from the cache where NFS takes 0.29.
+- **Many at a time are level with NFS** for 4 KiB and twice NFS for 64 KiB, now that they are sent together. Before, 16 at a time were what one is.
+- **Writes are faster by 40 to 60 %** with the time of a write no longer a change of its own; the `git add` of the tree by a third.
+- **Lower than NFS**: writes at random places that are not synced (44 %), reads of a large file from the cache (360 MiB/s against 592), removing files (twice the time). Not looked into.
+- **Asynchronous direct I/O costs one request at a time a little**: reads from the cache, one at a time, were 6 to 10 % fewer after the change in all four runs that have both.
+- **Removing the tree took 234 s after the changes and 167 s before** (230 s and 145 s with `GOMEMLIMIT`). Not explained; removing 10,000 small files took the same time before and after.
+
+Where every change waits for S3 (`nfs4s3-fuse`), `sync` and `full` without the tree:
+
+| | FUSE before | FUSE after | NFS |
+|---|---:|---:|---:|
+| `sync`: write 4 KiB at random with `fsync`, 1 job, per second | 12 | 25 | 24 |
+| the same, 16 jobs | 84 | 162 | 159 |
+| `sync`: write 128 MiB in sequence, 1 / 4 jobs, MiB/s | 73 / 144 | 152 / 203 | 162 / 200 |
+| `sync`: 200 small files created, one / eight jobs, s | 24.7 / 6.9 | 16.4 / 5.1 | 17.2 / 4.9 |
+| `sync`: read 4 KiB at random from the cache, 1 / 16 at a time | 11,182 / 10,928 | 9,958 / 30,301 | 3,561 / 31,327 |
+| `full`: write 8 GiB in sequence, 1 / 4 jobs, MiB/s | 138 / 114 | 270 / 264 | |
+| `full`: 1,000 small files created, one / eight jobs, s | 126 / 33.9 | 80.4 / 22.4 | |
+
+A synced write through FUSE is now what it is over NFS: one request to S3.
+
+#### The tree where every change waits for S3 was stopped
+
+`full` unpacks Linux 6.8 on every target. On `nfs4s3-fuse`, before the changes, `tar` had written 4,700 of the 85,000 files after 15 minutes: every file is created, written and given its times, one after the other, and each of those waits for S3. That is five hours, and `tar` was stopped by hand; `git add` of what was there took 993 s. After the changes the target ran without the tree (`TREE_URL=` in a copy of the profile). `comparison.md` says of NFS that such a tree was not run, for the same reason.
+
+### What is not explained, as of 2026-12-24
+
+- Removing the tree of Linux through FUSE is slower after the two changes.
+- Through FUSE: writes that are not synced at 44 % of NFS, reads of a large file from the cache at 61 %, removing small files at twice the time.
+- Locally, behind 50 ms of latency, 300 small files were created through FUSE in 104 s and over NFS in 67 s where every change waits; on EC2 the two are level (16.4 s and 17.2 s for 200).
+- From the days before: what holds one read at a time over NFS at 0.29 ms; the memory right after a start.
 
 ## What went wrong on 2026-12-18
 

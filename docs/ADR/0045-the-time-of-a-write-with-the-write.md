@@ -34,6 +34,10 @@ The order of commits is not changed: the time travels where the time of the serv
 
 Locally, counted in a test: a write of 4 KiB followed by `fsync` is one commit of metadata, where it was two; the modification time in the object store after it is the one that the mount showed.
 
+On EC2 the same day, the same instances, before and after ([bench-results.md](../bench-results.md#through-fuse)): where every change waits for S3, writes of 4 KiB with `fsync` went from 12 to 25 a second from one job and from 84 to 162 from sixteen, where NFS has 24 and 159; a file of 128 MiB was written at 152 MiB/s where it was 73. With `--async all`, a file of 8 GiB at 277 MiB/s where it was 172, and synced writes of 4 KiB from one job at 13,800 a second where they were 9,600. The second measurement has the change of [ADR 0046](0046-asynchronous-direct-io.md) in it as well, which does not touch these jobs.
+
+xfstests, the group `quick` on a FUSE mount: the same tests fail as before, those that the script expects to.
+
 ## Not verified
 
 - Other kernels than Linux 6.8 and 7.0: whether they send the time in the same form.
