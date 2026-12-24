@@ -130,6 +130,33 @@ type fileBuf struct {
 	killPriv bool   // a write by an unprivileged user clears set-ID bits
 }
 
+// SetWriteTime makes t the time of the writes of a file that are buffered:
+// the flush that stores them stores it as the modification time, in the
+// same commit. It reports whether there are such writes; without them
+// nothing is changed, and the time is set as any other attribute is.
+//
+// It is for a front end whose kernel keeps the time of a write itself and
+// sends it apart from the data. The time is then no safer than the data it
+// belongs to, and needs no commit of its own.
+func (fs *FS) SetWriteTime(ino uint64, t time.Time) bool {
+	fs.bufMu.Lock()
+	b := fs.bufs[ino]
+	if b == nil {
+		fs.bufMu.Unlock()
+		return false
+	}
+	b.mu.Lock()
+	fs.bufMu.Unlock()
+	defer b.mu.Unlock()
+	// What is being flushed has taken its time with it.
+	if len(b.dirty) == 0 {
+		return false
+	}
+	b.wtime = t.UnixNano()
+	b.mtime = true
+	return true
+}
+
 // pendingAttr is what a flush applies to the inode besides the data.
 type pendingAttr struct {
 	wtime    int64

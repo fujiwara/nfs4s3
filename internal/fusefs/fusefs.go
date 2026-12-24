@@ -412,7 +412,17 @@ func (f *FS) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.AttrO
 		sa.Mtime = &t
 	}
 	return f.do(cancel, func(ctx context.Context) error {
-		a, err := f.vfs.SetAttr(ctx, f.cred(&in.InHeader), in.NodeId, sa)
+		var a vfs.Attr
+		var err error
+		if sa.Mtime != nil && timeOfWrites(in.Valid) && f.vfs.SetWriteTime(in.NodeId, *sa.Mtime) {
+			// The kernel keeps the time of the writes it has
+			// gathered and sends it before it asks for a sync, and
+			// when it writes them out. It goes to S3 with those
+			// writes, and not in a commit of its own before them.
+			a, err = f.vfs.GetAttr(ctx, in.NodeId)
+		} else {
+			a, err = f.vfs.SetAttr(ctx, f.cred(&in.InHeader), in.NodeId, sa)
+		}
 		if err == nil && in.Valid&fuse.FATTR_KILL_SUIDGID != 0 {
 			if err = f.killSetID(ctx, &in.InHeader, in.NodeId); err == nil {
 				a, err = f.vfs.GetAttr(ctx, in.NodeId)
@@ -439,6 +449,13 @@ func (f *FS) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.AttrO
 		}
 		return err
 	})
+}
+
+// timeOfWrites says whether a change of attributes is the modification time
+// alone, as the kernel sends the time of the writes that it gathered.
+func timeOfWrites(valid uint32) bool {
+	const beside = fuse.FATTR_CTIME | fuse.FATTR_FH | fuse.FATTR_LOCKOWNER
+	return valid&fuse.FATTR_MTIME != 0 && valid&^(fuse.FATTR_MTIME|beside) == 0
 }
 
 // onlyTimes says whether a change of attributes changes nothing but times.
