@@ -29,7 +29,10 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 - **A rename that must not replace, or that exchanges two names** (`renameat2` with `RENAME_NOREPLACE` or `RENAME_EXCHANGE`) fails with `EINVAL`. Programs fall back to a plain rename (`mv -n` checks first).
 - **`cp --reflink=always` fails**: the kernel has no way to ask a FUSE file system for a clone. `cp` without it copies with `copy_file_range`, which the server does itself, for large files in S3.
 - **Many threads that sync one file do not add up.** The kernel lets one of them at a time write to a file and sync it: 16 jobs with `fsync` on one file did 3,400 writes a second, on 16 files 7,800 (NFS over the loopback: 9,100 and 12,500).
-- **Small writes at random places of a large file, not synced, are six tenths of what NFS does** (11,700 a second against 19,600 in a virtual machine). Not explained.
+- **Small writes at random places of a large file, not synced, are less than half of what NFS does**: 25,700 a second against 57,700 on EC2 with `--async all` ([bench-results.md](bench-results.md#through-fuse)). Not explained.
+- **A large file that is read again is read at six tenths of what NFS does**: 360 MiB/s from the cache of the server against 592. Not explained.
+- **Removing files takes twice as long as over NFS**: 10,000 small files in 13.6 s against 6.6 s, the tree of Linux 6.8 in 234 s against 141 s. Not explained; the tree took 167 s before asynchronous direct I/O and the time of a write with the write ([ADR 0045](ADR/0045-the-time-of-a-write-with-the-write.md), [0046](ADR/0046-asynchronous-direct-io.md)).
+- **One direct read at a time is 6 to 10 % slower since asynchronous direct I/O** ([ADR 0046](ADR/0046-asynchronous-direct-io.md)); 16 at a time are four times as many.
 - **A device node is not opened.** The mount has `nodev`, as every FUSE mount that is not made by root's own `mount` has: `mknod` makes the node and a listing shows it, and opening it fails with `EACCES`. Over NFS the client opens it.
 - **The times of a file are between the years 1678 and 2262.** A time outside of them is stored as the nearest of those; until the next mount the kernel shows the time that was set.
 - **Reading a file does not set its access time**, as over NFS: each would be a commit. A program that sets it (`touch -a`, `utimensat`) does.
@@ -40,7 +43,7 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 - **xfstests generic/551 fails on a FUSE mount.** The test submits direct writes that together fill the memory that is free, and is killed for lack of memory: the server is a process on the same machine and needs some. It is not in the group `quick` and does not run weekly.
 - **No soak test on a FUSE mount.** pjdfstest, xfstests (the group `quick`, with the failures that the script lists) and the tests of the repository run on one; nothing ran for longer than an hour, and no test kills the server under a FUSE mount.
 - **Not tried on macOS** (macFUSE), and not in a container, where it needs `/dev/fuse` and the right to mount.
-- **Measured in a virtual machine only**, against NFS over the loopback of the same machine ([ADR 0043](ADR/0043-fuse.md)).
+- **Measured on EC2 on one day, with the workload on the instance of the server**, which it shares with the server; the NFS numbers beside it are from another instance ([bench-results.md](bench-results.md#through-fuse)).
 
 ## NFS server
 
