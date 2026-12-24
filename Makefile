@@ -1,4 +1,4 @@
-.PHONY: clean test test-linux-client test-freebsd-client test-macos-client test-pjdfstest test-fuse-pjdfstest test-cthon test-nfstest test-xfstests test-pynfs test-soak test-stress test-tla bench install dist
+.PHONY: clean test test-linux-client test-freebsd-client test-macos-client test-pjdfstest test-fuse-pjdfstest test-cthon test-nfstest test-xfstests test-fuse-xfstests test-pynfs test-soak test-stress test-tla bench install dist
 
 nfs4s3: go.* *.go
 	go build -o $@ ./cmd/nfs4s3
@@ -53,6 +53,11 @@ XFSTESTS_SHARD ?=
 test-xfstests:
 	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-xfstests.sh GUEST_ENV="XFSTESTS_ARGS='$(XFSTESTS_ARGS)' XFSTESTS_SHARD=$(XFSTESTS_SHARD)" \
 		TIMEOUT=9000 scripts/linux-client-test.sh
+
+# The same on FUSE mounts of servers inside the virtual machine.
+test-fuse-xfstests:
+	GUEST_SCRIPT=$(CURDIR)/scripts/linux-fuse-xfstests.sh GUEST_ENV="XFSTESTS_ARGS='$(XFSTESTS_ARGS)' XFSTESTS_SHARD=$(XFSTESTS_SHARD)" \
+		VM_MEMORY=4096 TIMEOUT=9000 scripts/linux-client-test.sh
 
 # The long-running test. First without a client: random operations on the
 # VFS with failures of the object store, an eager garbage collection and

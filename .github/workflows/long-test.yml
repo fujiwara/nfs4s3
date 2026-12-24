@@ -152,6 +152,26 @@ jobs:
             shard: 4/4
             vers: "4.2"
             timeout: 120
+          - name: xfstests (1/4, FUSE)
+            id: xfstests-fuse-1
+            target: test-fuse-xfstests
+            shard: 1/4
+            timeout: 120
+          - name: xfstests (2/4, FUSE)
+            id: xfstests-fuse-2
+            target: test-fuse-xfstests
+            shard: 2/4
+            timeout: 120
+          - name: xfstests (3/4, FUSE)
+            id: xfstests-fuse-3
+            target: test-fuse-xfstests
+            shard: 3/4
+            timeout: 120
+          - name: xfstests (4/4, FUSE)
+            id: xfstests-fuse-4
+            target: test-fuse-xfstests
+            shard: 4/4
+            timeout: 120
           - name: soak
             id: soak
             target: test-soak

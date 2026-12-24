@@ -7,13 +7,16 @@
 package fusefs
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -30,6 +33,9 @@ type Options struct {
 	// asking again. Nothing but the mount changes the file system, so it
 	// only bounds how long the kernel trusts itself.
 	Timeout time.Duration
+	// Source is what the mount shows as its device, in the list of
+	// mounts and in df. Default "nfs4s3".
+	Source string
 	// Debug logs every request.
 	Debug bool
 	// Logger gets the changes of the namespace that fail.
@@ -47,6 +53,17 @@ type FS struct {
 	opts    Options
 	// requests counts what the kernel has asked.
 	requests atomic.Int64
+
+	// dirs has the directories that are open, see OpenDir.
+	dirsMu sync.Mutex
+	dirs   map[uint64]*openDir
+}
+
+// openDir is a directory that programs have open, and what it was when
+// the first of them opened it.
+type openDir struct {
+	opens int
+	attr  vfs.Attr
 }
 
 // Mount is a file system mounted at a directory.
@@ -69,12 +86,12 @@ func New(fs *vfs.FS, dir string, opts Options) (*Mount, error) {
 	if err := fs.ReclaimOrphans(context.Background()); err != nil {
 		return nil, err
 	}
-	f := &FS{RawFileSystem: fuse.NewDefaultRawFileSystem(), vfs: fs, timeout: opts.Timeout, opts: opts}
+	f := &FS{RawFileSystem: fuse.NewDefaultRawFileSystem(), vfs: fs, timeout: opts.Timeout, opts: opts, dirs: make(map[uint64]*openDir)}
 	server, err := fuse.NewServer(f, dir, &fuse.MountOptions{
 		// Others than the one who mounts: only root may allow them,
 		// unless /etc/fuse.conf says otherwise.
 		AllowOther: os.Geteuid() == 0,
-		FsName:     "nfs4s3",
+		FsName:     cmp.Or(opts.Source, "nfs4s3"),
 		Name:       "nfs4s3",
 		MaxWrite:   1 << 20,
 		// The kernel checks the mode bits, the owner and the sticky bit
@@ -224,17 +241,32 @@ func (f *FS) cred(h *fuse.InHeader) vfs.Cred {
 
 // killSetID clears the set-ID bits of a file that someone without the
 // privilege to keep them has changed.
-func (f *FS) killSetID(ctx context.Context, ino uint64) error {
+//
+// The bit of the group goes as Linux lets it go: when the group may
+// execute the file, and otherwise, where the bit means something else,
+// when the one who changed the file is neither root nor of its group. Of
+// their groups the kernel names one, so a member by another group loses
+// the bit too.
+func (f *FS) killSetID(ctx context.Context, h *fuse.InHeader, ino uint64) error {
 	a, err := f.vfs.GetAttr(ctx, ino)
 	if err != nil || a.Mode&0o6000 == 0 {
 		return err
 	}
 	m := a.Mode &^ 0o4000
-	if m&0o010 != 0 {
+	if m&0o010 != 0 || h.Uid != 0 && h.Gid != a.GID {
 		m &^= 0o2000
 	}
 	_, err = f.vfs.SetAttr(ctx, vfs.Cred{}, ino, vfs.SetAttr{Mode: &m})
 	return err
+}
+
+// changedBy clears the set-ID bits after a change of the content that
+// comes without a word of the kernel about them, unless root made it.
+func (f *FS) changedBy(ctx context.Context, h *fuse.InHeader, ino uint64) error {
+	if h.Uid == 0 {
+		return nil
+	}
+	return f.killSetID(ctx, h, ino)
 }
 
 func mode(a vfs.Attr) uint32 {
@@ -276,13 +308,35 @@ func (f *FS) entry(out *fuse.EntryOut, a vfs.Attr) {
 	out.NodeId = a.Ino
 	out.Generation = uint64(a.Generation)
 	out.SetEntryTimeout(f.timeout)
-	out.SetAttrTimeout(f.timeout)
+	out.SetAttrTimeout(f.attrTimeout(a))
 	fill(&out.Attr, a)
+}
+
+// attrTimeout is how long the kernel may keep these attributes. Those of
+// a file with a set-ID bit it does not keep: a write, an allocation or a
+// copy by somebody else clears the bits here, and the kernel, which does
+// not ask for the mode again after one of those, would go on showing them.
+func (f *FS) attrTimeout(a vfs.Attr) time.Duration {
+	if a.Type == vfs.TypeRegular && a.Mode&(syscall.S_ISUID|syscall.S_ISGID) != 0 {
+		return 0
+	}
+	return f.timeout
 }
 
 func (f *FS) Lookup(cancel <-chan struct{}, h *fuse.InHeader, name string, out *fuse.EntryOut) fuse.Status {
 	return f.do(cancel, func(ctx context.Context) error {
-		a, err := f.vfs.Lookup(ctx, f.cred(h), h.NodeId, name)
+		var a vfs.Attr
+		var err error
+		switch name {
+		case ".":
+			// The kernel asks so for a node that it no longer knows
+			// and has a file handle of.
+			a, err = f.vfs.GetAttr(ctx, h.NodeId)
+		case "..":
+			a, err = f.vfs.LookupParent(ctx, f.cred(h), h.NodeId)
+		default:
+			a, err = f.vfs.Lookup(ctx, f.cred(h), h.NodeId, name)
+		}
 		if err == nil {
 			f.entry(out, a)
 		}
@@ -297,12 +351,37 @@ func (f *FS) Forget(nodeid, nlookup uint64) {}
 func (f *FS) GetAttr(cancel <-chan struct{}, in *fuse.GetAttrIn, out *fuse.AttrOut) fuse.Status {
 	return f.do(cancel, func(ctx context.Context) error {
 		a, err := f.vfs.GetAttr(ctx, in.NodeId)
+		if errors.Is(err, vfs.ErrStale) {
+			// A directory that was removed is gone at once, and
+			// a program that has it open may still ask what it
+			// is: what it was, with no link.
+			f.dirsMu.Lock()
+			d := f.dirs[in.NodeId]
+			if d != nil {
+				a, err = d.attr, nil
+				a.Nlink = 0
+			}
+			f.dirsMu.Unlock()
+		}
 		if err == nil {
-			out.SetTimeout(f.timeout)
+			out.SetTimeout(f.attrTimeout(a))
 			fill(&out.Attr, a)
 		}
 		return err
 	})
+}
+
+// storable is the time nearest to t that an inode can hold: it counts the
+// nanoseconds in 64 bits, which is the years 1678 to 2262. The kernel
+// cannot be told so, and asks for any.
+func storable(t time.Time) time.Time {
+	if earliest := time.Unix(0, math.MinInt64); t.Before(earliest) {
+		return earliest
+	}
+	if latest := time.Unix(0, math.MaxInt64); t.After(latest) {
+		return latest
+	}
+	return t
 }
 
 func (f *FS) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.AttrOut) fuse.Status {
@@ -323,22 +402,24 @@ func (f *FS) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.AttrO
 	if in.Valid&fuse.FATTR_ATIME_NOW != 0 {
 		sa.AtimeNow = true
 	} else if t, ok := in.GetATime(); ok {
+		t = storable(t)
 		sa.Atime = &t
 	}
 	if in.Valid&fuse.FATTR_MTIME_NOW != 0 {
 		sa.MtimeNow = true
 	} else if t, ok := in.GetMTime(); ok {
+		t = storable(t)
 		sa.Mtime = &t
 	}
 	return f.do(cancel, func(ctx context.Context) error {
 		a, err := f.vfs.SetAttr(ctx, f.cred(&in.InHeader), in.NodeId, sa)
 		if err == nil && in.Valid&fuse.FATTR_KILL_SUIDGID != 0 {
-			if err = f.killSetID(ctx, in.NodeId); err == nil {
+			if err = f.killSetID(ctx, &in.InHeader, in.NodeId); err == nil {
 				a, err = f.vfs.GetAttr(ctx, in.NodeId)
 			}
 		}
 		if err == nil {
-			out.SetTimeout(f.timeout)
+			out.SetTimeout(f.attrTimeout(a))
 			fill(&out.Attr, a)
 		}
 		return err
@@ -530,7 +611,7 @@ func (f *FS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) fu
 			return err
 		}
 		if in.Mode&fuse.OPEN_KILL_SUIDGID != 0 {
-			if err := f.killSetID(ctx, in.NodeId); err != nil {
+			if err := f.killSetID(ctx, &in.InHeader, in.NodeId); err != nil {
 				_ = f.vfs.Release(ctx, in.NodeId)
 				return err
 			}
@@ -559,7 +640,7 @@ func (f *FS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (n uin
 			return err
 		}
 		if in.WriteFlags&fuse.WRITE_KILL_SUIDGID != 0 {
-			return f.killSetID(ctx, in.NodeId)
+			return f.killSetID(ctx, &in.InHeader, in.NodeId)
 		}
 		return nil
 	})
@@ -586,13 +667,19 @@ func (f *FS) Fallocate(cancel <-chan struct{}, in *fuse.FallocateIn) fuse.Status
 	const keepSize, punchHole = 1, 2
 	return f.do(cancel, func(ctx context.Context) error {
 		c := vfs.Cred{}
+		var err error
 		switch in.Mode {
 		case 0:
-			return f.vfs.Allocate(ctx, c, in.NodeId, in.Offset, in.Length)
+			err = f.vfs.Allocate(ctx, c, in.NodeId, in.Offset, in.Length)
 		case keepSize | punchHole:
-			return f.vfs.Deallocate(ctx, c, in.NodeId, in.Offset, in.Length)
+			err = f.vfs.Deallocate(ctx, c, in.NodeId, in.Offset, in.Length)
+		default:
+			return errNotSupported
 		}
-		return errNotSupported
+		if err == nil {
+			err = f.changedBy(ctx, &in.InHeader, in.NodeId)
+		}
+		return err
 	})
 }
 
@@ -616,6 +703,9 @@ func (f *FS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) (n 
 		count := min(in.Len, 1<<30)
 		done, err := f.vfs.Copy(ctx, vfs.Cred{}, in.NodeId, in.OffIn, in.NodeIdOut, in.OffOut, count)
 		n = uint32(done)
+		if err == nil {
+			err = f.changedBy(ctx, &in.InHeader, in.NodeIdOut)
+		}
 		return err
 	})
 	return n, st
@@ -627,15 +717,60 @@ func (f *FS) OpenDir(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut)
 		if err == nil && got&vfs.AccessRead == 0 {
 			return vfs.ErrAccess
 		}
-		return err
+		if err != nil {
+			return err
+		}
+		a, err := f.vfs.GetAttr(ctx, in.NodeId)
+		if err != nil {
+			return err
+		}
+		f.dirsMu.Lock()
+		defer f.dirsMu.Unlock()
+		d := f.dirs[in.NodeId]
+		if d == nil {
+			d = &openDir{attr: a}
+			f.dirs[in.NodeId] = d
+		}
+		d.opens++
+		return nil
 	})
 }
 
-func (f *FS) ReleaseDir(in *fuse.ReleaseIn) {}
+func (f *FS) ReleaseDir(in *fuse.ReleaseIn) {
+	f.dirsMu.Lock()
+	defer f.dirsMu.Unlock()
+	if d := f.dirs[in.NodeId]; d != nil {
+		if d.opens--; d.opens == 0 {
+			delete(f.dirs, in.NodeId)
+		}
+	}
+}
+
+// dots lists "." and "..", which the VFS does not: a listing has them at
+// the offsets 1 and 2, below every cookie of the VFS. It returns the cookie
+// to go on from, and false when the answer is full.
+func (f *FS) dots(ctx context.Context, in *fuse.ReadIn, add func(fuse.DirEntry) bool) (uint64, bool) {
+	if in.Offset >= dotDotOffset {
+		return in.Offset, true
+	}
+	if in.Offset < dotOffset && !add(fuse.DirEntry{Mode: syscall.S_IFDIR, Name: ".", Ino: in.NodeId, Off: dotOffset}) {
+		return 0, false
+	}
+	parent := in.NodeId
+	if a, err := f.vfs.LookupParent(ctx, vfs.Cred{}, in.NodeId); err == nil {
+		parent = a.Ino
+	}
+	return 0, add(fuse.DirEntry{Mode: syscall.S_IFDIR, Name: "..", Ino: parent, Off: dotDotOffset})
+}
+
+const dotOffset, dotDotOffset = 1, 2
 
 func (f *FS) ReadDir(cancel <-chan struct{}, in *fuse.ReadIn, out *fuse.DirEntryList) fuse.Status {
 	return f.do(cancel, func(ctx context.Context) error {
-		cookie := in.Offset
+		cookie, ok := f.dots(ctx, in, out.AddDirEntry)
+		if !ok {
+			return nil
+		}
 		for {
 			entries, eof, err := f.vfs.ReadDir(ctx, f.cred(&in.InHeader), in.NodeId, cookie, 256)
 			if err != nil {
@@ -659,7 +794,12 @@ func (f *FS) ReadDir(cancel <-chan struct{}, in *fuse.ReadIn, out *fuse.DirEntry
 // at every file of a directory a request for each.
 func (f *FS) ReadDirPlus(cancel <-chan struct{}, in *fuse.ReadIn, out *fuse.DirEntryList) fuse.Status {
 	return f.do(cancel, func(ctx context.Context) error {
-		cookie := in.Offset
+		// The kernel looks up neither of the two, so they come
+		// without attributes.
+		cookie, ok := f.dots(ctx, in, func(e fuse.DirEntry) bool { return out.AddDirLookupEntry(e) != nil })
+		if !ok {
+			return nil
+		}
 		for {
 			entries, eof, err := f.vfs.ReadDir(ctx, f.cred(&in.InHeader), in.NodeId, cookie, 256)
 			if err != nil {
