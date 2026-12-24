@@ -942,3 +942,34 @@ func TestSyncAfterRemove(t *testing.T) {
 		}
 	}
 }
+
+// TestSyncedWriteIsOneCommit: the kernel sends the time of a write apart
+// from the write, before it asks for the sync. Both go to the object store
+// in the commit of the sync, and the time is what the kernel showed.
+func TestSyncedWriteIsOneCommit(t *testing.T) {
+	e := mount(t)
+	batches := func() uint64 { return e.meta.(*sqlitestore.Store).Stats().Batches }
+	f, err := os.OpenFile(e.path("f"), os.O_CREATE|os.O_RDWR, 0o644)
+	must(t, err)
+	defer f.Close()
+	_, err = f.Write(pattern(1<<20, 1))
+	must(t, err)
+	must(t, f.Sync())
+	for i := range 3 {
+		before := batches()
+		_, err = f.WriteAt(pattern(4096, byte(i)), int64(i)*65536)
+		must(t, err)
+		must(t, f.Sync())
+		if n := batches() - before; n != 1 {
+			t.Errorf("write %d: %d commits of metadata for a synced write, want 1", i, n)
+		}
+	}
+	shown, err := f.Stat()
+	must(t, err)
+	fs := e.takeover()
+	a, err := fs.Lookup(context.Background(), vfs.Cred{}, vfs.RootIno, "f")
+	must(t, err)
+	if !a.Mtime.Equal(shown.ModTime()) {
+		t.Errorf("modification time in the object store: %v, the mount showed %v", a.Mtime, shown.ModTime())
+	}
+}
