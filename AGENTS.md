@@ -27,7 +27,17 @@
 - `make test` before every commit. It needs docker for the S3 server; without docker those tests are skipped, not passed.
 - A test for a guarantee must fail when the code that gives the guarantee is removed. Check that once.
 - The tests with a client (`make test-linux-client`, `test-freebsd-client`, `test-macos-client`, `test-pjdfstest`, `test-fuse-pjdfstest`, `test-cthon`, `test-nfstest`, `test-xfstests`, `test-fuse-xfstests`, `test-pynfs`, `test-soak`) need KVM, or a Mac for `test-macos-client`, and take long. Run the ones a change touches; all of them run weekly in the `long test` workflow.
-- To see the latency of a real S3 locally, put the proxy in front: `S3FAULT_ARGS="-delay-reply 50ms"`.
+
+## Measuring performance
+
+A run on EC2 costs hours and money each time. It is there to confirm what was found locally and to show what only real machines show, not to find what a local run would have found. Before one is asked for, what can be looked for locally has been looked for:
+
+- A local measurement has the latency of a real S3: the proxy in front, `S3FAULT_ARGS="-delay-reply 50ms"`. Without it a round trip to S3 costs a millisecond, and a request that waits for two commits where one would do looks like one that waits for one.
+- It measures the default mode, where changes wait for S3, and `--async all`. One shows the round trips to S3, the other the way to the server; neither shows what the other does.
+- It runs the jobs of the benchmark, those in `bench/fio/` and the workloads of `bench/remote/`, and not others that look alike: sixteen threads are not a queue of sixteen asynchronous requests.
+- It covers every front end and target that the run on EC2 will have, at a small size: a target that fails or is ten times slower than its neighbour is found here.
+- A change of what waits for S3, or of what a client or the kernel caches, makes earlier measurements of that path out of date. They are taken again, in both modes, and not quoted.
+- Where a number is not what the design predicts (a rate half of another's, a depth of 16 that does what a depth of 1 does), the requests and the commits are counted before anything else is measured. A count that a test can hold becomes a test.
 
 ## Tests that fail now and then
 
