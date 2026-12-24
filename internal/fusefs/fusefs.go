@@ -57,6 +57,12 @@ type FS struct {
 	// dirs has the directories that are open, see OpenDir.
 	dirsMu sync.Mutex
 	dirs   map[uint64]*openDir
+
+	// server is set before the first request is read.
+	server *fuse.Server
+
+	// arrived is called at the start of every read and write, in tests.
+	arrived atomic.Pointer[func(write bool)]
 }
 
 // openDir is a directory that programs have open, and what it was when
@@ -103,6 +109,7 @@ func New(fs *vfs.FS, dir string, opts Options) (*Mount, error) {
 	if err != nil {
 		return nil, err
 	}
+	f.server = server
 	m := &Mount{dir: dir, fs: f, server: server, done: make(chan struct{})}
 	go func() {
 		server.Serve()
@@ -664,6 +671,9 @@ func (f *FS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {
 }
 
 func (f *FS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buf []byte) (res fuse.ReadResult, st fuse.Status) {
+	if hook := f.arrived.Load(); hook != nil {
+		(*hook)(false)
+	}
 	st = f.do(cancel, func(ctx context.Context) error {
 		// The file is open: whether its opener may read was checked then.
 		data, _, err := f.vfs.Read(ctx, vfs.Cred{}, in.NodeId, in.Offset, int(in.Size))
@@ -674,12 +684,30 @@ func (f *FS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buf []byte) (res fuse
 }
 
 func (f *FS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (n uint32, st fuse.Status) {
+	if hook := f.arrived.Load(); hook != nil {
+		(*hook)(true)
+	}
 	st = f.do(cancel, func(ctx context.Context) error {
 		if err := f.vfs.Write(ctx, vfs.Cred{}, in.NodeId, in.Offset, data, false); err != nil {
 			return err
 		}
 		if in.WriteFlags&fuse.WRITE_KILL_SUIDGID != 0 {
-			return f.killSetID(ctx, &in.InHeader, in.NodeId)
+			if err := f.killSetID(ctx, &in.InHeader, in.NodeId); err != nil {
+				return err
+			}
+		}
+		if in.WriteFlags&fuse.WRITE_CACHE == 0 {
+			// A write that went past the page cache. The kernel
+			// drops the pages it has of that range when such a
+			// write returns to the program, and not when one
+			// that the program did not wait for is answered: a
+			// page that was read while it was under way would
+			// stay, with what was there before. So they are
+			// dropped here, before the answer: what is read
+			// from now on is what was written.
+			if st := f.server.InodeNotify(in.NodeId, int64(in.Offset), int64(len(data))); st != fuse.OK && st != fuse.ENOENT {
+				return syscall.Errno(st)
+			}
 		}
 		return nil
 	})

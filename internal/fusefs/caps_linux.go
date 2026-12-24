@@ -15,4 +15,8 @@ import "github.com/hanwen/go-fuse/v2/fuse"
 //
 // With export support the kernel can open a file by a handle of it that a
 // program kept: it looks up "." of the node, which is the inode.
-const capabilities = fuse.CAP_WRITEBACK_CACHE | fuse.CAP_HANDLE_KILLPRIV_V2 | fuse.CAP_EXPORT_SUPPORT
+//
+// Asynchronous direct I/O: without it the kernel sends the requests that a
+// program submitted together on a file opened with O_DIRECT one after the
+// other, each when the one before was answered.
+const capabilities = fuse.CAP_WRITEBACK_CACHE | fuse.CAP_HANDLE_KILLPRIV_V2 | fuse.CAP_EXPORT_SUPPORT | fuse.CAP_ASYNC_DIO
