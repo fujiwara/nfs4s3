@@ -418,12 +418,34 @@ func (f *FS) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.AttrO
 				a, err = f.vfs.GetAttr(ctx, in.NodeId)
 			}
 		}
+		if errors.Is(err, vfs.ErrStale) && onlyTimes(in.Valid) {
+			// The kernel keeps the times of an inode and writes
+			// them later, also those of an inode that was
+			// removed in between. There is nothing left to hold
+			// them, and nothing was lost: an error here would be
+			// the result of the sync of the file system.
+			f.dirsMu.Lock()
+			d := f.dirs[in.NodeId]
+			f.dirsMu.Unlock()
+			a, err = vfs.Attr{Ino: in.NodeId, Type: vfs.TypeRegular}, nil
+			if d != nil {
+				a = d.attr
+				a.Nlink = 0
+			}
+		}
 		if err == nil {
 			out.SetTimeout(f.attrTimeout(a))
 			fill(&out.Attr, a)
 		}
 		return err
 	})
+}
+
+// onlyTimes says whether a change of attributes changes nothing but times.
+func onlyTimes(valid uint32) bool {
+	const times = fuse.FATTR_ATIME | fuse.FATTR_MTIME | fuse.FATTR_CTIME | fuse.FATTR_ATIME_NOW | fuse.FATTR_MTIME_NOW
+	const beside = fuse.FATTR_FH | fuse.FATTR_LOCKOWNER
+	return valid&times != 0 && valid&^(times|beside) == 0
 }
 
 func (f *FS) Mknod(cancel <-chan struct{}, in *fuse.MknodIn, name string, out *fuse.EntryOut) fuse.Status {

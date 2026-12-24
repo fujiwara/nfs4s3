@@ -916,3 +916,29 @@ func TestTimesOutOfRange(t *testing.T) {
 		t.Errorf("the year 3000 was stored as %v", a.Mtime.UTC())
 	}
 }
+
+// TestSyncAfterRemove syncs the file system after files and their directory
+// were removed.
+func TestSyncAfterRemove(t *testing.T) {
+	e := mount(t)
+	syncfs := func() error {
+		d, err := os.Open(e.dir)
+		if err != nil {
+			return err
+		}
+		defer d.Close()
+		return unix.Syncfs(int(d.Fd()))
+	}
+	for round := range 2 {
+		dir := e.path(fmt.Sprintf("small-%d", round))
+		must(t, os.MkdirAll(filepath.Join(dir, "d0"), 0o755))
+		for i := range 50 {
+			must(t, os.WriteFile(filepath.Join(dir, "d0", fmt.Sprintf("f%d", i)), pattern(4096, byte(i)), 0o644))
+		}
+		must(t, syncfs())
+		must(t, os.RemoveAll(dir))
+		if err := syncfs(); err != nil {
+			t.Fatalf("round %d: syncfs after the removal: %v", round, err)
+		}
+	}
+}
