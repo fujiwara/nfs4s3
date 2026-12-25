@@ -1,5 +1,9 @@
 # Changelog
 
+## [v0.0.2](https://github.com/fujiwara/nfs4s3/compare/v0.0.1...v0.0.2) - 2026-12-25
+
+- Do not build for Windows by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/69
+
 ## [v0.0.1](https://github.com/fujiwara/nfs4s3/commits/v0.0.1) - 2026-12-25
 
 - Update dependencies and fix flaky tests by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/8
