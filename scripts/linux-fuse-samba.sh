@@ -5,9 +5,9 @@
 #
 #   GUEST_SCRIPT=scripts/linux-fuse-samba.sh scripts/linux-client-test.sh
 #
-# It checks what works, and names what is known not to work ("KNOWN ISSUE",
-# with the number of the issue) without failing: such a line becomes a check
-# when the issue is done.
+# What is known not to work is named with known ("KNOWN ISSUE", with the
+# number of the issue) and does not fail the test: such a line becomes a
+# check when the issue is done.
 set -euxo pipefail
 echo NFS4S3-TEST-BEGIN
 uname -r
@@ -124,16 +124,35 @@ if grep 'rename with flags' /root/server-samba.log; then
     exit 1
 fi
 
-# Samba keeps the ACL of Windows in the attribute security.NTACL.
-echo acl >/mnt/samba/acl
-if ! setfattr -n security.NTACL -v test /mnt/samba/acl 2>/tmp/ntacl.err; then
-    known "#78 security.NTACL: $(cat /tmp/ntacl.err)"
+# Samba keeps the ACL of Windows in the attribute security.NTACL, which
+# only root may set. The mount takes that name of the namespace and no other.
+echo raw >/mnt/samba/raw
+setfattr -n security.NTACL -v test /mnt/samba/raw
+test "$(getfattr --only-values -n security.NTACL /mnt/samba/raw)" = test
+getfattr -d -m - /mnt/samba/raw | grep -q '^security.NTACL='
+if setfattr -n security.other -v test /mnt/samba/raw; then
+    exit 1
 fi
+if setpriv --reuid 1000 --regid 1000 --clear-groups setfattr -n security.NTACL -v mine /mnt/samba/raw; then
+    exit 1
+fi
+rm /mnt/samba/raw
+
+# An entry that the mode of a file cannot say: it is in the list afterwards,
+# and still when Samba was started again.
+echo acl >/mnt/samba/acl
 smbcacls //127.0.0.1/fs acl --no-pass | tee /tmp/acl.before
-smbcacls //127.0.0.1/fs acl --no-pass --add 'ACL:Everyone:ALLOWED/0x0/READ' || known "#78 smbcacls --add failed"
+if grep 'Everyone:DENIED' /tmp/acl.before; then
+    exit 1
+fi
+smbcacls //127.0.0.1/fs acl --no-pass --add 'ACL:Everyone:DENIED/0x0/D'
 smbcacls //127.0.0.1/fs acl --no-pass | tee /tmp/acl.after
-getfattr -d -m - /mnt/samba/acl || true
-grep -i 'ntacl\|xattr\|not supported' /root/smbd.log | tail -n 5 || true
+grep 'Everyone:DENIED' /tmp/acl.after
+getfattr -d -m - /mnt/samba/acl | grep -q '^security.NTACL='
+share_stop
+share samba
+smbcacls //127.0.0.1/fs acl --no-pass | tee /tmp/acl.again
+cmp /tmp/acl.after /tmp/acl.again
 rm /mnt/samba/acl
 
 share_stop

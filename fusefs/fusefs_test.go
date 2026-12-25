@@ -1142,6 +1142,61 @@ func TestSentTimes(t *testing.T) {
 	}
 }
 
+// TestNTACL: the attribute in which Samba keeps the access control list of
+// a file is taken, kept apart from the attributes of users, and no other
+// name of its namespace is.
+func TestNTACL(t *testing.T) {
+	e := mount(t)
+	p := e.path("f")
+	must(t, os.WriteFile(p, nil, 0o644))
+	must(t, unix.Setxattr(p, "user.a", []byte("of a user"), 0))
+	st, err := os.Stat(p)
+	must(t, err)
+	ino := st.Sys().(*syscall.Stat_t).Ino
+	acl := []byte("an access control list")
+
+	// The kernel lets only a privileged process set it, so the request
+	// is made as the kernel makes it.
+	set := func(name string, value []byte) fuse.Status {
+		in := &fuse.SetXAttrIn{}
+		in.NodeId = ino
+		return e.m.fs.SetXAttr(nil, in, name, value)
+	}
+	if os.Geteuid() != 0 {
+		wantErrno(t, unix.Setxattr(p, "security.NTACL", acl, 0), syscall.EPERM)
+	}
+	if st := set("security.NTACL", acl); st != fuse.OK {
+		t.Fatalf("setting security.NTACL: %v", st)
+	}
+	buf := make([]byte, 100)
+	n, err := unix.Getxattr(p, "security.NTACL", buf)
+	must(t, err)
+	if !bytes.Equal(buf[:n], acl) {
+		t.Errorf("security.NTACL is %q", buf[:n])
+	}
+	n, err = unix.Listxattr(p, buf)
+	must(t, err)
+	if got := string(buf[:n]); got != "user.a\x00security.NTACL\x00" {
+		t.Errorf("the list of attributes is %q", got)
+	}
+	// Not among the attributes of users, which a client of NFS has.
+	if names, err := e.fs.ListXattrs(context.Background(), vfs.Cred{}, ino); err != nil || !slices.Equal(names, []string{"a"}) {
+		t.Errorf("the attributes of users are %q, %v", names, err)
+	}
+	// The other names of the namespace mean something to the kernel.
+	for _, name := range []string{"security.capability", "security.selinux", "security.", "security.NTACL2", "trusted.x", "system.posix_acl_access"} {
+		if st := set(name, []byte("x")); st != fuse.Status(syscall.EOPNOTSUPP) {
+			t.Errorf("setting %s: %v, want EOPNOTSUPP", name, st)
+		}
+	}
+	h := &fuse.InHeader{NodeId: ino}
+	if st := e.m.fs.RemoveXAttr(nil, h, "security.NTACL"); st != fuse.OK {
+		t.Fatalf("removing security.NTACL: %v", st)
+	}
+	_, err = unix.Getxattr(p, "security.NTACL", buf)
+	wantErrno(t, err, syscall.ENODATA)
+}
+
 // TestSyncAfterRemove syncs the file system after files and their directory
 // were removed.
 func TestSyncAfterRemove(t *testing.T) {

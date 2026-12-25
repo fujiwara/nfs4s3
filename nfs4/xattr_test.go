@@ -145,6 +145,28 @@ func TestXattrOperations(t *testing.T) {
 		t.Errorf("LISTXATTRS from the end = %+v", list)
 	}
 
+	// A system attribute, which another front end keeps for a file, is
+	// not among them: not in the list, and under no name.
+	var attr vfs.Attr
+	attr, err := s.fs.Lookup(t.Context(), vfs.Cred{}, vfs.RootIno, "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.fs.SetSystemXattr(t.Context(), attr.Ino, "security.NTACL", []byte("acl"), vfs.XattrCreate); err != nil {
+		t.Fatal(err)
+	}
+	c.ok(putfh(fh), listxattrs(0, 1000, &list))
+	if !slices.Equal(list.names, want) {
+		t.Errorf("LISTXATTRS with a system attribute = %q", list.names)
+	}
+	c.fail(ErrNoxattr, putfh(fh), getxattr("security.NTACL", &value))
+	c.fail(ErrInval, putfh(fh), getxattr("\x00security.NTACL", &value))
+	c.fail(ErrInval, putfh(fh), setxattr(setxattrEither, "\x00security.NTACL", nil))
+	c.fail(ErrInval, putfh(fh), removexattr("\x00security.NTACL"))
+	if got, err := s.fs.GetSystemXattr(t.Context(), attr.Ino, "security.NTACL"); err != nil || string(got) != "acl" {
+		t.Errorf("the system attribute is %q, %v", got, err)
+	}
+
 	// Not in a request of 4.1.
 	c.minor = 1
 	c.fail(ErrOpIllegal, putfh(fh), getxattr("a", &value))
