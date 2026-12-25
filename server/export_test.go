@@ -366,6 +366,10 @@ func TestExportOptions(t *testing.T) {
 		"a GID without a UID":         {modify: func(o *server.Options) { o.ExportGID = &gid }, want: "given together"},
 		"with a FUSE mount":           {modify: func(o *server.Options) { o.ReadOnly, o.FuseMount = true, t.TempDir() }, want: "not for a FUSE mount"},
 		"with another front end":      {modify: func(o *server.Options) { o.ReadOnly, o.Frontend = true, &ownFrontend{} }, want: "not for another front end"},
+		"with exports per connection, by a pointer": {modify: func(o *server.Options) {
+			o.ExportRoot = "/a"
+			o.Frontend = &server.NFS{Export: func(net.Conn) (*nfs4.Export, error) { return nil, nil }}
+		}, want: "decides for each connection"},
 		"with exports per connection": {modify: func(o *server.Options) {
 			o.ExportRoot = "/a"
 			o.Frontend = server.NFS{Export: func(net.Conn) (*nfs4.Export, error) { return nil, nil }}

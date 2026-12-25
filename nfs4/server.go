@@ -54,8 +54,14 @@ type Config struct {
 	//
 	// The connection is the one the listener of Serve accepted, so with
 	// a listener of crypto/tls it is a *tls.Conn. The function may read
-	// and write it, to complete a handshake and see who the peer is.
+	// and write it, to complete a handshake and see who the peer is. It
+	// has ExportTimeout for that: then its reads and writes fail. They
+	// also fail when the server stops.
 	Export func(conn net.Conn) (*Export, error)
+	// ExportTimeout is how long Export may read from and write to a
+	// connection, so that a peer that connects and says nothing does
+	// not keep it. Default 10 seconds.
+	ExportTimeout time.Duration
 	// Logger receives errors, and at the debug level every operation.
 	Logger *slog.Logger
 	// Now is the clock. Default time.Now.
@@ -195,8 +201,16 @@ func (s *Server) connect(conn uint64, c net.Conn) error {
 	if s.cfg.Export == nil {
 		return nil
 	}
+	// By the clock of the network, whatever clock the server was given.
+	if err := c.SetDeadline(time.Now().Add(s.cfg.ExportTimeout)); err != nil {
+		return err
+	}
 	x, err := s.cfg.Export(c)
 	if err != nil {
+		return err
+	}
+	// The requests have no deadline.
+	if err := c.SetDeadline(time.Time{}); err != nil {
 		return err
 	}
 	if x == nil {
@@ -238,6 +252,9 @@ func NewServer(fs *vfs.FS, cfg Config) *Server {
 	}
 	if cfg.LeaseTime == 0 {
 		cfg.LeaseTime = 90 * time.Second
+	}
+	if cfg.ExportTimeout == 0 {
+		cfg.ExportTimeout = 10 * time.Second
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)

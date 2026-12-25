@@ -122,6 +122,8 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 - **A directory that is moved out of the root of an export stays within reach** of the clients that hold its handle, with what is below it ([ADR 0050](ADR/0050-exports-per-connection.md)). Only someone who sees more of the file system can move it. The clients get no further up.
 - **A file below the root of an export that has another name outside it is one file.** Links across directories are not refused.
 - **Only the client of Linux has mounted exports** (Ubuntu 24.04, NFSv4.1), per connection behind TLS and by the flags.
+- **A client with a read-only export can keep others from a file**, by an open that denies them writing or reading and by a read lock.
+- **A server that is started again with other export flags is a new server to its clients**: they mount again. With another root their file handles are of no use, and what they had open is not reclaimed.
 - **A client that is refused connects again at once.** The Linux client made thousands of connections in the seconds before its mount gave up; behind TLS each is a handshake for the server. Nothing limits them.
 - **The flags for exports (`--export-root`, `--export-uid`, `--export-gid`, `--read-only`) give every connection the same, and say nothing about who may connect.** Telling clients apart, and TLS, are for a command of its own.
 - **The root of `--export-root` is the directory that has the path when the server starts.** When it is removed, the clients have a root that is gone until the server is started again; when it is renamed, they keep it.

@@ -14,7 +14,7 @@ One process has a file system, so limits per process would mean one set of limit
 
 ## Decision
 
-**The NFS server asks its caller, once for every connection and before the first request, what the connection gets**: a root directory, credentials, read-only, or nothing, which closes the connection. The answer holds as long as the connection. The caller is given the connection as the listener returned it, so with a listener of TLS it sees the certificate of the peer. Without a caller that answers, every connection gets the whole file system, as before. The NFS front end of the server is exported with these two openings: the listener and the answer.
+**The NFS server asks its caller, once for every connection and before the first request, what the connection gets**: a root directory, credentials, read-only, or nothing, which closes the connection. The answer holds as long as the connection. The caller is given the connection as the listener returned it, so with a listener of TLS it sees the certificate of the peer. Without a caller that answers, every connection gets the whole file system, as before. The caller has ten seconds to read from and write to the connection, for a handshake; then, and when the server stops, the connection is closed under it, so a peer that connects and says nothing keeps nothing. The NFS front end of the server is exported with these two openings: the listener and the answer.
 
 **The command has flags for one answer that every connection gets**: `--export-root`, `--export-uid` with `--export-gid`, and `--read-only`. That is a server that shows one directory, as one user, or without writing, to whoever reaches it: who reaches it is still for the network to limit, and there is no TLS. Telling clients apart is the policy of whoever runs a command of their own.
 
@@ -52,6 +52,8 @@ One process has a file system, so limits per process would mean one set of limit
 - **A directory that is moved out of the root stays within reach.** Only someone who sees more of the file system can move it: an export above, or a connection with no limits. The clients that hold its handle then still read and write it and what is below it; they get no further up. Closing this would mean following the ancestors of the directory of every request, a read for every level each time. The NFS server of Linux has the same choice (`subtree_check`) and leaves it off by default.
 - **A file below the root that has another name outside it is the same file.** Links across directories are not refused.
 - **Two exports with the same root share file handles**, whatever their credentials: a handle is bound to the root, and names an inode that both may reach.
+- **A client that may only read can still keep others from a file**: by an `OPEN` that denies writing or reading to others, and by a read lock. Both are what a reader may do on any file system; here the reader may be a tenant with a read-only export of a directory that others write.
+- **To its clients, a server whose answer changes is a new server.** With another root their handles are of no use, and with another root, user or read-only they are other clients, who do not get back what they had open. That is so for a server that is started again with other flags.
 - The limits are those of the connection. Nothing in a request says who sent it, beyond what the caller found out about the connection.
 
 Considered and not done:

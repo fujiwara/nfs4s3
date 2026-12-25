@@ -2,8 +2,11 @@ package nfs4
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"net"
+	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -341,4 +344,98 @@ func TestExportRefuses(t *testing.T) {
 	}
 	// The next one is served.
 	s.as(t, alice, nil).ok(putrootfh())
+}
+
+// TestExportTimeLimit: a peer that connects and says nothing does not keep
+// the function that is asked about its connection, and a connection that
+// was given an export has no limit left on it.
+func TestExportTimeLimit(t *testing.T) {
+	asked := make(chan error, 1)
+	var answers atomic.Bool
+	s := startTestServer(t, newTestFS(t), Config{
+		ExportTimeout: 10 * time.Millisecond,
+		Export: func(conn net.Conn) (*Export, error) {
+			if answers.Load() {
+				return nil, nil
+			}
+			// As a handshake does: wait for the peer.
+			_, err := conn.Read(make([]byte, 1))
+			asked <- err
+			return nil, err
+		},
+	})
+	conn, err := net.Dial("tcp", s.addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	select {
+	case err := <-asked:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Errorf("the read of a silent connection ended with %v, want the deadline", err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("the read of a silent connection did not end")
+	}
+	// The connection is closed.
+	if _, err := conn.Read(make([]byte, 1)); err == nil {
+		t.Error("the silent connection was answered")
+	}
+
+	// One that got an export is read from for as long as it takes.
+	answers.Store(true)
+	c := s.connect(t, alice)
+	time.Sleep(50 * time.Millisecond)
+	c.ok(putrootfh())
+}
+
+// TestExportEndsWithServer: the server stops while it waits for a peer to
+// say who it is.
+func TestExportEndsWithServer(t *testing.T) {
+	asked := make(chan struct{})
+	ended := make(chan error, 1)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(newTestFS(t), Config{
+		ExportTimeout: time.Hour,
+		Export: func(conn net.Conn) (*Export, error) {
+			close(asked)
+			_, err := conn.Read(make([]byte, 1))
+			ended <- err
+			return nil, err
+		},
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(ctx, l) }()
+	conn, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	select {
+	case <-asked:
+	case <-time.After(time.Minute):
+		t.Fatal("the server did not ask about the connection")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Serve: %v", err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("Serve did not return while it asked about a connection")
+	}
+	select {
+	case err := <-ended:
+		if err == nil {
+			t.Error("the read of the connection succeeded")
+		}
+	default:
+		t.Error("Serve returned before the function that was asked about the connection")
+	}
 }

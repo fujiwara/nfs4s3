@@ -107,7 +107,8 @@ $ nfs4s3 --bucket my-bucket --fs-id fs1 serve --export-root /projects/a --export
 
 - Clients reach nothing above `--export-root`, whatever file handle they send, and are the user of `--export-uid` and `--export-gid`, whatever they send.
 - Every connection gets the same, and anyone who reaches the port connects: this limits what a client can do, not who is one. A command of its own can decide [for each connection](#nfs-behind-tls-and-a-part-of-the-file-system-for-each-client), behind TLS.
-- The directory must exist when the server starts. Only one server has a file system, also when it is read-only. UID 0 is mapped to 65534 unless `--no-root-squash` is given.
+- The directory must exist when the server starts. Only one server has a file system, also when it is read-only.
+- Clients mount again after the server is started with other values of these: they are other clients then, and with another root their file handles are of no use. UID 0 is mapped to 65534 unless `--no-root-squash` is given.
 
 `--dir` names a local directory for the working copy of the metadata and for the cache of file data (default: a directory in the user's cache directory). Its content is replaced at every start, so it needs no backup.
 
@@ -319,7 +320,7 @@ opts.Frontend = server.NFS{
 	Listen: func() (net.Listener, error) { return tls.Listen("tcp", ":2049", tlsConfig) },
 	Export: func(conn net.Conn) (*nfs4.Export, error) {
 		tc := conn.(*tls.Conn)
-		if err := tc.Handshake(); err != nil {
+		if err := tc.Handshake(); err != nil { // within 10 s, or the connection is closed
 			return nil, err
 		}
 		tenant, ok := tenants[tc.ConnectionState().PeerCertificates[0].Subject.CommonName]

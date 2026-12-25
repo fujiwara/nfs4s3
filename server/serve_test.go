@@ -473,7 +473,8 @@ func TestNFSFrontend(t *testing.T) {
 		FlushInterval: time.Second,
 		MetricReader:  reader,
 		OnListen:      func(addr net.Addr) { listening <- addr },
-		Frontend: server.NFS{
+		// A pointer is the same front end.
+		Frontend: &server.NFS{
 			Listen: func() (net.Listener, error) {
 				return tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
 					Certificates: []tls.Certificate{serverCert},
