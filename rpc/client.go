@@ -30,7 +30,13 @@ func Dial(addr string, program, version uint32) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{Program: program, Version: version, conn: conn, r: bufio.NewReader(conn), xid: 1}, nil
+	return NewClient(conn, program, version), nil
+}
+
+// NewClient returns a client on a connection that the caller made, such as
+// one with TLS.
+func NewClient(conn net.Conn, program, version uint32) *Client {
+	return &Client{Program: program, Version: version, conn: conn, r: bufio.NewReader(conn), xid: 1}
 }
 
 // Close closes the connection.

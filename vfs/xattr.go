@@ -109,6 +109,9 @@ func (fs *FS) ListXattrs(ctx context.Context, cred Cred, ino uint64) ([]string, 
 // SetXattr sets an extended attribute, and returns the change of the inode.
 func (fs *FS) SetXattr(ctx context.Context, cred Cred, ino uint64, name string, value []byte, mode XattrMode) (ChangeInfo, error) {
 	cred = fs.squash(cred)
+	if cred.ReadOnly {
+		return ChangeInfo{}, ErrReadOnly
+	}
 	if err := validXattrName(name); err != nil {
 		return ChangeInfo{}, err
 	}
@@ -148,6 +151,9 @@ func (fs *FS) SetXattr(ctx context.Context, cred Cred, ino uint64, name string, 
 // inode.
 func (fs *FS) RemoveXattr(ctx context.Context, cred Cred, ino uint64, name string) (ChangeInfo, error) {
 	cred = fs.squash(cred)
+	if cred.ReadOnly {
+		return ChangeInfo{}, ErrReadOnly
+	}
 	if err := validXattrName(name); err != nil {
 		return ChangeInfo{}, err
 	}

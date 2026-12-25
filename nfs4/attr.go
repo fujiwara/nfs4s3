@@ -116,7 +116,8 @@ func encodeTime(e *xdr.Encoder, t time.Time) {
 
 // encodeFattr writes the attributes of the request that the server
 // supports, as a fattr4.
-func (s *Server) encodeFattr(e *xdr.Encoder, request bitmap, a *vfs.Attr, statfs *vfs.StatFS) {
+func (c *compound) encodeFattr(e *xdr.Encoder, request bitmap, a *vfs.Attr, statfs *vfs.StatFS) {
+	s := c.Server
 	var returned bitmap
 	for n := range len(request) * 32 {
 		if request.has(n) && supportedAttrs.has(n) && n != attrTimeAccessSet && n != attrTimeModifySet {
@@ -163,7 +164,7 @@ func (s *Server) encodeFattr(e *xdr.Encoder, request bitmap, a *vfs.Attr, statfs
 		case attrRdattrError:
 			e.Uint32(OK)
 		case attrFilehandle:
-			e.Opaque(s.fs.Handles().Encode(a.Ino, a.Generation))
+			e.Opaque(c.export.handles.Encode(a.Ino, a.Generation))
 		case attrFileid, attrMountedOnFileid:
 			e.Uint64(a.Ino)
 		case attrFilesAvail, attrFilesFree:

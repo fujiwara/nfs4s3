@@ -37,18 +37,30 @@ type Frontend interface {
 	Serve(ctx context.Context, fs *vfs.FS, env *Env) error
 }
 
-// nfsFrontend serves NFSv4.1 and NFSv4.2 on a TCP address.
-type nfsFrontend struct {
+// NFS is the NFS front end for a command that brings the listener, or what
+// each connection gets of the file system, itself: a listener that
+// terminates TLS, and limits that follow from who the peer is. The options
+// of the server that are about NFS, the lease time among them, hold as for
+// the front end that the server has by default.
+type NFS struct {
+	// Listen, if set, returns what the server accepts connections on,
+	// instead of a TCP listener on the address of the options.
+	Listen func() (net.Listener, error)
+	// Export is nfs4.Config.Export: what the clients of a connection
+	// get, or an error that refuses the connection.
+	Export func(conn net.Conn) (*nfs4.Export, error)
+
 	opts  Options
 	where []any // where the file system is, for the log
 }
 
-func (f nfsFrontend) Serve(ctx context.Context, fs *vfs.FS, env *Env) error {
+func (f NFS) Serve(ctx context.Context, fs *vfs.FS, env *Env) error {
 	cfg := nfs4.Config{
 		LeaseTime:    f.opts.LeaseTime,
 		DrainTimeout: f.opts.ShutdownTimeout,
 		Logger:       env.Logger,
 		OnFenced:     func(error) { env.Fenced() },
+		Export:       f.Export,
 	}
 	if env.metrics != nil {
 		cfg.Observe = env.metrics.observeNFS
@@ -59,7 +71,11 @@ func (f nfsFrontend) Serve(ctx context.Context, fs *vfs.FS, env *Env) error {
 			return err
 		}
 	}
-	l, err := net.Listen("tcp", f.opts.Listen)
+	listen := f.Listen
+	if listen == nil {
+		listen = func() (net.Listener, error) { return net.Listen("tcp", f.opts.Listen) }
+	}
+	l, err := listen()
 	if err != nil {
 		return err
 	}

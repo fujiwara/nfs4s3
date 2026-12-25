@@ -103,8 +103,12 @@ type Server struct {
 	// the connections are closed.
 	DrainTimeout time.Duration
 
+	// OnConnect, if set, is called with a new connection before its
+	// first call is read. With an error the connection is closed.
+	OnConnect func(conn uint64, c net.Conn) error
 	// OnDisconnect, if set, is called when a connection has closed and
-	// its calls have finished.
+	// its calls have finished. It is not called for a connection that
+	// OnConnect refused.
 	OnDisconnect func(conn uint64)
 
 	Logger *slog.Logger
@@ -144,6 +148,13 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 	id := s.nextConn.Add(1)
 	log := s.logger().With("remote", c.RemoteAddr().String())
+	if s.OnConnect != nil {
+		if err := s.OnConnect(id, c); err != nil {
+			log.Warn("refusing connection", "error", err)
+			c.Close()
+			return
+		}
+	}
 	log.Debug("connection opened")
 	// The calls outlive the context of the server by the time they get
 	// to finish.

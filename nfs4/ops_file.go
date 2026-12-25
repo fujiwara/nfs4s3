@@ -36,7 +36,7 @@ func encodeChangeInfo(e *xdr.Encoder, ci vfs.ChangeInfo) {
 }
 
 func (c *compound) opPutrootfh() uint32 {
-	a, err := c.fs.GetAttr(c.ctx, vfs.RootIno)
+	a, err := c.fs.GetAttr(c.ctx, c.export.root)
 	if err != nil {
 		return c.status(err)
 	}
@@ -49,7 +49,7 @@ func (c *compound) opPutfh() uint32 {
 	if c.d.Err() != nil {
 		return ErrBadxdr
 	}
-	ino, generation, err := c.fs.Handles().Decode(fh)
+	ino, generation, err := c.export.handles.Decode(fh)
 	if err != nil {
 		return ErrBadhandle
 	}
@@ -64,7 +64,7 @@ func (c *compound) opGetfh() uint32 {
 	if !c.fh.set {
 		return ErrNofilehandle
 	}
-	c.e.Opaque(c.fs.Handles().Encode(c.fh.ino, c.fh.generation))
+	c.e.Opaque(c.export.handles.Encode(c.fh.ino, c.fh.generation))
 	return OK
 }
 
@@ -122,10 +122,18 @@ func (c *compound) opLookupp() uint32 {
 	if !c.fh.set {
 		return ErrNofilehandle
 	}
-	if c.fh.ino == vfs.RootIno {
+	if c.fh.ino == c.export.root {
 		return ErrNoent
 	}
-	a, err := c.fs.LookupParent(c.ctx, c.cred, c.fh.ino)
+	var a vfs.Attr
+	var err error
+	if c.export.root == vfs.RootIno {
+		a, err = c.fs.LookupParent(c.ctx, c.cred, c.fh.ino)
+	} else {
+		// Nothing above the root: also not from a directory that
+		// was moved out of it.
+		a, err = c.fs.LookupParentWithin(c.ctx, c.cred, c.fh.ino, c.export.root)
+	}
 	if errors.Is(err, vfs.ErrNotDir) {
 		return c.notDir(c.fh.ino)
 	}
@@ -272,7 +280,7 @@ func (c *compound) opSecinfoNoName() uint32 {
 	if !c.fh.set {
 		return ErrNofilehandle
 	}
-	if style == 1 && c.fh.ino == vfs.RootIno {
+	if style == 1 && c.fh.ino == c.export.root {
 		// The parent of the root.
 		return ErrNoent
 	}

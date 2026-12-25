@@ -58,6 +58,9 @@ type client struct {
 	owner     string
 	verifier  verifier
 	principal principal
+	// root is the root of the export that the client is one of: only
+	// the connections of that export may use its sessions.
+	root      uint64
 	confirmed bool
 	// reclaimComplete is whether the client has sent RECLAIM_COMPLETE,
 	// which it must before it opens files.
@@ -301,10 +304,11 @@ func (t *stateTable) next() uint64 {
 	return t.counter
 }
 
-func (t *stateTable) newClient(owner string, v verifier, p principal, now time.Time) *client {
+func (t *stateTable) newClient(owner string, root uint64, v verifier, p principal, now time.Time) *client {
 	c := &client{
 		id:        uint64(t.epoch)<<32 | t.next()&0xffffffff,
 		owner:     owner,
+		root:      root,
 		verifier:  v,
 		principal: p,
 		seq:       1,

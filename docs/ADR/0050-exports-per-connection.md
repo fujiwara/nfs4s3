@@ -1,0 +1,75 @@
+# ADR 0050: What a connection gets of the file system
+
+Date: 2026-12-25
+
+## Context
+
+The NFS server gave every connection the whole file system, and took the UID and GID that the client sent with `AUTH_SYS`; the only mapping was that of the user 0. Whoever reached the port was any user, everywhere.
+
+To give a part of a file system to clients that are not trusted to say who they are, as an access point of Amazon EFS does, three things are needed: a directory that is the root for them, credentials that every request of theirs acts as, and no writing. The first plan (issue 29) had them as options of the command, with a process in front that terminates TLS, finds out who the peer is, and passes the limits along at the start of a connection.
+
+Since [ADR 0049](0049-front-end-interface.md) a command of its own can bring the front end, so that process can be the server itself: a listener with TLS, and the limits decided from the certificate of the peer. What has to be in this repository is then only what cannot be done outside the NFS server: the credentials are taken from the RPC call there, the file handles are turned into inodes there, and the state of clients is kept there.
+
+One process has a file system, so limits per process would mean one set of limits per file system. They are per connection.
+
+## Decision
+
+**The NFS server asks its caller, once for every connection and before the first request, what the connection gets**: a root directory, credentials, read-only, or nothing, which closes the connection. The answer holds as long as the connection. The caller is given the connection as the listener returned it, so with a listener of TLS it sees the certificate of the peer. Without a caller that answers, every connection gets the whole file system, as before. The NFS front end of the server is exported with these two openings: the listener and the answer.
+
+**The command has no flags for it.** Who gets what is the policy of whoever runs a command of their own.
+
+### The root
+
+- **The file handles of a root are bound to it.** The MAC of a handle covers the inode of the root as well. A handle that was given under one root is `NFS4ERR_BADHANDLE` under another and for the file system as a whole, and the other way around, also for a file that is below both. So the only handles a client can use are the ones it was given under its own root: by a lookup from that root, or by a listing.
+- **The handles under the root of the file system are what they were**, so the clients of a server that is given exports keep theirs. Under one root the handles are the same for every connection and after a restart: a client that connects again, or reclaims, uses the ones it has.
+- **Nothing is above the root.** `PUTROOTFH` is the root of the export. The parent of that root is not there, and neither is the parent of a directory that is not below the root: before the parent of a directory is given, its ancestors are followed up to the root, with the renames that move directories held off. That costs a read for every level, in `LOOKUPP` only.
+- A rename or a link needs the handles of both directories, so neither leads out of the root.
+
+### The credentials
+
+- Every request acts as the credentials of the export, whatever the client sends. The mapping of the user 0 applies to them as to any others.
+- The attributes of a file name the owner that is stored, not the credentials. The server answers what may be done (`ACCESS`, and each operation) by the credentials, so a client whose own UID is another still works.
+
+### Read-only
+
+- **Credentials can be read-only, and the file system refuses every change by them** (`NFS4ERR_ROFS`), whatever the modes allow and also for root; `ACCESS` grants no writing. This is in the file system layer and not a list of NFS operations, because an operation that is missing from such a list would be a way to write. Another front end has it by setting the same mark.
+- An `OPEN` that creates, or asks to write, is refused with the same status before anything is looked at.
+
+### The state of clients
+
+- **A client is its owner ID under its root.** Two clients that give the same name under two roots are two clients: neither is "the other one, restarted", whose state is discarded. The record of a client, by which it reclaims after a restart, is kept under the same name.
+- The clients under the root of the file system keep the names they gave, so their records stay valid. A name of theirs that looks like the name kept for a client of another root is kept apart from it.
+- **A session, and a client ID, is used only by the connections of its root.** For others it does not exist (`NFS4ERR_BADSESSION`, `NFS4ERR_STALE_CLIENTID`).
+
+### What it does not keep them from
+
+- **A directory that is moved out of the root stays within reach.** Only someone who sees more of the file system can move it: an export above, or a connection with no limits. The clients that hold its handle then still read and write it and what is below it; they get no further up. Closing this would mean following the ancestors of the directory of every request, a read for every level each time. The NFS server of Linux has the same choice (`subtree_check`) and leaves it off by default.
+- **A file below the root that has another name outside it is the same file.** Links across directories are not refused.
+- **Two exports with the same root share handles and names of clients**, whatever their credentials. An export is its root.
+- The limits are those of the connection. Nothing in a request says who sent it, beyond what the caller found out about the connection.
+
+Considered and not done:
+
+- **Limits for the process, as flags.** One process has a file system: the tenants of one file system would have had one set of limits.
+- **Passing the limits at the start of a connection from a process in front** (PROXY protocol with its extension fields). Not needed when the front is in the process; a command that wants such a front reads that header in its listener.
+- **Handles that are only valid for one connection**, from a table in memory. A client keeps handles across connections and across a restart of the server.
+- **Refusing links across directories**, to make "everything of a tenant is below its root" true for files. It would be a change for everyone, for a case that needs someone outside the root to make the link.
+- **A list of the NFS operations that write**, for read-only: see above.
+
+## Checked
+
+- For each of these, a test fails when the code that does it is taken out: the root in the MAC of a handle; the codec of the export in `PUTFH` and `GETFH`; the root of `PUTROOTFH`; the look at the ancestors; the credentials; read-only at each of the calls of the file system that change something, in `ACCESS`, in `OPEN` and in the status; the name of a client under its root, also for a reclaim after a restart, and the name that looks like another; the root of a client in `SEQUENCE`, `CREATE_SESSION`, `DESTROY_SESSION`, `BIND_CONN_TO_SESSION` and `DESTROY_CLIENTID`; and that a connection that gets nothing is closed.
+- A test serves NFS behind TLS with the front end of the server, and decides by the certificate of the peer what it gets.
+
+## Not verified
+
+- **No client of an operating system has mounted an export.** The tests speak NFS themselves. What a Linux client does when the parent of a directory it holds is gone, or with `NFS4ERR_ROFS` from a server whose mount is not read-only, is not known.
+- **No model.** The look at the ancestors is one step under the lock that renames of directories take, and the records of clients are the ones of before under another name; nothing here depends on an order across a crash or between two actors that the models of the records and of the replay do not have already. That is an argument, not a check.
+- The cost of the look at the ancestors in a deep tree was not measured.
+- Nothing was tried with many exports: each connection keeps a small record, and nothing is kept per root.
+
+## Consequences
+
+- A command of its own can serve parts of one file system to clients that it tells apart by their certificate, each with a root, credentials and read-only, over TLS.
+- The command of this repository serves as before.
+- Issue 29 is done in this form.

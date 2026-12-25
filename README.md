@@ -97,7 +97,7 @@ Clients keep their open files and locks across a restart of the server: after a 
 
 Only one server may serve a file system. A second `serve` for the same bucket and file system ID fails while the first has not stopped, and says where it runs. A server that was killed can be started again where it ran: on the same host, or wherever `--node-id` is the same. Elsewhere, or to replace a server that still runs, start with `--takeover`, and the first one stops.
 
-Users are identified by the numeric UID and GID the client sends (AUTH_SYS), so restrict who can reach the port. UID 0 is mapped to 65534 unless `--no-root-squash` is given.
+Users are identified by the numeric UID and GID the client sends (AUTH_SYS), so restrict who can reach the port. (A command of its own can do [more](#nfs-behind-tls-and-a-part-of-the-file-system-for-each-client).) UID 0 is mapped to 65534 unless `--no-root-squash` is given.
 
 `--dir` names a local directory for the working copy of the metadata and for the cache of file data (default: a directory in the user's cache directory). Its content is replaced at every start, so it needs no backup.
 
@@ -296,6 +296,35 @@ opts.Frontend = myFrontend{} // Serve(ctx context.Context, fs *vfs.FS, env *serv
 ```
 
 The server then neither listens for NFS nor mounts. The front end calls the file system from the process of the server, keeps what its protocol has beyond those calls (open files, locks, paths), and calls `env.Fenced` when a call fails with `metastore.ErrFenced`.
+
+### NFS behind TLS, and a part of the file system for each client
+
+The NFS front end takes a listener and a function that says what each connection gets ([ADR 0050](docs/ADR/0050-exports-per-connection.md)): a directory as the root, credentials that every request acts as, read-only, or an error, which closes the connection. With a listener of `crypto/tls` the function sees the certificate of the peer.
+
+```go
+opts.Frontend = server.NFS{
+	Listen: func() (net.Listener, error) { return tls.Listen("tcp", ":2049", tlsConfig) },
+	Export: func(conn net.Conn) (*nfs4.Export, error) {
+		tc := conn.(*tls.Conn)
+		if err := tc.Handshake(); err != nil {
+			return nil, err
+		}
+		tenant, ok := tenants[tc.ConnectionState().PeerCertificates[0].Subject.CommonName]
+		if !ok {
+			return nil, errors.New("unknown client")
+		}
+		return &nfs4.Export{
+			Root:     tenant.dir, // the inode of a directory
+			Cred:     &vfs.Cred{UID: tenant.uid, GID: tenant.gid},
+			ReadOnly: tenant.readOnly,
+		}, nil
+	},
+}
+```
+
+- The clients of such a connection reach nothing above or beside their root, whatever file handle they send, and are who the function says, whatever they send.
+- The client speaks plain NFS to a program on its own host that makes the TLS connection, such as `stunnel`, as the mount helper of Amazon EFS does. This is not RPC over TLS (RFC 9289).
+- What a root does not keep in is in the [known issues](docs/known-issues.md#packages).
 
 ## Development
 

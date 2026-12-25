@@ -96,6 +96,42 @@ func (fs *FS) LookupParent(ctx context.Context, cred Cred, dir uint64) (Attr, er
 	return fs.GetAttr(ctx, parent)
 }
 
+// LookupParentWithin is LookupParent for a caller that may see nothing
+// above the directory root: the parent of root, and of a directory that is
+// not below root, is not there (ErrNotExist). A directory is not below root
+// when it was moved out after the caller learned of it.
+//
+// It holds off the renames that move a directory to another one, so that
+// what it finds below root is below root when it answers.
+func (fs *FS) LookupParentWithin(ctx context.Context, cred Cred, dir, root uint64) (Attr, error) {
+	fs.renameMu.Lock()
+	defer fs.renameMu.Unlock()
+	if dir == root {
+		return Attr{}, ErrNotExist
+	}
+	// A file has no parent: say so before looking for its ancestors.
+	d, err := func() (*inode, error) {
+		defer fs.rlock(dir)()
+		return fs.getDir(ctx, dir)
+	}()
+	if err != nil {
+		return Attr{}, err
+	}
+	if d.Role != RolePlain {
+		// The directory of the named attributes of a file: its
+		// parent is the file, which the caller opened it from.
+		return fs.LookupParent(ctx, cred, dir)
+	}
+	inside, err := fs.isInside(ctx, dir, root)
+	if err != nil {
+		return Attr{}, err
+	}
+	if !inside {
+		return Attr{}, ErrNotExist
+	}
+	return fs.LookupParent(ctx, cred, dir)
+}
+
 // ReadLink returns the target of a symbolic link.
 func (fs *FS) ReadLink(ctx context.Context, ino uint64) (string, error) {
 	defer fs.rlock(ino)()
@@ -156,6 +192,9 @@ func (fs *FS) Mknod(ctx context.Context, cred Cred, dir uint64, name string, typ
 
 func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n *inode, exclusive bool) (Attr, bool, ChangeInfo, error) {
 	cred = fs.squash(cred)
+	if cred.ReadOnly {
+		return Attr{}, false, ChangeInfo{}, ErrReadOnly
+	}
 	if err := validName(name); err != nil {
 		return Attr{}, false, ChangeInfo{}, err
 	}
@@ -273,6 +312,9 @@ func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n 
 // Link adds the entry name in a directory for an existing inode.
 func (fs *FS) Link(ctx context.Context, cred Cred, ino, dir uint64, name string) (ChangeInfo, error) {
 	cred = fs.squash(cred)
+	if cred.ReadOnly {
+		return ChangeInfo{}, ErrReadOnly
+	}
 	if err := validName(name); err != nil {
 		return ChangeInfo{}, err
 	}
@@ -414,6 +456,9 @@ func (fs *FS) lockEntries(ctx context.Context, refs ...entryRef) ([]lockedEntry,
 // an empty directory.
 func (fs *FS) Remove(ctx context.Context, cred Cred, dir uint64, name string) (ChangeInfo, error) {
 	cred = fs.squash(cred)
+	if cred.ReadOnly {
+		return ChangeInfo{}, ErrReadOnly
+	}
 	if err := validName(name); err != nil {
 		return ChangeInfo{}, err
 	}
@@ -527,6 +572,9 @@ func (fs *FS) isEmptyDir(ctx context.Context, ino uint64) (bool, error) {
 // the destination.
 func (fs *FS) Rename(ctx context.Context, cred Cred, srcDir uint64, srcName string, dstDir uint64, dstName string) (src, dst ChangeInfo, err error) {
 	cred = fs.squash(cred)
+	if cred.ReadOnly {
+		return src, dst, ErrReadOnly
+	}
 	if err := validName(srcName); err != nil {
 		return src, dst, err
 	}
@@ -678,6 +726,9 @@ func (fs *FS) isInside(ctx context.Context, dir, ancestor uint64) (bool, error) 
 // SetAttr changes attributes of an inode and returns the new attributes.
 func (fs *FS) SetAttr(ctx context.Context, cred Cred, ino uint64, sa SetAttr) (Attr, error) {
 	cred = fs.squash(cred)
+	if cred.ReadOnly {
+		return Attr{}, ErrReadOnly
+	}
 	if sa.Size != nil && *sa.Size > MaxFileSize {
 		return Attr{}, ErrFileTooBig
 	}

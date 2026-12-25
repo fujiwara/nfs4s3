@@ -119,5 +119,9 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 - **What the packages export changes without notice** while the version is 0 ([ADR 0048](ADR/0048-packages-for-other-stores.md)). The names were not chosen to be seen from outside.
 - **Other stores than S3 and SQLite have only been below the file system in tests and by hand**: the stores in memory, and those of the example (`examples/pebble-localdir`: Pebble and a directory), on which a FUSE mount was written and checked once. None of the suites with a client has run on them.
 - **A metadata store whose reads cross a network has not been measured.** The file system reads key by key and has no cache of metadata.
+- **A directory that is moved out of the root of an export stays within reach** of the clients that hold its handle, with what is below it ([ADR 0050](ADR/0050-exports-per-connection.md)). Only someone who sees more of the file system can move it. The clients get no further up.
+- **A file below the root of an export that has another name outside it is one file.** Links across directories are not refused.
+- **No client of an operating system has mounted an export.** The tests speak NFS themselves.
+- **The command has no flags for exports and no TLS.** They are for a command of its own.
 - **No front end other than NFS and FUSE has been on the file system** ([ADR 0049](ADR/0049-front-end-interface.md)). The interface is the two of them, made one.
 - **A server on another store has no standby, no look for a server that has not stopped and no check on a snapshot** unless its command brings them; they are parts of the store on SQLite.
