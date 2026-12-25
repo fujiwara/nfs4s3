@@ -13,6 +13,11 @@
 #   GUEST_SCRIPT  script to run in the guest (default: scripts/linux-client-guest.sh)
 #   NFS_VERS      the version the guest mounts with: 4.1 (the default) or 4.2
 #   SERVE_ARGS    more arguments for the serve command
+#   EXPORT_SERVER set to start a second server, for the test of exports: NFS
+#                 behind TLS, where the certificate of a client says what it
+#                 gets (internal/testutil/exportserver). The guest finds its
+#                 port in EXPORT_PORT and the certificates under /certs of
+#                 the HTTP server.
 #   GUEST_ENV     variable assignments for the guest script, such as "SOAK_SECONDS=600"
 #   S3_BUCKET     use this bucket of a real S3 instead of an S3 server in a container
 #   S3FAULT_ARGS  arguments for the s3fault proxy between the server and S3,
@@ -87,6 +92,25 @@ seed=$work/seed
 mkdir "$seed"
 http_port=$(free_port)
 echo "instance-id: nfs4s3-$(date +%s)" >"$seed/meta-data"
+export_port=
+if [ -n "${EXPORT_SERVER:-}" ]; then
+    go build -o "$work/exportserver" "$root/internal/testutil/exportserver"
+    export_port=$(free_port)
+    mkdir "$seed/certs"
+    "$work/exportserver" --cert-dir "$seed/certs" --listen "127.0.0.1:$export_port" >"$work/exportserver.log" 2>&1 &
+    pids+=($!)
+    for _ in $(seq 100); do
+        if grep -q "msg=serving\|INFO serving" "$work/exportserver.log"; then
+            break
+        fi
+        sleep 0.1
+    done
+    if ! grep -q "msg=serving\|INFO serving" "$work/exportserver.log"; then
+        echo "the server of the exports did not start" >&2
+        cat "$work/exportserver.log" >&2
+        exit 1
+    fi
+fi
 {
     cat <<YAML
 #cloud-config
@@ -99,7 +123,7 @@ write_files:
     encoding: b64
     content: $(base64 --wrap=0 "$root/scripts/linux-client-lib.sh")
 runcmd:
-  - [bash, -c, "NFS_PORT=$nfs_port HTTP_PORT=$http_port S3_PORT=$s3_guest_port NFS_VERS=${NFS_VERS:-4.1} ${GUEST_ENV:-} /root/guest.sh >/root/guest.log 2>&1; rc=\$?; (cat /root/guest.log; dmesg | grep -i nfs | tail -n 20; echo NFS4S3-TEST-EXIT=\$rc) >/dev/ttyS0; poweroff -f"]
+  - [bash, -c, "NFS_PORT=$nfs_port HTTP_PORT=$http_port S3_PORT=$s3_guest_port EXPORT_PORT=$export_port NFS_VERS=${NFS_VERS:-4.1} ${GUEST_ENV:-} /root/guest.sh >/root/guest.log 2>&1; rc=\$?; (cat /root/guest.log; dmesg | grep -i nfs | tail -n 20; echo NFS4S3-TEST-EXIT=\$rc) >/dev/ttyS0; poweroff -f"]
 YAML
 } >"$seed/user-data"
 touch "$seed/vendor-data"
@@ -153,6 +177,17 @@ check_fs "after the server stopped"
 echo "--- gc ---"
 "$work/nfs4s3" "${nfs_direct[@]}" --log-level warn gc || consistent=no
 check_fs "after the garbage collection"
+
+# The server of the exports says whom it refused: the guest only sees that
+# its mount failed.
+if [ -n "${EXPORT_SERVER:-}" ]; then
+    cp "$work/exportserver.log" "$cache/last-exportserver.log"
+    if ! grep -q 'refusing connection.*no export for the client' "$work/exportserver.log"; then
+        echo "the server of the exports did not log that it refused a client"
+        tail -n 30 "$work/exportserver.log"
+        consistent=no
+    fi
+fi
 
 cp "$work/server.log" "$cache/last-server.log"
 if grep -q 'NFS4S3-TEST-EXIT=0' "$work/console.log" && [ $reclaimed = ok ] && [ $consistent = ok ]; then

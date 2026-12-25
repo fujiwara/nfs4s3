@@ -68,7 +68,8 @@ type Config struct {
 // so a handle cannot be guessed or brought along; the parent of the root is
 // not there, nor is the parent of a directory that is no longer below the
 // root; and the state of a client (its sessions, opens and locks) is that
-// of a client of its root, whatever name another one gives itself.
+// of a client of this export (its root, credentials and read-only),
+// whatever name a client of another one gives itself.
 //
 // What it does not: a directory that someone who sees more of the file
 // system moves out of the root stays within reach of the clients that hold
@@ -92,6 +93,9 @@ type export struct {
 	cred     *vfs.Cred
 	readOnly bool
 	handles  *vfs.HandleCodec
+	// scope tells the clients of the export from those of the others:
+	// see scopeOf.
+	scope string
 }
 
 // scopeMagic begins the name under which the state of a client is kept
@@ -99,17 +103,49 @@ type export struct {
 // see clientOwner.
 const scopeMagic = "\x00nfs4s3-export\x00"
 
+// scopeOf returns what tells the clients of an export from those of every
+// other: its root, its credentials and whether it is read-only. It is empty
+// for the whole file system as whoever the client says it is.
+func scopeOf(root uint64, cred *vfs.Cred, readOnly bool) string {
+	if root == vfs.RootIno && cred == nil && !readOnly {
+		return ""
+	}
+	b := binary.BigEndian.AppendUint64(nil, root)
+	var flags byte
+	if readOnly {
+		flags |= 1
+	}
+	if cred != nil {
+		flags |= 2
+	}
+	b = append(b, flags)
+	if cred != nil {
+		b = binary.BigEndian.AppendUint32(b, cred.UID)
+		b = binary.BigEndian.AppendUint32(b, cred.GID)
+		for _, g := range cred.Groups {
+			b = binary.BigEndian.AppendUint32(b, g)
+		}
+	}
+	return string(b)
+}
+
 // clientOwner returns the name under which the state of a client owner is
-// kept and recorded. The clients of the root of the file system keep the
-// name they gave; those of another root have the root in front of it, so
-// that two clients with one name under two roots are two clients. No name
-// of one root is a name of another: a name of the root of the file system
-// that begins like the others gets that root in front as well.
+// kept and recorded. The clients of the whole file system keep the name
+// they gave; those of an export have its scope in front of it, so that two
+// clients with one name under two exports are two clients. No name of one
+// export is a name of another: the length of the scope comes first, and a
+// name of the whole file system that begins like the others gets an empty
+// scope in front.
+//
+// The scope is the whole export and not its root alone: a client that is
+// told that it is the same client on two connections uses either for both
+// (the client of Linux does, for two mounts from one host), and would write
+// through the one that was given read-only.
 func (x *export) clientOwner(owner string) string {
-	if x.root == vfs.RootIno && !strings.HasPrefix(owner, scopeMagic) {
+	if x.scope == "" && !strings.HasPrefix(owner, scopeMagic) {
 		return owner
 	}
-	return scopeMagic + string(binary.BigEndian.AppendUint64(nil, x.root)) + owner
+	return scopeMagic + string(binary.BigEndian.AppendUint32(nil, uint32(len(x.scope)))) + x.scope + owner
 }
 
 const (
@@ -176,6 +212,7 @@ func (s *Server) connect(conn uint64, c net.Conn) error {
 		cred.Groups = slices.Clone(cred.Groups)
 		e.cred = &cred
 	}
+	e.scope = scopeOf(e.root, e.cred, e.readOnly)
 	s.exports.Store(conn, e)
 	return nil
 }

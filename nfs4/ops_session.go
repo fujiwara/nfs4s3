@@ -88,8 +88,8 @@ func (c *compound) opExchangeID() uint32 {
 	if owner == "" {
 		return ErrInval
 	}
-	// Under another root than that of the file system, this is another
-	// client than one of the same name elsewhere.
+	// A client of an export is another client than one of the same
+	// name elsewhere.
 	owner = c.export.clientOwner(owner)
 	// The server accepts the flags it knows and ignores the rest that
 	// the protocol defines; it refuses bits outside of them.
@@ -135,7 +135,7 @@ func (c *compound) opExchangeID() uint32 {
 		if old := t.unconfirmed[owner]; old != nil {
 			t.removeClient(old)
 		}
-		cl = t.newClient(owner, c.export.root, v, c.principal, now)
+		cl = t.newClient(owner, c.export.scope, v, c.principal, now)
 		t.unconfirmed[owner] = cl
 	default:
 		// The client asks for its client ID again.
@@ -193,7 +193,7 @@ func (c *compound) opCreateSession() uint32 {
 	t.mu.Lock()
 	defer c.unlockState()
 	cl := t.clients[clientID]
-	if cl == nil || cl.root != c.export.root {
+	if cl == nil || cl.scope != c.export.scope {
 		return ErrStaleClientid
 	}
 	switch {
@@ -266,7 +266,7 @@ func (c *compound) opDestroySession() uint32 {
 	// Which also deletes the stored results of the session.
 	defer c.unlockState()
 	s := t.sessions[id]
-	if s == nil || s.client.root != c.export.root {
+	if s == nil || s.client.scope != c.export.scope {
 		return ErrBadsession
 	}
 	t.removeSession(s)
@@ -282,7 +282,7 @@ func (c *compound) opDestroyClientid() uint32 {
 	t.mu.Lock()
 	defer c.unlockState()
 	cl := t.clients[id]
-	if cl == nil || cl.root != c.export.root {
+	if cl == nil || cl.scope != c.export.scope {
 		return ErrStaleClientid
 	}
 	if cl.hasState() {
@@ -302,7 +302,7 @@ func (c *compound) opBindConnToSession() uint32 {
 	t := c.state
 	t.mu.Lock()
 	s, ok := t.sessions[id]
-	ok = ok && s.client.root == c.export.root
+	ok = ok && s.client.scope == c.export.scope
 	t.mu.Unlock()
 	if !ok {
 		return ErrBadsession
@@ -368,7 +368,7 @@ func (c *compound) opSequence() uint32 {
 		}
 		return ErrBadsession
 	}
-	if s.client.root != c.export.root {
+	if s.client.scope != c.export.scope {
 		// A session of a client of another export.
 		return ErrBadsession
 	}

@@ -26,7 +26,7 @@
 
 - `make test` before every commit. It needs docker for the S3 server; without docker those tests are skipped, not passed.
 - A test for a guarantee must fail when the code that gives the guarantee is removed. Check that once.
-- The tests with a client (`make test-linux-client`, `test-freebsd-client`, `test-macos-client`, `test-pjdfstest`, `test-fuse-pjdfstest`, `test-cthon`, `test-nfstest`, `test-xfstests`, `test-fuse-xfstests`, `test-pynfs`, `test-soak`) need KVM, or a Mac for `test-macos-client`, and take long. Run the ones a change touches; all of them run weekly in the `long test` workflow.
+- The tests with a client (`make test-linux-client`, `test-linux-export`, `test-freebsd-client`, `test-macos-client`, `test-pjdfstest`, `test-fuse-pjdfstest`, `test-cthon`, `test-nfstest`, `test-xfstests`, `test-fuse-xfstests`, `test-pynfs`, `test-soak`) need KVM, or a Mac for `test-macos-client`, and take long. Run the ones a change touches; all of them run weekly in the `long test` workflow.
 
 ## Measuring performance
 

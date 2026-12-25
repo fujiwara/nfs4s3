@@ -11,6 +11,7 @@ packages() {
             case $name in
             nfs) packages+=(nfs-common) ;;
             build) packages+=(gcc make libc6-dev) ;;
+            stunnel) packages+=(stunnel4) ;;
             *) packages+=("$name") ;;
             esac
         done

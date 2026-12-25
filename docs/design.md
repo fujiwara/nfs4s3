@@ -103,7 +103,7 @@ By default every NFS connection gets the whole file system, as the user that the
 - **Read-only.** Every change is refused.
 - **Nothing.** The connection is closed.
 
-A client under a root is another client than one of the same name under another root, and its sessions are of use only to the connections of its root.
+A client is one of what its connection was given: the root, the credentials and read-only together. It is another client than one of the same name on a connection that was given something else, and its sessions are of use only to connections that were given the same. A client that mounts one root twice, once read-only, is therefore two clients, and keeps its two connections apart.
 
 Two things a root does not do. A directory that someone who sees more of the file system moves out of the root stays within reach of the clients that hold its handle, though they get no further up. And a file that has a name outside the root as well is one file.
 
@@ -413,7 +413,7 @@ Opens, locks and sessions are in memory. Only the names of the clients that may 
 
 ### Clients and leases
 
-- A client is its owner ID, under the [root](#what-a-connection-gets) of its connection. The same owner with another verifier is a client that restarted, and its old state is discarded.
+- A client is its owner ID, under [what its connection was given](#what-a-connection-gets). The same owner with another verifier is a client that restarted, and its old state is discarded.
 - The lease is `--lease-time` (90 s), renewed by every `SEQUENCE` and again when its request is answered, so that it runs from the last answer. A client whose lease ran out loses its sessions, opens and locks at once; the server is not courteous. A client with a request in progress is not expired ([ADR 0005](ADR/0005-m3-open-state-and-leases.md)).
 - A client must send `RECLAIM_COMPLETE` before it is given a new open.
 

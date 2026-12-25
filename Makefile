@@ -1,4 +1,4 @@
-.PHONY: clean test test-linux-client test-freebsd-client test-macos-client test-pjdfstest test-fuse-pjdfstest test-cthon test-nfstest test-xfstests test-fuse-xfstests test-pynfs test-soak test-stress test-tla bench install dist
+.PHONY: clean test test-linux-client test-linux-export test-freebsd-client test-macos-client test-pjdfstest test-fuse-pjdfstest test-cthon test-nfstest test-xfstests test-fuse-xfstests test-pynfs test-soak test-stress test-tla bench install dist
 
 nfs4s3: go.* *.go
 	go build -o $@ ./cmd/nfs4s3
@@ -20,6 +20,11 @@ bench:
 # that run in this virtual machine: 4.1 (the default) or 4.2.
 test-linux-client:
 	scripts/linux-client-test.sh
+
+# Mounts exports from the Linux virtual machine: NFS behind TLS, where the
+# certificate of the client says what it gets of the file system.
+test-linux-export:
+	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-export.sh EXPORT_SERVER=1 scripts/linux-client-test.sh
 
 # The same from a FreeBSD virtual machine.
 test-freebsd-client:
