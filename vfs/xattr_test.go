@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/fujiwara/nfs4s3/metastore"
@@ -206,5 +207,99 @@ func TestXattrCheck(t *testing.T) {
 	}
 	if len(report.Problems) != 2 {
 		t.Errorf("problems: %q", report.Problems)
+	}
+}
+
+// TestSystemXattr: the system attributes of a file are kept apart from the
+// attributes of users. No name of an attribute of a user reaches one, and
+// the list of those does not have them; they are counted and go with the
+// inode as the others do.
+func TestSystemXattr(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	fs := env.fs
+	f := env.create(alice, RootIno, "f", 0o600)
+	const name = "security.NTACL"
+	acl := []byte("an access control list")
+
+	if _, err := fs.GetSystemXattr(ctx, f.Ino, name); !errors.Is(err, ErrNoXattr) {
+		t.Errorf("a system attribute that was not set: %v", err)
+	}
+	if _, err := fs.SetSystemXattr(ctx, f.Ino, name, acl, XattrCreate); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.SetSystemXattr(ctx, f.Ino, name, acl, XattrCreate); !errors.Is(err, ErrExist) {
+		t.Errorf("creating a system attribute that exists: %v", err)
+	}
+	got, err := fs.GetSystemXattr(ctx, f.Ino, name)
+	if err != nil || !bytes.Equal(got, acl) {
+		t.Errorf("the system attribute is %q, %v", got, err)
+	}
+	if names, err := fs.ListSystemXattrs(ctx, f.Ino); err != nil || !slices.Equal(names, []string{name}) {
+		t.Errorf("the system attributes are %q, %v", names, err)
+	}
+
+	// As a user, even as the owner and as root: it is not there.
+	for _, cred := range []Cred{alice, {Checked: true}} {
+		if names, err := fs.ListXattrs(ctx, cred, f.Ino); err != nil || len(names) != 0 {
+			t.Errorf("the attributes of users are %q, %v", names, err)
+		}
+		if _, err := fs.GetXattr(ctx, cred, f.Ino, name); !errors.Is(err, ErrNoXattr) {
+			t.Errorf("the system attribute, asked for as one of a user: %v", err)
+		}
+		// The stored name is not a name.
+		stored := systemXattr + name
+		if _, err := fs.GetXattr(ctx, cred, f.Ino, stored); !errors.Is(err, ErrInvalid) {
+			t.Errorf("GetXattr of the stored name: %v", err)
+		}
+		if _, err := fs.SetXattr(ctx, cred, f.Ino, stored, nil, XattrEither); !errors.Is(err, ErrInvalid) {
+			t.Errorf("SetXattr of the stored name: %v", err)
+		}
+		if _, err := fs.RemoveXattr(ctx, cred, f.Ino, stored); !errors.Is(err, ErrInvalid) {
+			t.Errorf("RemoveXattr of the stored name: %v", err)
+		}
+	}
+	// An attribute of a user with the same name is another one.
+	if _, err := fs.SetXattr(ctx, alice, f.Ino, name, []byte("of a user"), XattrCreate); err != nil {
+		t.Fatal(err)
+	}
+	if names, err := fs.ListXattrs(ctx, alice, f.Ino); err != nil || !slices.Equal(names, []string{name}) {
+		t.Errorf("the attributes of users are %q, %v", names, err)
+	}
+	if _, err := fs.RemoveXattr(ctx, alice, f.Ino, name); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := fs.GetSystemXattr(ctx, f.Ino, name); err != nil || !bytes.Equal(got, acl) {
+		t.Errorf("after the attribute of a user was removed the system attribute is %q, %v", got, err)
+	}
+
+	// The longest name is one byte shorter: the stored one has the mark.
+	long := strings.Repeat("n", MaxXattrName)
+	if _, err := fs.SetSystemXattr(ctx, f.Ino, long, nil, XattrEither); !errors.Is(err, ErrNameTooLong) {
+		t.Errorf("a system attribute with a name of %d bytes: %v", len(long), err)
+	}
+	if _, err := fs.SetSystemXattr(ctx, f.Ino, long[1:], nil, XattrEither); err != nil {
+		t.Errorf("a system attribute with a name of %d bytes: %v", len(long)-1, err)
+	}
+	if _, err := fs.RemoveSystemXattr(ctx, f.Ino, long[1:]); err != nil {
+		t.Error(err)
+	}
+	if _, err := fs.RemoveSystemXattr(ctx, f.Ino, long[1:]); !errors.Is(err, ErrNoXattr) {
+		t.Errorf("removing a system attribute that is gone: %v", err)
+	}
+
+	// Counted with the others, and gone with the file.
+	for _, p := range env.checkStore(false).Problems {
+		t.Error(p)
+	}
+	if err := tRemove(fs, ctx, alice, RootIno, "f"); err != nil {
+		t.Fatal(err)
+	}
+	report := env.checkStore(false)
+	for _, p := range report.Problems {
+		t.Error(p)
+	}
+	if report.Xattrs != 0 {
+		t.Errorf("%d extended attributes are left of a file that was removed", report.Xattrs)
 	}
 }

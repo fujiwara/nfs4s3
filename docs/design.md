@@ -174,7 +174,7 @@ Keys are binary: one byte for the kind, then big-endian integers, so that the by
 | `C` | name | Format version, inode counter, identity of the file system |
 | `O` | inode | Mark of a file that was removed while open |
 | `L` | hash of the client's owner ID | Record of a client that may reclaim after a restart |
-| `X` | inode, name | Value of an extended attribute |
+| `X` | inode, name | Value of an extended attribute. The name of a system attribute follows a byte of zero |
 | `R` | ID of a request | Result of an operation that is not idempotent |
 
 ### Inodes and directories
@@ -382,6 +382,7 @@ A regular file and a directory have extended attributes: pairs of a name and a v
 - An attribute is a key of the metadata, and its value is in the metadata: no segment, no request to S3 but the commit. A name has up to 255 bytes, a value up to 64 KiB, an inode up to 1024 attributes.
 - Reading and listing take the right to read the file, setting and removing the right to write it. `ACCESS` answers for both.
 - A change of an attribute changes the change attribute and the time of the last change of the inode, not its modification time. The inode counts its attributes, and they are deleted with it in the same commit.
+- A file has **system attributes** beside them ([ADR 0054](ADR/0054-the-access-control-list-of-samba.md)): attributes that are not for everyone who may write the file. They are stored in the same way and within the same limits, under a name that begins with a byte of zero, which no name of an extended attribute may contain. So no request for an extended attribute reaches one, and no list of them has one. NFS has none. Who may use one is checked by the front end that offers it.
 - A list is returned in the order of the names, in as many replies as the client's limit asks for. A list that changes between two replies can miss or repeat a name.
 
 ### Named attributes
@@ -466,7 +467,7 @@ With `--fuse-mount` the process mounts the file system at a directory of its own
 - **A failing S3 is a slow file system**, as for NFS: a request waits until the store is reachable or the write buffer has room, and is not failed. A signal ends such a wait with `EINTR`; a request that is under way is finished.
 - **A rename that must not replace** (`renameat2` with `RENAME_NOREPLACE`) is one step of the file system layer: it looks for the name and moves under the same locks, so nothing that appears meanwhile is replaced. NFS has no such operation.
 - **Locks** (`flock`, `fcntl`) are kept by the kernel. One host is all there is.
-- **Extended attributes** are those of the `user` namespace, the same that a client of NFS sees. Others are refused.
+- **Extended attributes** are those of the `user` namespace, the same that a client of NFS sees. Beside them there is `security.NTACL`, where Samba keeps the access control list of Windows of a file: a system attribute, which the kernel lets only a privileged process change, and which a client of NFS neither sees nor changes. The server gives it no meaning. Others are refused.
 - **A directory that is removed while open** is gone, unlike a file. The front end remembers what an open directory was, and answers a question for its attributes with that and no link. The kernel writes the times it keeps for an inode later, also for one that was removed in between: that is answered as done, so that a sync of the file system after a removal does not fail.
 - **A listing has `.` and `..`**, and both can be looked up, so that the kernel can hand out file handles (`open_by_handle_at`) and find a file again that it has forgotten.
 - **The mount is named after the file system**: its device, as `/proc/mounts` and `df` show it, is the `--fs-id`, and its type is `fuse.nfs4s3`.

@@ -32,12 +32,36 @@ const xattrVersion = 1
 // of a directory, kept in the metadata, a key each. They are user data: the
 // server gives them no meaning. Reading them takes the right to read the
 // file, changing them the right to write it.
+//
+// System attributes are kept beside them, apart: attributes that are not
+// for every user who may write the file, such as the access control list
+// that a file server keeps for its own clients. Only a front end that has
+// had the caller checked uses them, by the functions with System in their
+// name, which take no credentials. A name of the attributes of users never
+// reaches one: a system attribute is stored under its name behind a byte
+// that no such name may have.
+
+// systemXattr marks the stored name of a system attribute. A name with this
+// byte in it is refused as the name of an attribute of a user.
+const systemXattr = "\x00"
 
 func validXattrName(name string) error {
 	if name == "" || strings.IndexByte(name, 0) >= 0 {
 		return ErrInvalid
 	}
 	if len(name) > MaxXattrName {
+		return ErrNameTooLong
+	}
+	return nil
+}
+
+// validSystemXattrName is validXattrName for a system attribute, whose
+// stored name is one byte longer.
+func validSystemXattrName(name string) error {
+	if err := validXattrName(name); err != nil {
+		return err
+	}
+	if len(name) > MaxXattrName-len(systemXattr) {
 		return ErrNameTooLong
 	}
 	return nil
@@ -64,10 +88,15 @@ func (fs *FS) xattrInode(ctx context.Context, cred Cred, ino uint64, mask uint32
 
 // GetXattr returns the value of an extended attribute.
 func (fs *FS) GetXattr(ctx context.Context, cred Cred, ino uint64, name string) ([]byte, error) {
-	cred = fs.squash(cred)
 	if err := validXattrName(name); err != nil {
 		return nil, err
 	}
+	return fs.getXattr(ctx, cred, ino, name)
+}
+
+// getXattr returns the value of the attribute that is stored under a name.
+func (fs *FS) getXattr(ctx context.Context, cred Cred, ino uint64, name string) ([]byte, error) {
+	cred = fs.squash(cred)
 	defer fs.rlock(ino)()
 	if _, err := fs.xattrInode(ctx, cred, ino, AccessRead); err != nil {
 		return nil, err
@@ -97,23 +126,72 @@ func (fs *FS) ListXattrs(ctx context.Context, cred Cred, ino uint64) ([]string, 
 	if n.Xattrs == 0 {
 		return nil, nil
 	}
+	return fs.xattrNames(ctx, ino, false)
+}
+
+// xattrNames returns the names of the attributes of users of an inode, or
+// of its system attributes, in the order of their bytes.
+func (fs *FS) xattrNames(ctx context.Context, ino uint64, system bool) ([]string, error) {
 	prefix := xattrPrefix(ino)
 	var names []string
-	err = fs.scan(ctx, prefix, nil, func(kv metastore.KV) (bool, error) {
-		names = append(names, string(kv.Key[len(prefix):]))
+	err := fs.scan(ctx, prefix, nil, func(kv metastore.KV) (bool, error) {
+		name := string(kv.Key[len(prefix):])
+		if rest, ok := strings.CutPrefix(name, systemXattr); ok == system {
+			names = append(names, rest)
+		}
 		return true, nil
 	})
 	return names, err
 }
 
+// GetSystemXattr returns the value of a system attribute.
+func (fs *FS) GetSystemXattr(ctx context.Context, ino uint64, name string) ([]byte, error) {
+	if err := validSystemXattrName(name); err != nil {
+		return nil, err
+	}
+	return fs.getXattr(ctx, Cred{Checked: true}, ino, systemXattr+name)
+}
+
+// ListSystemXattrs returns the names of the system attributes of an inode.
+func (fs *FS) ListSystemXattrs(ctx context.Context, ino uint64) ([]string, error) {
+	defer fs.rlock(ino)()
+	n, err := fs.xattrInode(ctx, Cred{Checked: true}, ino, AccessRead)
+	if err != nil || n.Xattrs == 0 {
+		return nil, err
+	}
+	return fs.xattrNames(ctx, ino, true)
+}
+
+// SetSystemXattr sets a system attribute, and returns the change of the
+// inode.
+func (fs *FS) SetSystemXattr(ctx context.Context, ino uint64, name string, value []byte, mode XattrMode) (ChangeInfo, error) {
+	if err := validSystemXattrName(name); err != nil {
+		return ChangeInfo{}, err
+	}
+	return fs.setXattr(ctx, Cred{Checked: true}, ino, systemXattr+name, value, mode)
+}
+
+// RemoveSystemXattr removes a system attribute, and returns the change of
+// the inode.
+func (fs *FS) RemoveSystemXattr(ctx context.Context, ino uint64, name string) (ChangeInfo, error) {
+	if err := validSystemXattrName(name); err != nil {
+		return ChangeInfo{}, err
+	}
+	return fs.removeXattr(ctx, Cred{Checked: true}, ino, systemXattr+name)
+}
+
 // SetXattr sets an extended attribute, and returns the change of the inode.
 func (fs *FS) SetXattr(ctx context.Context, cred Cred, ino uint64, name string, value []byte, mode XattrMode) (ChangeInfo, error) {
+	if err := validXattrName(name); err != nil {
+		return ChangeInfo{}, err
+	}
+	return fs.setXattr(ctx, cred, ino, name, value, mode)
+}
+
+func (fs *FS) setXattr(ctx context.Context, cred Cred, ino uint64, name string, value []byte, mode XattrMode) (ChangeInfo, error) {
 	cred = fs.squash(cred)
 	if cred.ReadOnly {
 		return ChangeInfo{}, ErrReadOnly
-	}
-	if err := validXattrName(name); err != nil {
-		return ChangeInfo{}, err
 	}
 	if len(value) > MaxXattrValue {
 		return ChangeInfo{}, ErrXattrTooBig
@@ -150,12 +228,16 @@ func (fs *FS) SetXattr(ctx context.Context, cred Cred, ino uint64, name string, 
 // RemoveXattr removes an extended attribute, and returns the change of the
 // inode.
 func (fs *FS) RemoveXattr(ctx context.Context, cred Cred, ino uint64, name string) (ChangeInfo, error) {
+	if err := validXattrName(name); err != nil {
+		return ChangeInfo{}, err
+	}
+	return fs.removeXattr(ctx, cred, ino, name)
+}
+
+func (fs *FS) removeXattr(ctx context.Context, cred Cred, ino uint64, name string) (ChangeInfo, error) {
 	cred = fs.squash(cred)
 	if cred.ReadOnly {
 		return ChangeInfo{}, ErrReadOnly
-	}
-	if err := validXattrName(name); err != nil {
-		return ChangeInfo{}, err
 	}
 	if cinfo, done, err := fs.onceChange(ctx); err != nil || done {
 		return cinfo, err

@@ -1011,25 +1011,40 @@ func (f *FS) StatFs(cancel <-chan struct{}, h *fuse.InHeader, out *fuse.StatfsOu
 }
 
 // xattrName is the name of an extended attribute as the file system layer
-// has it: that of the user namespace without its prefix, as a client of NFS
-// sends it. There are no others.
-func xattrName(name string) (string, error) {
+// has it. One of the user namespace is without its prefix, as a client of
+// NFS sends it. Beside those there are the system attributes, which are
+// kept apart from them, and of which one name is taken.
+func xattrName(name string) (rest string, system bool, err error) {
+	if name == xattrNTACL {
+		return name, true, nil
+	}
 	rest, ok := strings.CutPrefix(name, xattrUser)
 	if !ok || rest == "" {
-		return "", errNotSupported
+		return "", false, errNotSupported
 	}
-	return rest, nil
+	return rest, false, nil
 }
 
 const xattrUser = "user."
 
+// xattrNTACL is where Samba keeps the access control list of Windows of a
+// file. The kernel lets only a privileged process set an attribute of the
+// security namespace. The other names of that namespace mean something to
+// the kernel (capabilities, labels), and are not taken.
+const xattrNTACL = "security.NTACL"
+
 func (f *FS) GetXAttr(cancel <-chan struct{}, h *fuse.InHeader, name string, dest []byte) (n uint32, st fuse.Status) {
 	st = f.do(cancel, func(ctx context.Context) error {
-		name, err := xattrName(name)
+		name, system, err := xattrName(name)
 		if err != nil {
 			return err
 		}
-		v, err := f.vfs.GetXattr(ctx, f.cred(h), h.NodeId, name)
+		var v []byte
+		if system {
+			v, err = f.vfs.GetSystemXattr(ctx, h.NodeId, name)
+		} else {
+			v, err = f.vfs.GetXattr(ctx, f.cred(h), h.NodeId, name)
+		}
 		if err != nil {
 			return err
 		}
@@ -1057,9 +1072,17 @@ func (f *FS) ListXAttr(cancel <-chan struct{}, h *fuse.InHeader, dest []byte) (n
 		if err != nil {
 			return err
 		}
+		system, err := f.vfs.ListSystemXattrs(ctx, h.NodeId)
+		if err != nil {
+			return err
+		}
 		var all []byte
 		for _, name := range names {
 			all = append(all, xattrUser...)
+			all = append(all, name...)
+			all = append(all, 0)
+		}
+		for _, name := range system {
 			all = append(all, name...)
 			all = append(all, 0)
 		}
@@ -1089,22 +1112,30 @@ func (f *FS) SetXAttr(cancel <-chan struct{}, in *fuse.SetXAttrIn, name string, 
 		m = vfs.XattrReplace
 	}
 	return f.do(cancel, func(ctx context.Context) error {
-		name, err := xattrName(name)
+		name, system, err := xattrName(name)
 		if err != nil {
 			return err
 		}
-		_, err = f.vfs.SetXattr(ctx, f.cred(&in.InHeader), in.NodeId, name, data, m)
+		if system {
+			_, err = f.vfs.SetSystemXattr(ctx, in.NodeId, name, data, m)
+		} else {
+			_, err = f.vfs.SetXattr(ctx, f.cred(&in.InHeader), in.NodeId, name, data, m)
+		}
 		return err
 	})
 }
 
 func (f *FS) RemoveXAttr(cancel <-chan struct{}, h *fuse.InHeader, name string) fuse.Status {
 	return f.do(cancel, func(ctx context.Context) error {
-		name, err := xattrName(name)
+		name, system, err := xattrName(name)
 		if err != nil {
 			return err
 		}
-		_, err = f.vfs.RemoveXattr(ctx, f.cred(h), h.NodeId, name)
+		if system {
+			_, err = f.vfs.RemoveSystemXattr(ctx, h.NodeId, name)
+		} else {
+			_, err = f.vfs.RemoveXattr(ctx, f.cred(h), h.NodeId, name)
+		}
 		return err
 	})
 }
