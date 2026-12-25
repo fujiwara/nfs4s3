@@ -187,7 +187,7 @@ The properties:
 | `Clients.grace.fails.cfg` | the same, no lease runs out: a client does not come back in the grace period | violated |
 | `Clients.session.fails.cfg` | records a client when it makes its session | violated |
 
-All three are the server as it was, and each is a test in `internal/nfs4/records_test.go`.
+All three are the server as it was, and each is a test in `nfs4/records_test.go`.
 
 - `Clients.fails.cfg`: the lease of client a runs out and its state goes, in memory. The deletion of its record waits for S3, outside the lock of the state table. Client b is given the lock and answered. The server goes away, and the next one finds the record of a, which takes the lock back.
 - `Clients.session.fails.cfg`: a loses the lock to b, properly. Then a comes back and makes a session, which recorded it, and the server goes away before a has asked for anything. For the next server a is a client like b.
@@ -198,4 +198,4 @@ Time is not in the model. A client whose lease ran out stops using what it holds
 
 ## What the models are not
 
-They are models of the design, written by hand, and nothing holds the code to them. Tests state the same behavior of the code: `TestRepeatAfterRestart` in `internal/nfs4` (a call sent again after a restart is answered and not executed again) and `TestDrain` in `internal/rpc` (calls in progress are answered when the server stops). For the store, the tests of `internal/metastore/sqlitestore` around fencing and the head; for the garbage collection, `TestGCLeavesFlightsAlone` and `TestGCLeavesNewFlightsAlone` in `internal/vfs`.
+They are models of the design, written by hand, and nothing holds the code to them. Tests state the same behavior of the code: `TestRepeatAfterRestart` in `nfs4` (a call sent again after a restart is answered and not executed again) and `TestDrain` in `internal/rpc` (calls in progress are answered when the server stops). For the store, the tests of `internal/metastore/sqlitestore` around fencing and the head; for the garbage collection, `TestGCLeavesFlightsAlone` and `TestGCLeavesNewFlightsAlone` in `internal/vfs`.

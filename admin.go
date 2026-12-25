@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fujiwara/nfs4s3/internal/metastore/sqlitestore"
-	"github.com/fujiwara/nfs4s3/internal/vfs"
+	"github.com/fujiwara/nfs4s3/metastore/sqlitestore"
+	"github.com/fujiwara/nfs4s3/vfs"
 )
 
 // admin serves the health check and the trigger of the garbage collection

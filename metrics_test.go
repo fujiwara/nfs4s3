@@ -21,8 +21,8 @@ import (
 	colmetricpb "go.opentelemetry.io/proto/slim/otlp/collector/metrics/v1"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/fujiwara/nfs4s3/internal/objstore"
 	"github.com/fujiwara/nfs4s3/internal/testutil/s3test"
+	"github.com/fujiwara/nfs4s3/objstore"
 )
 
 // collectLines reads the metrics and returns them one value a line, as

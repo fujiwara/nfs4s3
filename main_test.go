@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fujiwara/nfs4s3/internal/metastore"
-	"github.com/fujiwara/nfs4s3/internal/nfs4"
-	"github.com/fujiwara/nfs4s3/internal/rpc"
-	"github.com/fujiwara/nfs4s3/internal/segment"
 	"github.com/fujiwara/nfs4s3/internal/testutil/s3test"
-	"github.com/fujiwara/nfs4s3/internal/vfs"
+	"github.com/fujiwara/nfs4s3/metastore"
+	"github.com/fujiwara/nfs4s3/nfs4"
+	"github.com/fujiwara/nfs4s3/rpc"
+	"github.com/fujiwara/nfs4s3/segment"
+	"github.com/fujiwara/nfs4s3/vfs"
 )
 
 func TestRunArgs(t *testing.T) {

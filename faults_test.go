@@ -15,9 +15,9 @@ import (
 
 	"github.com/fujiwara/s3fault"
 
-	"github.com/fujiwara/nfs4s3/internal/segment"
 	"github.com/fujiwara/nfs4s3/internal/testutil/s3test"
-	"github.com/fujiwara/nfs4s3/internal/vfs"
+	"github.com/fujiwara/nfs4s3/segment"
+	"github.com/fujiwara/nfs4s3/vfs"
 )
 
 // TestCommandsOnFailingS3 runs the commands as a user does, with nothing

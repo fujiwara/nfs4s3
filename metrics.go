@@ -15,11 +15,11 @@ import (
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/resource"
 
-	"github.com/fujiwara/nfs4s3/internal/blockcache"
-	"github.com/fujiwara/nfs4s3/internal/metastore/sqlitestore"
-	"github.com/fujiwara/nfs4s3/internal/nfs4"
-	"github.com/fujiwara/nfs4s3/internal/objstore"
-	"github.com/fujiwara/nfs4s3/internal/vfs"
+	"github.com/fujiwara/nfs4s3/blockcache"
+	"github.com/fujiwara/nfs4s3/metastore/sqlitestore"
+	"github.com/fujiwara/nfs4s3/nfs4"
+	"github.com/fujiwara/nfs4s3/objstore"
+	"github.com/fujiwara/nfs4s3/vfs"
 )
 
 // meterName is the instrumentation scope of the metrics of the server.

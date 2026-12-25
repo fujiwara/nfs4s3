@@ -18,13 +18,13 @@ import (
 
 	"github.com/alecthomas/kong"
 
-	"github.com/fujiwara/nfs4s3/internal/blockcache"
-	"github.com/fujiwara/nfs4s3/internal/fusefs"
-	"github.com/fujiwara/nfs4s3/internal/metastore"
-	"github.com/fujiwara/nfs4s3/internal/metastore/sqlitestore"
-	"github.com/fujiwara/nfs4s3/internal/nfs4"
-	"github.com/fujiwara/nfs4s3/internal/objstore"
-	"github.com/fujiwara/nfs4s3/internal/vfs"
+	"github.com/fujiwara/nfs4s3/blockcache"
+	"github.com/fujiwara/nfs4s3/fusefs"
+	"github.com/fujiwara/nfs4s3/metastore"
+	"github.com/fujiwara/nfs4s3/metastore/sqlitestore"
+	"github.com/fujiwara/nfs4s3/nfs4"
+	"github.com/fujiwara/nfs4s3/objstore"
+	"github.com/fujiwara/nfs4s3/vfs"
 )
 
 // CLI is the command line of nfs4s3.

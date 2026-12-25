@@ -10,7 +10,7 @@ test:
 	go test -v ./...
 
 bench:
-	go test -run '^$$' -bench . -benchtime 3s ./internal/metastore/sqlitestore/
+	go test -run '^$$' -bench . -benchtime 3s ./metastore/sqlitestore/
 
 # Mounts the server from a Linux virtual machine. Needs docker and QEMU with KVM.
 # CLIENT chooses the distribution: ubuntu-24.04 (the default), ubuntu-26.04,
@@ -70,7 +70,7 @@ test-fuse-xfstests:
 SOAK_SECONDS ?= 600
 SOAK_S3FAULT_ARGS ?= -delay-reply 50ms -fault SlowDown:0.5% -fault InternalError:0.3% -fault ConnError:0.2% -fault LostReply:0.3% -fault DelayReply=500ms:1%
 test-soak:
-	NFS4S3_SOAK=$(SOAK_SECONDS)s go test -count=1 -timeout 0 -run 'TestSoak|TestAsyncCrashes' -v ./internal/vfs/
+	NFS4S3_SOAK=$(SOAK_SECONDS)s go test -count=1 -timeout 0 -run 'TestSoak|TestAsyncCrashes' -v ./vfs/
 	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-soak.sh GUEST_ENV="SOAK_SECONDS=$(SOAK_SECONDS)" \
 		TIMEOUT=$$(( $(SOAK_SECONDS) + 900 )) \
 		SERVE_ARGS="--lease-time 15s --flush-interval 2s --segment-size 4MiB --gc-interval 15s --gc-grace 20s --gc-stray-age 30s" \

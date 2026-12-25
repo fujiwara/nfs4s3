@@ -13,9 +13,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fujiwara/nfs4s3/internal/metastore"
 	"github.com/fujiwara/nfs4s3/internal/testutil/fusetest"
 	"github.com/fujiwara/nfs4s3/internal/testutil/s3test"
+	"github.com/fujiwara/nfs4s3/metastore"
 )
 
 // startFuse runs the serve command with a FUSE mount at a new directory, and

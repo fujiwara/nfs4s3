@@ -10,18 +10,18 @@ Work in progress. The server can be mounted, clients keep their open files and l
 
 | Package | Contents |
 | --- | --- |
-| `internal/objstore` | Object store abstraction with conditional writes (`If-None-Match`, `If-Match`), an S3 implementation, an in-memory implementation for tests, and a wrapper that counts requests and injects failures |
-| `internal/metastore` | Interface of the metadata store: `Get`, `MultiGet`, `Scan`, `Commit`, `Close`, and the `ErrFenced` error |
-| `internal/metastore/sqlitestore` | Metadata store on SQLite, replicated by [Litestream](https://litestream.io/) embedded as a library. Pure Go |
-| `internal/metastore/memstore` | Metadata store in memory, for tests |
-| `internal/metastore/metastoretest` | Conformance suite and benchmark that the metadata stores run |
-| `internal/segment` | Format of the data segments: writer, range reads, checksums |
-| `internal/blockcache` | Cache of segments in blocks, in memory and on local disk |
-| `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles, the consistency check, and the garbage collection |
-| `internal/xdr` | XDR encoder and decoder |
-| `internal/rpc` | ONC RPC server over TCP with AUTH_SYS |
-| `internal/nfs4` | NFSv4.1 and NFSv4.2 server: COMPOUND, sessions with a reply cache, attributes, named attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
-| `internal/fusefs` | FUSE front end on the same file system layer: a mount on the host of the process, with the kernel checking permissions and keeping locks |
+| `objstore` | Object store abstraction with conditional writes (`If-None-Match`, `If-Match`), an S3 implementation, an in-memory implementation for tests, and a wrapper that counts requests and injects failures |
+| `metastore` | Interface of the metadata store: `Get`, `MultiGet`, `Scan`, `Commit`, `Close`, and the `ErrFenced` error |
+| `metastore/sqlitestore` | Metadata store on SQLite, replicated by [Litestream](https://litestream.io/) embedded as a library. Pure Go |
+| `metastore/memstore` | Metadata store in memory, for tests |
+| `metastore/metastoretest` | Conformance suite and benchmark that the metadata stores run |
+| `segment` | Format of the data segments: writer, range reads, checksums |
+| `blockcache` | Cache of segments in blocks, in memory and on local disk |
+| `vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles, the consistency check, and the garbage collection |
+| `xdr` | XDR encoder and decoder |
+| `rpc` | ONC RPC server over TCP with AUTH_SYS |
+| `nfs4` | NFSv4.1 and NFSv4.2 server: COMPOUND, sessions with a reply cache, attributes, named attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
+| `fusefs` | FUSE front end on the same file system layer: a mount on the host of the process, with the kernel checking permissions and keeping locks |
 
 What the system is and how its parts fit is in [docs/design.md](docs/design.md); why each thing was decided, and what was measured, in the ADRs of [docs/ADR/](docs/ADR/).
 
@@ -296,10 +296,10 @@ Failures are also injected below the AWS SDK, into the HTTP requests of the S3 c
 
 What depends on an order between concurrent actors or across a crash is also a model in TLA+, which TLC checks over every order of the steps: becoming the writer of the metadata, how commits reach S3, the garbage collection, the records of clients, and a request that a client sends again after a restart; see [tla/](tla/README.md).
 
-It also runs scripted scenarios with a crash, and with a failure of S3, at every request the scenario makes (`TestExplore` in `internal/vfs`; see [ADR 0008](docs/ADR/0008-crash-point-exploration.md)). A failure names its point, which can be run alone:
+It also runs scripted scenarios with a crash, and with a failure of S3, at every request the scenario makes (`TestExplore` in `vfs`; see [ADR 0008](docs/ADR/0008-crash-point-exploration.md)). A failure names its point, which can be run alone:
 
 ```console
-$ NFS4S3_EXPLORE_POINT="crash after request 3" go test -run TestExplore/file -v ./internal/vfs/
+$ NFS4S3_EXPLORE_POINT="crash after request 3" go test -run TestExplore/file -v ./vfs/
 ```
 
 Tests that need S3 run against an S3 compatible server:
