@@ -345,10 +345,12 @@ func TestPrefetch(t *testing.T) {
 		t.Errorf("%d blocks being prefetched, want 6", flying)
 	}
 	close(release)
+	// A prefetcher is free a moment after its blocks are there, and the
+	// second prefetch below needs both.
 	waitFor(t, "the prefetch", func() bool {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return len(c.mem) == 6 && len(c.flights) == 0
+		return len(c.mem) == 6 && len(c.flights) == 0 && len(c.prefetchers) == 0
 	})
 	if n := store.Count(objstore.OpGetRange); n != 2 {
 		t.Errorf("the prefetch of 6 blocks took %d requests, want 2", n)
@@ -373,7 +375,7 @@ func TestPrefetch(t *testing.T) {
 	waitFor(t, "the second prefetch", func() bool {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return len(c.mem) == 10 && len(c.flights) == 0
+		return len(c.mem) == 10 && len(c.flights) == 0 && len(c.prefetchers) == 0
 	})
 	if n := store.Count(objstore.OpGetRange) - before; n != 2 {
 		t.Errorf("the prefetch of 3 blocks around one in the cache took %d requests, want 2", n)

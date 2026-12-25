@@ -27,6 +27,25 @@ clone https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git /root/xfstests
 cd /root/xfstests
 # v2026.12.07
 git checkout -q 51346b3cce8c5a8b60b1ad890fa8773b558d0369
+# The tests of clones compare two ranges with cmp, each read by a process
+# that the shell does not wait for. When the ranges differ, cmp ends at the
+# first difference, and a test that ends with such a comparison removes its
+# directory while the readers have their files open: the client renames
+# those files instead of removing them, and the directory is not empty
+# (generic/118, once in the weeks that these tests have run). The readers
+# are waited for instead.
+cat >/root/compare.sed <<'SED'
+/^\tcmp -s <(_read_range "\$file1" "\$offset1" "\$len") \\$/{
+N
+c\
+\t[ "$(_read_range "$file1" "$offset1" "$len" | md5sum)" = "$(_read_range "$file2" "$offset2" "$len" | md5sum)" ]
+}
+SED
+sed -i -f /root/compare.sed common/reflink
+if grep -q 'cmp -s <(_read_range' common/reflink; then
+    echo "the comparison of ranges in common/reflink is not the one that this script replaces"
+    exit 1
+fi
 make -j"$(nproc)" >/root/make.log 2>&1 || {
     tail -n 50 /root/make.log
     exit 1
