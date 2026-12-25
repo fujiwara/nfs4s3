@@ -100,6 +100,10 @@ jobs:
             id: pjdfstest-fuse
             target: test-fuse-pjdfstest
             timeout: 75
+          - name: Samba (FUSE)
+            id: samba-fuse
+            target: test-fuse-samba
+            timeout: 30
           - name: Exports (Linux client)
             id: linux-export
             target: test-linux-export
