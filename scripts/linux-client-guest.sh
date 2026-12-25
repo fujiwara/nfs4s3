@@ -277,5 +277,63 @@ test "$sum_before" = "$sum_after"
 cmp /tmp/big $mnt/big
 rm -rf $mnt/clone $mnt/many $mnt/dir $mnt/private $mnt/big
 test -z "$(ls -A $mnt)"
+
+# A server that shows one directory of the file system, as one user: the
+# client sees that directory as the root and nothing beside it, and what it
+# does, as root here, is done by that user.
+mkdir -p $mnt/export/sub
+echo inside >$mnt/export/file
+echo outside >$mnt/outside
+chown -R 1234:5678 $mnt/export
+umount $mnt
+restart_with() {
+    curl --fail --silent --show-error --get --data-urlencode "args=$1" "http://10.0.2.2:$HTTP_PORT/restart"
+}
+restart_with "--export-root /export --export-uid 1234 --export-gid 5678"
+mount_nfs
+test "$(ls -A $mnt | sort | xargs)" = "file sub"
+test "$(cat $mnt/file)" = inside
+test ! -e $mnt/outside
+# The parent of a directory in the root is the root, and above the root
+# there is the mount point of the client and not the file system.
+test "$(stat -c %i $mnt/sub/..)" = "$(stat -c %i $mnt)"
+test "$(cd $mnt/sub/../.. && pwd -P)" = "$(dirname $mnt)"
+echo new >$mnt/sub/new
+mkdir $mnt/made
+test "$(stat -c %u:%g $mnt/sub/new)" = 1234:5678
+test "$(stat -c %u:%g $mnt/made)" = 1234:5678
+# The user of the export is not root: the owner cannot be given away.
+if chown 0:0 $mnt/sub/new 2>/dev/null; then
+    echo "chown to root through an export with a user" >&2
+    exit 1
+fi
+umount $mnt
+
+# The same directory read-only: the mount is not, and the server refuses.
+restart_with "--export-root /export --read-only"
+mount_nfs
+test "$(cat $mnt/sub/new)" = new
+for change in "touch $mnt/more" "rm $mnt/file" "mkdir $mnt/dir" "mv $mnt/file $mnt/moved" "chmod 600 $mnt/file" "truncate -s 0 $mnt/file"; do
+    if $change 2>/tmp/change.err; then
+        echo "$change succeeded through a read-only export" >&2
+        exit 1
+    fi
+    grep -q "Read-only file system" /tmp/change.err
+done
+if sh -c "echo more >>$mnt/file" 2>/tmp/change.err; then
+    echo "a write succeeded through a read-only export" >&2
+    exit 1
+fi
+grep -q "Read-only file system" /tmp/change.err
+test "$(cat $mnt/file)" = inside
+umount $mnt
+
+# Without the options it is the whole file system again, with what was done.
+restart_with ""
+mount_nfs
+test "$(cat $mnt/outside)" = outside
+test "$(ls -A $mnt/export | sort | xargs)" = "file made sub"
+rm -rf $mnt/export $mnt/outside
+test -z "$(ls -A $mnt)"
 umount $mnt
 echo NFS4S3-TEST-DONE

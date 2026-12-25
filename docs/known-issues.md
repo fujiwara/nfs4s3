@@ -121,7 +121,7 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 - **A metadata store whose reads cross a network has not been measured.** The file system reads key by key and has no cache of metadata.
 - **A directory that is moved out of the root of an export stays within reach** of the clients that hold its handle, with what is below it ([ADR 0050](ADR/0050-exports-per-connection.md)). Only someone who sees more of the file system can move it. The clients get no further up.
 - **A file below the root of an export that has another name outside it is one file.** Links across directories are not refused.
-- **No client of an operating system has mounted an export.** The tests speak NFS themselves.
+- **Only the client of Linux has mounted an export, and only one made by the flags.** Exports per connection, and TLS in front of NFS, have tests that speak NFS themselves.
 - **The flags for exports (`--export-root`, `--export-uid`, `--export-gid`, `--read-only`) give every connection the same, and say nothing about who may connect.** Telling clients apart, and TLS, are for a command of its own.
 - **The root of `--export-root` is the directory that has the path when the server starts.** When it is removed, the clients have a root that is gone until the server is started again; when it is renamed, they keep it.
 - **No front end other than NFS and FUSE has been on the file system** ([ADR 0049](ADR/0049-front-end-interface.md)). The interface is the two of them, made one.

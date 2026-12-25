@@ -5,7 +5,8 @@ Usage: test-httpd.py PORT SEED-DIRECTORY WORK-DIRECTORY
 
 GET /restart creates WORK-DIRECTORY/restart-request and answers when
 WORK-DIRECTORY/restart-done appears; see serve_restarts in
-lib-test-server.sh.
+lib-test-server.sh. GET /restart?args=... puts the value into the file: more
+arguments of serve for the server that starts.
 """
 
 import functools
@@ -13,18 +14,25 @@ import http.server
 import os
 import sys
 import time
+import urllib.parse
 
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     work = None
 
     def do_GET(self):
-        if self.path != "/restart":
+        url = urllib.parse.urlsplit(self.path)
+        if url.path != "/restart":
             return super().do_GET()
+        args = urllib.parse.parse_qs(url.query).get("args", [""])[0]
         done = os.path.join(self.work, "restart-done")
         if os.path.exists(done):
             os.remove(done)
-        open(os.path.join(self.work, "restart-request"), "w").close()
+        # The file appears with what it holds.
+        request = os.path.join(self.work, "restart-request")
+        with open(request + ".tmp", "w") as f:
+            f.write(args + "\n")
+        os.replace(request + ".tmp", request)
         deadline = time.time() + 120
         while not os.path.exists(done) and time.time() < deadline:
             time.sleep(0.1)

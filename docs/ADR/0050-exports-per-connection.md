@@ -65,10 +65,11 @@ Considered and not done:
 
 - For each of these, a test fails when the code that does it is taken out: the root in the MAC of a handle; the codec of the export in `PUTFH` and `GETFH`; the root of `PUTROOTFH`; the look at the ancestors; the credentials; read-only at each of the calls of the file system that change something, in `ACCESS`, in `OPEN` and in the status; the name of a client under its root, also for a reclaim after a restart, and the name that looks like another; the root of a client in `SEQUENCE`, `CREATE_SESSION`, `DESTROY_SESSION`, `BIND_CONN_TO_SESSION` and `DESTROY_CLIENTID`; and that a connection that gets nothing is closed.
 - A test serves NFS behind TLS with the front end of the server, and decides by the certificate of the peer what it gets.
+- `make test-linux-client` (Ubuntu 24.04, NFSv4.1) mounts a server with `--export-root`, `--export-uid` and `--export-gid`, and one with `--export-root` and `--read-only`: the root is the directory and nothing beside it is there, `..` of a directory in the root is the root, what root does on the client is owned by the user of the export, and every change through the read-only one fails with `EROFS` on a mount that is not read-only.
 
 ## Not verified
 
-- **No client of an operating system has mounted an export**, with the flags or without. The tests speak NFS themselves. What a Linux client does when the parent of a directory it holds is gone, or with `NFS4ERR_ROFS` from a server whose mount is not read-only, is not known.
+- **Only the client of Linux has mounted an export, and only one made by the flags** (below). The exports per connection, and TLS in front, have the tests that speak NFS themselves. What a client does when the parent of a directory it holds is gone, after someone moved the directory out of its root, is not known.
 - **No model.** The look at the ancestors is one step under the lock that renames of directories take, and the records of clients are the ones of before under another name; nothing here depends on an order across a crash or between two actors that the models of the records and of the replay do not have already. That is an argument, not a check.
 - The cost of the look at the ancestors in a deep tree was not measured.
 - Nothing was tried with many exports: each connection keeps a small record, and nothing is kept per root.
