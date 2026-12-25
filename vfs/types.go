@@ -132,6 +132,12 @@ type SetAttr struct {
 	Mtime    *time.Time
 	AtimeNow bool
 	MtimeNow bool
+
+	// Ctime is the change time that the change leaves, instead of the
+	// server's clock. It is for a front end whose kernel keeps the change
+	// time of a file itself and sends it: what the kernel shows is then
+	// what is stored. No client of NFS can set it.
+	Ctime *time.Time
 }
 
 // ChangeInfo is the change attribute of a directory before and after an

@@ -964,6 +964,137 @@ func TestRenameNoReplace(t *testing.T) {
 	}
 }
 
+// TestTimesAreStored: the change time and the modification time that the
+// mount shows for a file are those that the inode holds, which the next
+// mount shows.
+func TestTimesAreStored(t *testing.T) {
+	e := mount(t)
+	p := e.path("f")
+	// shown is what stat says, and stored what the inode holds once the
+	// kernel has sent what it keeps: it does when the file is synced.
+	check := func(what string) {
+		t.Helper()
+		f, err := os.Open(p)
+		must(t, err)
+		must(t, f.Sync())
+		must(t, f.Close())
+		st, err := os.Stat(p)
+		must(t, err)
+		sys := st.Sys().(*syscall.Stat_t)
+		a, err := e.fs.GetAttr(context.Background(), sys.Ino)
+		must(t, err)
+		if shown := time.Unix(sys.Ctim.Unix()); !a.Ctime.Equal(shown) {
+			t.Errorf("after %s the mount shows the change time %v, and the inode holds %v (%v later)", what, shown.UTC(), a.Ctime.UTC(), a.Ctime.Sub(shown))
+		}
+		if shown := time.Unix(sys.Mtim.Unix()); !a.Mtime.Equal(shown) {
+			t.Errorf("after %s the mount shows the modification time %v, and the inode holds %v (%v later)", what, shown.UTC(), a.Mtime.UTC(), a.Mtime.Sub(shown))
+		}
+	}
+	// The times of the kernel and of the server are apart by what lies
+	// between a request and its answer; a pause makes a stale one seen.
+	pause := func() { time.Sleep(20 * time.Millisecond) }
+
+	must(t, os.WriteFile(p, []byte("data"), 0o644))
+	check("a write")
+	pause()
+	f, err := os.OpenFile(p, os.O_WRONLY|os.O_APPEND, 0)
+	must(t, err)
+	_, err = f.Write(bytes.Repeat([]byte("more"), 100_000))
+	must(t, err)
+	pause()
+	must(t, f.Close())
+	check("a write that was closed later")
+	pause()
+	must(t, os.Chmod(p, 0o600))
+	check("a change of the mode")
+	pause()
+	must(t, os.Truncate(p, 10))
+	check("a truncation")
+	pause()
+	must(t, os.Link(p, e.path("link")))
+	check("a link")
+	pause()
+	must(t, os.Rename(p, e.path("g")))
+	p = e.path("g")
+	check("a rename")
+	pause()
+	must(t, os.Remove(e.path("link")))
+	check("the removal of a link")
+	pause()
+	now := time.Now()
+	must(t, os.Chtimes(p, now, now))
+	check("a change of the times")
+	pause()
+	// The bits go with a change that the kernel sends the change time
+	// with, in a change of the mode that the front end makes itself.
+	must(t, os.Chmod(p, 0o6755))
+	check("setting the set-ID bits")
+	pause()
+	must(t, os.Truncate(p, 5))
+	if st, err := os.Stat(p); err != nil || os.Geteuid() != 0 && st.Mode()&os.ModeSetuid != 0 {
+		t.Errorf("a truncated file has the mode %v, %v", st.Mode(), err)
+	}
+	check("a truncation that clears the set-ID bits")
+}
+
+// TestSentTimes: the times that the kernel sends for the writes of a file
+// are those of the writes that arrive after them, up to the next sync: the
+// kernel sends the data without waiting, so the times can be first. A write
+// past the page cache, and one after other attributes were set, has the
+// time of the server.
+//
+// The requests are made as the kernel makes them: the order in which it
+// sends them is not in the hands of a program.
+func TestSentTimes(t *testing.T) {
+	e := mount(t)
+	sent := time.Unix(1_000_000_000, 0)
+	for name, c := range map[string]struct {
+		write uint32 // the flags of the write
+		chmod bool   // the mode is set between the times and the write
+		kept  bool   // the file has the times that were sent
+	}{
+		"gathered writes":        {write: fuse.WRITE_CACHE, kept: true},
+		"past the page cache":    {write: 0},
+		"after a change of mode": {write: fuse.WRITE_CACHE, chmod: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, _, _, err := e.fs.Create(context.Background(), vfs.Cred{}, vfs.RootIno, strings.ReplaceAll(name, " ", "-"), 0o644, false)
+			must(t, err)
+			status := func(what string, st fuse.Status) {
+				t.Helper()
+				if st != fuse.OK {
+					t.Fatalf("%s: %v", what, st)
+				}
+			}
+			times := &fuse.SetAttrIn{}
+			times.NodeId = a.Ino
+			times.Valid = fuse.FATTR_MTIME | fuse.FATTR_CTIME
+			times.Mtime, times.Ctime = uint64(sent.Unix()), uint64(sent.Unix())
+			status("the times", e.m.fs.SetAttr(nil, times, &fuse.AttrOut{}))
+			if c.chmod {
+				mode := &fuse.SetAttrIn{}
+				mode.NodeId = a.Ino
+				mode.Valid = fuse.FATTR_MODE
+				mode.Mode = 0o600
+				status("the mode", e.m.fs.SetAttr(nil, mode, &fuse.AttrOut{}))
+			}
+			write := &fuse.WriteIn{Size: 4, WriteFlags: c.write}
+			write.NodeId = a.Ino
+			_, st := e.m.fs.Write(nil, write, []byte("data"))
+			status("the write", st)
+			flush := &fuse.FlushIn{}
+			flush.NodeId = a.Ino
+			status("the flush", e.m.fs.Flush(nil, flush))
+
+			got, err := e.fs.GetAttr(context.Background(), a.Ino)
+			must(t, err)
+			if kept := got.Mtime.Equal(sent) && got.Ctime.Equal(sent); kept != c.kept {
+				t.Errorf("the file has the times %v and %v; the kernel sent %v", got.Mtime.UTC(), got.Ctime.UTC(), sent.UTC())
+			}
+		})
+	}
+}
+
 // TestSyncAfterRemove syncs the file system after files and their directory
 // were removed.
 func TestSyncAfterRemove(t *testing.T) {

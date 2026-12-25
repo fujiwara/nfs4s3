@@ -58,11 +58,66 @@ type FS struct {
 	dirsMu sync.Mutex
 	dirs   map[uint64]*openDir
 
+	// sent has the times that the kernel sent for a file and that its
+	// next sync applies again, see sentTimes.
+	sentMu sync.Mutex
+	sent   map[uint64]sentTimes
+
 	// server is set before the first request is read.
 	server *fuse.Server
 
 	// arrived is called at the start of every read and write, in tests.
 	arrived atomic.Pointer[func(write bool)]
+}
+
+// sentTimes are the times of the writes of a file as the kernel sent them.
+//
+// The kernel keeps the times of the writes that it gathers and sends them
+// in a request of their own, before it asks for a sync of the file or to
+// close it; the data it sends without waiting, so the times can arrive
+// before the last of it. A write that arrives is given the time of the
+// server's clock, which is later than the one that the kernel shows. So the
+// times are kept until the sync, and given to the writes once more there:
+// by then the kernel has sent what belongs to all of them.
+//
+// A write that went past the page cache has no time of the kernel: it
+// forgets them.
+type sentTimes struct {
+	mtime time.Time
+	ctime *time.Time
+}
+
+// maxSentTimes is how many files have such times kept. Those of a file that
+// is never synced stay; beyond this all are forgotten, and the files have
+// the times of the server's clock.
+const maxSentTimes = 4096
+
+func (f *FS) keepTimes(ino uint64, t sentTimes) {
+	f.sentMu.Lock()
+	defer f.sentMu.Unlock()
+	if f.sent == nil || len(f.sent) >= maxSentTimes {
+		f.sent = make(map[uint64]sentTimes)
+	}
+	f.sent[ino] = t
+}
+
+func (f *FS) forgetTimes(ino uint64) {
+	f.sentMu.Lock()
+	delete(f.sent, ino)
+	f.sentMu.Unlock()
+}
+
+// sync is what a sync of a file and its closing do: the writes get the
+// times that the kernel sent for them, and are committed.
+func (f *FS) sync(ctx context.Context, ino uint64) error {
+	f.sentMu.Lock()
+	t, ok := f.sent[ino]
+	delete(f.sent, ino)
+	f.sentMu.Unlock()
+	if ok {
+		f.vfs.SetWriteTime(ino, t.mtime, t.ctime)
+	}
+	return f.vfs.Commit(ctx, ino)
 }
 
 // openDir is a directory that programs have open, and what it was when
@@ -418,10 +473,23 @@ func (f *FS) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.AttrO
 		t = storable(t)
 		sa.Mtime = &t
 	}
+	if in.Valid&fuse.FATTR_CTIME != 0 {
+		// The kernel keeps the change time of a file whose writes it
+		// gathers, and goes on showing its own. What it sends is
+		// stored, so that the next mount shows the same.
+		t := storable(time.Unix(int64(in.Ctime), int64(in.Ctimensec)))
+		sa.Ctime = &t
+	}
 	return f.do(cancel, func(ctx context.Context) error {
 		var a vfs.Attr
 		var err error
-		if sa.Mtime != nil && timeOfWrites(in.Valid) && f.vfs.SetWriteTime(in.NodeId, *sa.Mtime) {
+		ofWrites := sa.Mtime != nil && timeOfWrites(in.Valid)
+		if ofWrites {
+			f.keepTimes(in.NodeId, sentTimes{*sa.Mtime, sa.Ctime})
+		} else {
+			f.forgetTimes(in.NodeId)
+		}
+		if ofWrites && f.vfs.SetWriteTime(in.NodeId, *sa.Mtime, sa.Ctime) {
 			// The kernel keeps the time of the writes it has
 			// gathered and sends it before it asks for a sync, and
 			// when it writes them out. It goes to S3 with those
@@ -696,6 +764,9 @@ func (f *FS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (n uin
 		(*hook)(true)
 	}
 	st = f.do(cancel, func(ctx context.Context) error {
+		if in.WriteFlags&fuse.WRITE_CACHE == 0 {
+			f.forgetTimes(in.NodeId)
+		}
 		if err := f.vfs.Write(ctx, vfs.Cred{}, in.NodeId, in.Offset, data, false); err != nil {
 			return err
 		}
@@ -733,11 +804,11 @@ func (f *FS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (n uin
 
 // Flush is a close: what was written is committed, as a client of NFS does.
 func (f *FS) Flush(cancel <-chan struct{}, in *fuse.FlushIn) fuse.Status {
-	return f.do(cancel, func(ctx context.Context) error { return f.vfs.Commit(ctx, in.NodeId) })
+	return f.do(cancel, func(ctx context.Context) error { return f.sync(ctx, in.NodeId) })
 }
 
 func (f *FS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) fuse.Status {
-	return f.do(cancel, func(ctx context.Context) error { return f.vfs.Commit(ctx, in.NodeId) })
+	return f.do(cancel, func(ctx context.Context) error { return f.sync(ctx, in.NodeId) })
 }
 
 // FsyncDir has nothing to do: a change of a directory is committed when it
