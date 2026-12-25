@@ -26,7 +26,7 @@ The command is the root package, which opens S3 and the store on SQLite and hand
 | `rpc` | ONC RPC server over TCP with AUTH_SYS |
 | `nfs4` | NFSv4.1 and NFSv4.2 server: COMPOUND, sessions with a reply cache, attributes, named attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
 | `fusefs` | FUSE front end on the same file system layer: a mount on the host of the process, with the kernel checking permissions and keeping locks |
-| `server` | A server on stores that the caller opens: metrics, the admin endpoint, the file system, NFS or FUSE, the stop |
+| `server` | A server on stores that the caller opens: metrics, the admin endpoint, the file system, the front end (NFS, FUSE, or one that the caller brings), the stop |
 
 What the system is and how its parts fit is in [docs/design.md](docs/design.md); why each thing was decided, and what was measured, in the ADRs of [docs/ADR/](docs/ADR/).
 
@@ -163,7 +163,7 @@ The metrics, all prefixed `nfs4s3.`:
 | --- | --- |
 | `nfs.operations{op,status}`, `nfs.operation.duration{op}` | NFSv4 operations. `status` is the number of the NFS status: `0` is success, `10008` (`NFS4ERR_DELAY`) is what clients get while S3 fails or the write buffer is full. The duration of `WRITE` also has `stable`: `unstable` writes only fill the buffer, `file_sync` and `data_sync` ones wait for S3 |
 | `lock.wait.duration{lock}` | Time operations waited for a lock inside the server: `inode_read`, `inode_write` (a flush holds it while it waits for S3) and `file_flush` |
-| `nfs.clients`, `nfs.sessions`, `nfs.opens`, `nfs.locks`, `nfs.grace` | State held for clients, and whether the grace period after a start is on |
+| `nfs.clients`, `nfs.sessions`, `nfs.opens`, `nfs.locks`, `nfs.grace` | State held for clients, and whether the grace period after a start is on. Not with a FUSE mount |
 | `s3.requests{op,result}`, `s3.request.duration{op,size}` | Requests to S3 as the server makes them: a multipart upload is one `put`, and the retries of the SDK are not counted. `size` is the bound the uploaded or downloaded bytes are under: `64KiB`, `1MiB`, `16MiB` or `more` |
 | `s3.attempts{operation,status,retry}`, `s3.attempt.duration{operation}` | The HTTP requests behind them, which is what S3 bills: every attempt, by operation of the S3 API (`PutObject`, `UploadPart`, ...) and HTTP status (`error` without a response). `retry="true"` are the attempts after the first of a call; a status of `503` or `429` is throttling |
 | `meta.commits`, `meta.batches`, `meta.commit.duration`, `meta.sync_retries` | Uploads of metadata. Batches per commit is how many changes share one upload |
@@ -286,6 +286,16 @@ err := server.Serve(ctx, opts, func(ctx context.Context, env *server.Env) (*serv
 - The standby, `--takeover` and the look for a server that has not stopped, and `fsck` on a snapshot are parts of the store on SQLite. Such a command does not have them.
 
 [examples/pebble-localdir](examples/pebble-localdir) is such a command: a file system on the local disk, with the metadata in Pebble and the data in files of a directory. It is a module of its own.
+
+### Other front ends
+
+Such a command can also serve the file system by another protocol than NFS and FUSE ([ADR 0049](docs/ADR/0049-front-end-interface.md)): it sets `Frontend` in the options to something with one method, which is given the file system (`*vfs.FS`) and serves it until the context ends.
+
+```go
+opts.Frontend = myFrontend{} // Serve(ctx context.Context, fs *vfs.FS, env *server.Env) error
+```
+
+The server then neither listens for NFS nor mounts. The front end calls the file system from the process of the server, keeps what its protocol has beyond those calls (open files, locks, paths), and calls `env.Fenced` when a call fails with `metastore.ErrFenced`.
 
 ## Development
 

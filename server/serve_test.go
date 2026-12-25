@@ -236,3 +236,180 @@ func TestServeOptionsEmbedded(t *testing.T) {
 		t.Error("--standby, which is of the store on SQLite, is a flag of the options")
 	}
 }
+
+// ownFrontend is a front end as a command outside this module brings it. It
+// does what serve says once the server has the file system, and tells when
+// that returned.
+type ownFrontend struct {
+	serve  func(ctx context.Context, fs *vfs.FS, env *server.Env) error
+	served chan struct{}
+}
+
+func (f *ownFrontend) Serve(ctx context.Context, fs *vfs.FS, env *server.Env) error {
+	defer close(f.served)
+	return f.serve(ctx, fs, env)
+}
+
+// serveWith runs a server on stores in memory with a front end of its own,
+// and returns the stores, what reads the names of the metrics, and what
+// waits for the server to end.
+func serveWith(t *testing.T, ctx context.Context, serve func(context.Context, *vfs.FS, *server.Env) error) (*memstore.Disk, objstore.Store, *ownFrontend, func() map[string]bool, func() error) {
+	t.Helper()
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	disk, objects := memstore.NewDisk(), objstore.NewMemory()
+	formatting := memstore.Open(disk)
+	if err := vfs.Mkfs(ctx, formatting, vfs.MkfsOptions{Mode: 0o1777}); err != nil {
+		t.Fatal(err)
+	}
+	if err := formatting.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+	front := &ownFrontend{serve: serve, served: make(chan struct{})}
+	reader := sdkmetric.NewManualReader()
+	opts := server.Options{
+		FSID:   "own",
+		Logger: slog.New(slog.DiscardHandler),
+		// An address that cannot be listened on, and no directory to
+		// mount at: neither NFS nor FUSE may be started.
+		Listen:        "256.0.0.1:0",
+		FlushInterval: time.Second,
+		Frontend:      front,
+		OnListen:      func(net.Addr) { t.Error("the server listens for NFS beside the front end") },
+		MetricReader:  reader,
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- server.Serve(ctx, opts, func(context.Context, *server.Env) (*server.Stores, error) {
+			return &server.Stores{Meta: memstore.Open(disk), Objects: objects}, nil
+		})
+	}()
+	names := func() map[string]bool {
+		t.Helper()
+		var rm metricdata.ResourceMetrics
+		if err := reader.Collect(t.Context(), &rm); err != nil {
+			t.Fatal(err)
+		}
+		names := map[string]bool{}
+		for _, sm := range rm.ScopeMetrics {
+			for _, m := range sm.Metrics {
+				names[m.Name] = true
+			}
+		}
+		return names
+	}
+	wait := func() error {
+		t.Helper()
+		select {
+		case err := <-done:
+			return err
+		case <-time.After(time.Minute):
+			t.Fatal("Serve did not return")
+			return nil
+		}
+	}
+	return disk, objects, front, names, wait
+}
+
+// TestFrontend: a front end of its own gets the file system, and the server
+// is neither NFS nor a mount. What it wrote and committed is in the stores
+// when the server has stopped.
+func TestFrontend(t *testing.T) {
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	cred := vfs.Cred{UID: 1000, GID: 1000}
+	wrote := make(chan error, 1)
+	disk, objects, front, names, wait := serveWith(t, ctx, func(ctx context.Context, fs *vfs.FS, env *server.Env) error {
+		if env.Logger == nil || env.Fenced == nil || env.Meter == nil {
+			t.Errorf("the environment of the front end lacks something: %+v", env)
+		}
+		wrote <- func() error {
+			attr, _, _, err := fs.Create(ctx, cred, vfs.RootIno, "file", 0o644, false)
+			if err != nil {
+				return err
+			}
+			if err := fs.Write(ctx, cred, attr.Ino, 0, []byte("through a front end"), false); err != nil {
+				return err
+			}
+			return fs.Commit(ctx, attr.Ino)
+		}()
+		<-ctx.Done()
+		return nil
+	})
+	select {
+	case err := <-wrote:
+		if err != nil {
+			t.Fatalf("writing through the file system: %v", err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("the front end was not called")
+	}
+	got := names()
+	if !got["nfs4s3.write_buffer.size"] {
+		t.Error("no metrics of the file system")
+	}
+	for name := range got {
+		if strings.HasPrefix(name, "nfs4s3.nfs.") {
+			t.Errorf("metric %s of a server without NFS", name)
+		}
+	}
+	stop()
+	if err := wait(); err != nil {
+		t.Errorf("Serve ended with %v", err)
+	}
+	select {
+	case <-front.served:
+	default:
+		t.Error("Serve returned before the front end")
+	}
+
+	// The server is gone; the file is there.
+	meta := memstore.Open(disk)
+	defer meta.Close(t.Context())
+	fs, err := vfs.Open(t.Context(), meta, objects, vfs.Options{FSID: "own", FlushInterval: -1, GCInterval: -1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close(t.Context())
+	attr, err := fs.Lookup(t.Context(), cred, vfs.RootIno, "file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, _, err := fs.Read(t.Context(), cred, attr.Ino, 0, 100); err != nil || string(data) != "through a front end" {
+		t.Errorf("read %q, %v", data, err)
+	}
+}
+
+// TestFrontendEnds: a server stops when its front end returns, with the
+// error of the front end if it has one; and a front end that says that the
+// file system was taken over ends the server as fenced.
+func TestFrontendEnds(t *testing.T) {
+	failed := errors.New("the front end failed")
+	for name, tc := range map[string]struct {
+		serve func(context.Context, *vfs.FS, *server.Env) error
+		check func(error) bool
+	}{
+		"nobody left to serve": {
+			serve: func(context.Context, *vfs.FS, *server.Env) error { return nil },
+			check: func(err error) bool { return err == nil },
+		},
+		"an error": {
+			serve: func(context.Context, *vfs.FS, *server.Env) error { return failed },
+			check: func(err error) bool { return errors.Is(err, failed) },
+		},
+		"fenced": {
+			serve: func(ctx context.Context, _ *vfs.FS, env *server.Env) error {
+				env.Fenced()
+				<-ctx.Done()
+				return nil
+			},
+			check: func(err error) bool { return errors.Is(err, metastore.ErrFenced) },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, _, _, _, wait := serveWith(t, t.Context(), tc.serve)
+			if err := wait(); !tc.check(err) {
+				t.Errorf("Serve ended with %v", err)
+			}
+		})
+	}
+}

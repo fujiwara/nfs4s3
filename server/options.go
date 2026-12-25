@@ -57,6 +57,10 @@ type Options struct {
 	InlineThreshold Size          `help:"Data up to this size is stored with the metadata instead of in a segment: at the head of a file, and anywhere when the writer waits for S3 (not with --async all)." default:"4KiB" env:"NFS4S3_INLINE_THRESHOLD"`
 	InlineLimit     Size          `help:"How much data of one file may gather with the metadata before it is moved to a segment. 0 never moves it." default:"1MiB" env:"NFS4S3_INLINE_LIMIT"`
 
+	// Frontend, if set, serves the file system instead of NFS and the
+	// FUSE mount; the flags of those then say nothing.
+	Frontend Frontend `kong:"-"`
+
 	// OnListen, if set, is called with the address the server listens on.
 	// OnAdminListen is the same for the admin endpoint.
 	OnListen      func(net.Addr) `kong:"-"`

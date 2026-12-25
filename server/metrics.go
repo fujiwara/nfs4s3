@@ -223,13 +223,12 @@ func (m *metrics) observeCommit(batches int, d time.Duration) {
 
 // watch adds the metrics that are read from the parts of the server
 // whenever metrics are collected. The cache may be nil.
-func (m *metrics) watch(fs *vfs.FS, srv *nfs4.Server, metaStats func() MetaStats, cache *blockcache.Cache) error {
+func (m *metrics) watch(fs *vfs.FS, metaStats func() MetaStats, cache *blockcache.Cache) error {
 	var errs []error
 	var instruments []metric.Observable
 	// What a collection reads: the state of each part, once.
 	type state struct {
 		fs    vfs.Stats
-		nfs   nfs4.Stats
 		meta  MetaStats
 		cache blockcache.Stats
 	}
@@ -247,19 +246,6 @@ func (m *metrics) watch(fs *vfs.FS, srv *nfs4.Server, metaStats func() MetaStats
 		instruments = append(instruments, c)
 		observers = append(observers, func(o metric.Observer, s *state) { o.ObserveInt64(c, int64(value(s))) })
 	}
-	boolValue := func(b bool) int64 {
-		if b {
-			return 1
-		}
-		return 0
-	}
-
-	gauge("nfs4s3.nfs.clients", "Clients with a confirmed client ID.", "{client}", func(s *state) int64 { return int64(s.nfs.Clients) })
-	gauge("nfs4s3.nfs.sessions", "Sessions.", "{session}", func(s *state) int64 { return int64(s.nfs.Sessions) })
-	gauge("nfs4s3.nfs.opens", "Open states.", "{open}", func(s *state) int64 { return int64(s.nfs.Opens) })
-	gauge("nfs4s3.nfs.locks", "Lock states: lock owners with byte-range locks on a file.", "{lock}", func(s *state) int64 { return int64(s.nfs.Locks) })
-	gauge("nfs4s3.nfs.grace", "1 while the server is in its grace period.", "1", func(s *state) int64 { return boolValue(s.nfs.Grace) })
-
 	gauge("nfs4s3.write_buffer.size", "Written data that is not persisted yet.", "By", func(s *state) int64 { return int64(s.fs.BufferedBytes) })
 	gauge("nfs4s3.write_buffer.limit", "The most written data that may wait to be persisted.", "By", func(s *state) int64 { return int64(s.fs.BufferLimit) })
 	counter("nfs4s3.write.refused", "Writes that clients were told to repeat because the write buffer was full.", "{write}", func(s *state) uint64 { return s.fs.RefusedWrites })
@@ -339,7 +325,7 @@ func (m *metrics) watch(fs *vfs.FS, srv *nfs4.Server, metaStats func() MetaStats
 		return err
 	}
 	_, err = m.meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
-		s := state{fs: fs.Stats(), nfs: srv.Stats()}
+		s := state{fs: fs.Stats()}
 		if metaStats != nil {
 			s.meta = metaStats()
 		}
@@ -348,6 +334,41 @@ func (m *metrics) watch(fs *vfs.FS, srv *nfs4.Server, metaStats func() MetaStats
 		}
 		for _, observe := range observers {
 			observe(o, &s)
+		}
+		return nil
+	}, instruments...)
+	return err
+}
+
+// watchNFS registers the metrics that are read from the state of the NFS
+// server. A server with another front end has none of them.
+func (m *metrics) watchNFS(srv *nfs4.Server) error {
+	var errs []error
+	var instruments []metric.Observable
+	var observers []func(metric.Observer, nfs4.Stats)
+	gauge := func(name, desc, unit string, value func(nfs4.Stats) int64) {
+		g, err := m.meter.Int64ObservableGauge(name, metric.WithDescription(desc), metric.WithUnit(unit))
+		errs = append(errs, err)
+		instruments = append(instruments, g)
+		observers = append(observers, func(o metric.Observer, s nfs4.Stats) { o.ObserveInt64(g, value(s)) })
+	}
+	gauge("nfs4s3.nfs.clients", "Clients with a confirmed client ID.", "{client}", func(s nfs4.Stats) int64 { return int64(s.Clients) })
+	gauge("nfs4s3.nfs.sessions", "Sessions.", "{session}", func(s nfs4.Stats) int64 { return int64(s.Sessions) })
+	gauge("nfs4s3.nfs.opens", "Open states.", "{open}", func(s nfs4.Stats) int64 { return int64(s.Opens) })
+	gauge("nfs4s3.nfs.locks", "Lock states: lock owners with byte-range locks on a file.", "{lock}", func(s nfs4.Stats) int64 { return int64(s.Locks) })
+	gauge("nfs4s3.nfs.grace", "1 while the server is in its grace period.", "1", func(s nfs4.Stats) int64 {
+		if s.Grace {
+			return 1
+		}
+		return 0
+	})
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	_, err := m.meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		s := srv.Stats()
+		for _, observe := range observers {
+			observe(o, s)
 		}
 		return nil
 	}, instruments...)

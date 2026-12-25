@@ -18,9 +18,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 
 	"github.com/fujiwara/nfs4s3/blockcache"
-	"github.com/fujiwara/nfs4s3/fusefs"
 	"github.com/fujiwara/nfs4s3/metastore"
-	"github.com/fujiwara/nfs4s3/nfs4"
 	"github.com/fujiwara/nfs4s3/objstore"
 	"github.com/fujiwara/nfs4s3/vfs"
 )
@@ -50,7 +48,8 @@ type MetaStats struct {
 	PendingSince time.Time
 }
 
-// Env is what Serve gives to the function that opens the stores.
+// Env is what Serve gives to what its caller brings: the function that opens
+// the stores, and the front end.
 type Env struct {
 	// Logger is the logger of the server.
 	Logger *slog.Logger
@@ -73,6 +72,8 @@ type Env struct {
 	Meter metric.Meter
 
 	waiting func(status func() string, promote func()) error
+	// metrics is nil when no metrics are exported.
+	metrics *metrics
 }
 
 // Waiting says that the server waits before it opens the stores, as a
@@ -91,8 +92,8 @@ func (e *Env) Waiting(status func() string, promote func()) error {
 // without an error.
 var ErrStopped = errors.New("stopped while waiting")
 
-// Serve serves a file system over NFS, or mounts it through FUSE, until the
-// context ends. It calls open for the stores, after it has set up the
+// Serve serves a file system through a front end, which is NFS, a FUSE mount
+// or the one of the options, until the context ends or the front end returns. It calls open for the stores, after it has set up the
 // metrics, and closes the metadata store when it returns.
 //
 // What the stores must do is in the packages objstore and metastore.
@@ -151,7 +152,7 @@ func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (
 			return err
 		}
 		logger.Info("exporting metrics")
-		env.Meter = m.meter
+		env.Meter, env.metrics = m.meter, m
 		env.ObserveRequest, env.ObserveAttempt, env.ObserveCommit = m.observeS3, m.observeAttempt, m.observeCommit
 	}
 	// The admin endpoint of a standby is there before the file system.
@@ -278,18 +279,8 @@ func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (
 		}
 	}()
 
-	cfg := nfs4.Config{
-		LeaseTime:    opts.LeaseTime,
-		DrainTimeout: opts.ShutdownTimeout,
-		Logger:       logger,
-		OnFenced:     func(error) { fenced() },
-	}
 	if m != nil {
-		cfg.Observe = m.observeNFS
-	}
-	srv := nfs4.NewServer(fs, cfg)
-	if m != nil {
-		if err := m.watch(fs, srv, stores.MetaStats, cache); err != nil {
+		if err := m.watch(fs, stores.MetaStats, cache); err != nil {
 			return err
 		}
 	}
@@ -311,49 +302,21 @@ func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (
 			func(ctx context.Context) (vfs.GCStats, error) { return fs.GC(ctx, gcOpts) },
 		)
 	}
-	// Where the file system is, for the log.
-	where := []any{"fs-id", opts.FSID}
-	if opts.Bucket != "" {
-		where = []any{"bucket", opts.Bucket, "fs-id", opts.FSID}
-	}
-	if opts.FuseMount != "" {
-		mounted, err := fusefs.New(fs, opts.FuseMount, fusefs.Options{
-			Timeout:  time.Second,
-			Source:   opts.FSID,
-			Logger:   logger,
-			OnFenced: fenced,
-		})
-		if err != nil {
-			return fmt.Errorf("fuse: %w", err)
+	front := opts.Frontend
+	if front == nil {
+		// Where the file system is, for the log.
+		where := []any{"fs-id", opts.FSID}
+		if opts.Bucket != "" {
+			where = []any{"bucket", opts.Bucket, "fs-id", opts.FSID}
 		}
-		logger.Info("mounted", append([]any{"dir", opts.FuseMount}, where...)...)
-		if opts.OnMount != nil {
-			opts.OnMount(opts.FuseMount)
+		if opts.FuseMount != "" {
+			front = fuseFrontend{opts: opts, where: where}
+		} else {
+			front = nfsFrontend{opts: opts, where: where}
 		}
-		select {
-		case <-ctx.Done():
-		case <-mounted.Done():
-			logger.Info("unmounted", "dir", opts.FuseMount)
-		}
-		if err := mounted.Close(opts.ShutdownTimeout); err != nil {
-			logger.Warn("unmounting failed", "error", err)
-		}
-		if cause := context.Cause(ctx); errors.Is(cause, metastore.ErrFenced) {
-			return fmt.Errorf("another server has taken over the file system: %w", cause)
-		}
-		logger.Info("shutting down")
-		return nil
-	}
-	l, err := net.Listen("tcp", opts.Listen)
-	if err != nil {
-		return err
-	}
-	logger.Info("serving", append([]any{"listen", l.Addr().String()}, where...)...)
-	if opts.OnListen != nil {
-		opts.OnListen(l.Addr())
 	}
 	// Being asked to stop while still starting is not a failure.
-	if err := srv.Serve(ctx, l); err != nil && !(errors.Is(err, context.Canceled) && ctx.Err() != nil) {
+	if err := front.Serve(ctx, fs, env); err != nil && !(errors.Is(err, context.Canceled) && ctx.Err() != nil) {
 		return err
 	}
 	if cause := context.Cause(ctx); errors.Is(cause, metastore.ErrFenced) {

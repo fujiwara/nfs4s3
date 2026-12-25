@@ -26,7 +26,7 @@ nfs4s3 is an NFSv4.1 and NFSv4.2 server, written in Go, that runs as a single pr
 ### Not in scope
 
 - More than one serving node. A standby prepares to take over and serves nothing.
-- NFS and a FUSE mount from one process.
+- NFS and a FUSE mount from one process, or any two front ends.
 - NFSv3, NFSv4.0, NFSv4.2.
 - Delegations, pNFS.
 - Kerberos, RPC over TLS.
@@ -85,6 +85,14 @@ What the layers need from a metadata store:
 And from an object store: a write that only succeeds when the object does not exist, reads of a range, a listing by prefix in key order with the time of the last change, a copy inside the store, and an object that can be read once its write has returned. Each interface has a conformance suite.
 
 What belongs to the store on SQLite and not to the layers: the [standby](#standby), the [look for a server that has not stopped](#a-server-that-has-not-stopped-is-left-alone), the snapshot that the consistency check of the command reads, the chain of generations, and the counts of commits for the metrics and the health check. A command on another store has them only if it brings them.
+
+### Other front ends
+
+The server has one front end, which is given the file system and serves it until the server stops ([ADR 0049](ADR/0049-front-end-interface.md)). NFS and the [FUSE mount](#fuse) are the two that the command has; a command of its own can bring another, and keeps the rest of the server: the stores, the metrics, the admin endpoint, the start and the stop.
+
+A front end runs in the process of the server, because the file system keeps its locks there. What a protocol has that the file system does not, the front end keeps: open files, locks, the meaning of a path. A front end that ends, as a mount that was unmounted does, ends the server.
+
+There is one front end per server. Two would have to agree about locks and open files, and nothing is there that they could ask.
 
 ## What is stored in S3
 
