@@ -172,7 +172,8 @@ func New(fs *vfs.FS, dir string, opts Options) (*Mount, error) {
 		Debug:             opts.Debug,
 	})
 	if err != nil {
-		return nil, err
+		// The library passes on what fusermount3 ended with, and no more.
+		return nil, fmt.Errorf("mounting at %s through FUSE: %s (it takes fusermount3, the device /dev/fuse and the right to mount there)", dir, strings.TrimSpace(err.Error()))
 	}
 	f.server = server
 	m := &Mount{dir: dir, fs: f, server: server, done: make(chan struct{})}

@@ -1197,6 +1197,26 @@ func TestNTACL(t *testing.T) {
 	wantErrno(t, err, syscall.ENODATA)
 }
 
+// TestMountFails: a mount that cannot be made is an error that says where
+// and how, and not a server that waits.
+func TestMountFails(t *testing.T) {
+	e := mount(t)
+	missing := filepath.Join(t.TempDir(), "missing")
+	m, err := New(e.fs, missing, Options{})
+	if err == nil {
+		_ = m.Close(0)
+		t.Fatal("mounted at a directory that does not exist")
+	}
+	for _, want := range []string{missing, "FUSE", "fusermount3"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("the error %q does not say %q", err, want)
+		}
+	}
+	if strings.Contains(err.Error(), "\n") {
+		t.Errorf("the error %q has more than one line", err)
+	}
+}
+
 // TestSyncAfterRemove syncs the file system after files and their directory
 // were removed.
 func TestSyncAfterRemove(t *testing.T) {
