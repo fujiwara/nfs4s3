@@ -43,6 +43,13 @@ jobs:
         run: |
           go test -count=1 -race ./...
 
+      - name: Test the example on other stores
+        # A module of its own, which the tests above do not reach.
+        working-directory: examples/pebble-localdir
+        run: |
+          go vet ./...
+          go test -count=1 -race ./...
+
   tla:
     name: TLA+
     runs-on: ubuntu-latest

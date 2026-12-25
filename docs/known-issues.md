@@ -117,6 +117,6 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 ## Packages
 
 - **What the packages export changes without notice** while the version is 0 ([ADR 0048](ADR/0048-packages-for-other-stores.md)). The names were not chosen to be seen from outside.
-- **No store other than the ones of this repository has been below the file system.** The conformance suites and the tests on the stores in memory are all that says another one would do.
+- **Other stores than S3 and SQLite have only been below the file system in tests and by hand**: the stores in memory, and those of the example (`examples/pebble-localdir`: Pebble and a directory), on which a FUSE mount was written and checked once. None of the suites with a client has run on them.
 - **A metadata store whose reads cross a network has not been measured.** The file system reads key by key and has no cache of metadata.
 - **A server on another store has no standby, no look for a server that has not stopped and no check on a snapshot** unless its command brings them; they are parts of the store on SQLite.

@@ -285,6 +285,8 @@ err := server.Serve(ctx, opts, func(ctx context.Context, env *server.Env) (*serv
 - The file system is created with `vfs.Mkfs`, checked with `vfs.Check` and collected with `(*vfs.FS).GC`.
 - The standby, `--takeover` and the look for a server that has not stopped, and `fsck` on a snapshot are parts of the store on SQLite. Such a command does not have them.
 
+[examples/pebble-localdir](examples/pebble-localdir) is such a command: a file system on the local disk, with the metadata in Pebble and the data in files of a directory. It is a module of its own.
+
 ## Development
 
 ```console
