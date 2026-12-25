@@ -1,5 +1,3 @@
-//go:build !windows
-
 package nfs4s3
 
 import (
