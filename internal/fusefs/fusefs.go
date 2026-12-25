@@ -696,7 +696,7 @@ func (f *FS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (n uin
 				return err
 			}
 		}
-		if in.WriteFlags&fuse.WRITE_CACHE == 0 {
+		if in.WriteFlags&fuse.WRITE_CACHE == 0 && in.Flags&syscall.O_DIRECT != 0 {
 			// A write that went past the page cache. The kernel
 			// drops the pages it has of that range when such a
 			// write returns to the program, and not when one
@@ -705,6 +705,12 @@ func (f *FS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (n uin
 			// stay, with what was there before. So they are
 			// dropped here, before the answer: what is read
 			// from now on is what was written.
+			//
+			// Only for a file that was opened for direct I/O. The
+			// kernel also sends a write without the flag for a
+			// file with a set-ID bit, from the pages of its
+			// cache, which it keeps locked until the answer:
+			// dropping them here would wait for the answer.
 			if st := f.server.InodeNotify(in.NodeId, int64(in.Offset), int64(len(data))); st != fuse.OK && st != fuse.ENOENT {
 				return syscall.Errno(st)
 			}

@@ -4,6 +4,7 @@ package fusefs
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -178,5 +179,55 @@ func TestDirectWriteDropsCachedPages(t *testing.T) {
 	must(t, err)
 	if !bytes.Equal(got, written) {
 		t.Error("a read after the write completed gives what was there before it")
+	}
+}
+
+// TestWriteToSetIDFile checks that a write to a file with a set-ID bit is
+// answered. The kernel does not gather such a write: it sends it at once
+// from the pages of its cache, without the mark of a write from the cache,
+// and a page that the write fills in part stays locked until the answer. A
+// server that takes the write for direct I/O and tells the kernel to drop
+// that page waits for the lock, and the kernel for the answer.
+func TestWriteToSetIDFile(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("the kernel gathers the writes of root to such a file like any other")
+	}
+	e := mount(t)
+	// A server that waits like that cannot be killed, and neither can
+	// this process, which it is a part of. Aborting the connection ends
+	// the wait.
+	var st unix.Stat_t
+	must(t, unix.Stat(e.dir, &st))
+	abort := fmt.Sprintf("/sys/fs/fuse/connections/%d/abort", unix.Minor(st.Dev))
+	if err := unix.Access(abort, unix.W_OK); err != nil {
+		t.Skipf("the connection cannot be aborted if the write hangs: %v", err)
+	}
+	// A part of a page that the kernel does not have.
+	must(t, os.WriteFile(e.path("f"), nil, 0o644))
+	must(t, unix.Chmod(e.path("f"), 0o4755))
+	f, err := os.OpenFile(e.path("f"), os.O_WRONLY, 0)
+	must(t, err)
+	defer f.Close()
+	written := pattern(100, 2)
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.WriteAt(written, 0)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		must(t, err)
+	case <-time.After(30 * time.Second):
+		_ = os.WriteFile(abort, []byte("1"), 0)
+		t.Fatalf("the write was not answered; the connection was aborted, and the write ended with %v", <-done)
+	}
+	got, err := os.ReadFile(e.path("f"))
+	must(t, err)
+	if !bytes.Equal(got, written) {
+		t.Error("the file does not have what was written")
+	}
+	must(t, unix.Stat(e.path("f"), &st))
+	if st.Mode&unix.S_ISUID != 0 {
+		t.Errorf("the mode is %o after the write: the set-user-ID bit is still there", st.Mode&0o7777)
 	}
 }
