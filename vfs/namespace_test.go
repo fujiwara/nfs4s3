@@ -1125,3 +1125,61 @@ func TestCreateExclusive(t *testing.T) {
 	wantErr(t, err, ErrAccess)
 	env.checkStore(true)
 }
+
+// TestRenameNoReplace: a rename that must not replace moves an entry to a
+// free name, and changes nothing when the name is taken.
+func TestRenameNoReplace(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	fs := env.fs
+	noReplace := func(srcName, dstName string) error {
+		_, _, err := fs.RenameNoReplace(ctx, alice, RootIno, srcName, RootIno, dstName)
+		return err
+	}
+	f := env.create(alice, RootIno, "f", 0o644)
+	other := env.create(alice, RootIno, "other", 0o644)
+	dir := env.mkdir(alice, RootIno, "dir", 0o755)
+	empty := env.mkdir(alice, RootIno, "empty", 0o755)
+
+	// A free name.
+	if err := noReplace("f", "g"); err != nil {
+		t.Fatal(err)
+	}
+	if got := env.lookup(alice, RootIno, "g"); got.Ino != f.Ino {
+		t.Errorf("the moved file is inode %d, want %d", got.Ino, f.Ino)
+	}
+	_, err := fs.Lookup(ctx, alice, RootIno, "f")
+	wantErr(t, err, ErrNotExist)
+
+	// A name that is taken, by whatever: a plain rename would replace the
+	// file and the empty directory.
+	before := env.names(RootIno)
+	wantErr(t, noReplace("g", "other"), ErrExist)
+	wantErr(t, noReplace("dir", "empty"), ErrExist)
+	wantErr(t, noReplace("g", "dir"), ErrExist)
+	// Both names are links to one file: a plain rename does nothing and
+	// succeeds.
+	if err := tLink(fs, ctx, alice, f.Ino, RootIno, "link"); err != nil {
+		t.Fatal(err)
+	}
+	wantErr(t, noReplace("g", "link"), ErrExist)
+	wantErr(t, noReplace("g", "g"), ErrExist)
+	if got := env.names(RootIno); len(got) != len(before)+1 {
+		t.Errorf("the directory holds %v after renames that were refused, and held %v with one link less", got, before)
+	}
+	for name, ino := range map[string]uint64{"g": f.Ino, "link": f.Ino, "other": other.Ino, "dir": dir.Ino, "empty": empty.Ino} {
+		if got := env.lookup(alice, RootIno, name); got.Ino != ino {
+			t.Errorf("%q is inode %d after renames that were refused, want %d", name, got.Ino, ino)
+		}
+	}
+	// What is missing is said before what exists.
+	wantErr(t, noReplace("missing", "other"), ErrNotExist)
+	// Into another directory, and a directory.
+	if _, _, err := fs.RenameNoReplace(ctx, alice, RootIno, "empty", dir.Ino, "moved"); err != nil {
+		t.Fatal(err)
+	}
+	if got := env.lookup(alice, dir.Ino, "moved"); got.Ino != empty.Ino {
+		t.Errorf("the moved directory is inode %d, want %d", got.Ino, empty.Ino)
+	}
+	env.checkInvariants()
+}

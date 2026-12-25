@@ -27,6 +27,7 @@ import (
 	"github.com/fujiwara/nfs4s3/metastore/sqlitestore"
 	"github.com/fujiwara/nfs4s3/objstore"
 	"github.com/fujiwara/nfs4s3/vfs"
+	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
 // A mounted file system of a test, and the stores below it.
@@ -914,6 +915,52 @@ func TestTimesOutOfRange(t *testing.T) {
 	must(t, err)
 	if got := a.Mtime.UTC().Year(); got != 2262 {
 		t.Errorf("the year 3000 was stored as %v", a.Mtime.UTC())
+	}
+}
+
+// TestRenameNoReplace: renameat2 with RENAME_NOREPLACE moves to a free name
+// and fails when the name is taken; the other flags are refused.
+func TestRenameNoReplace(t *testing.T) {
+	e := mount(t)
+	rename := func(from, to string, flags uint) error {
+		return unix.Renameat2(unix.AT_FDCWD, e.path(from), unix.AT_FDCWD, e.path(to), flags)
+	}
+	must(t, os.WriteFile(e.path("a"), []byte("a"), 0o644))
+	must(t, os.WriteFile(e.path("b"), []byte("b"), 0o644))
+	must(t, rename("a", "c", unix.RENAME_NOREPLACE))
+	if got, err := os.ReadFile(e.path("c")); err != nil || string(got) != "a" {
+		t.Errorf("the moved file holds %q, %v", got, err)
+	}
+	if err := rename("c", "b", unix.RENAME_NOREPLACE); !errors.Is(err, syscall.EEXIST) {
+		t.Errorf("a rename that must not replace, to a name that is taken: %v, want EEXIST", err)
+	}
+	if got, err := os.ReadFile(e.path("b")); err != nil || string(got) != "b" {
+		t.Errorf("the file that was not to be replaced holds %q, %v", got, err)
+	}
+	// A name that appeared behind the back of the kernel, which was just
+	// told that it is free: whoever is asked says that it is taken.
+	if _, err := os.Stat(e.path("unseen")); !errors.Is(err, syscall.ENOENT) {
+		t.Fatalf("stat of a name that is free: %v", err)
+	}
+	_, _, _, err := e.fs.Create(context.Background(), vfs.Cred{}, vfs.RootIno, "unseen", 0o644, false)
+	must(t, err)
+	if err := rename("c", "unseen", unix.RENAME_NOREPLACE); !errors.Is(err, syscall.EEXIST) {
+		t.Errorf("a rename that must not replace, to a name that the kernel has not seen: %v, want EEXIST", err)
+	}
+	if err := rename("c", "b", unix.RENAME_EXCHANGE); !errors.Is(err, syscall.EINVAL) {
+		t.Errorf("a rename that exchanges: %v, want EINVAL", err)
+	}
+
+	// The kernel looks first and does not send a request for a name that
+	// it finds taken, so the above does not show who refuses. A request
+	// as the kernel sends it when the name appears after it has looked:
+	in := &fuse.RenameIn{Flags: unix.RENAME_NOREPLACE, Newdir: vfs.RootIno}
+	in.NodeId = vfs.RootIno
+	if st := e.m.fs.Rename(nil, in, "c", "b"); st != fuse.Status(syscall.EEXIST) {
+		t.Errorf("a request to rename without replacing, to a name that is taken: %v, want EEXIST", st)
+	}
+	if got, err := os.ReadFile(e.path("b")); err != nil || string(got) != "b" {
+		t.Errorf("the file that was not to be replaced holds %q, %v", got, err)
 	}
 }
 

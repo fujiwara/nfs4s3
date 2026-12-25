@@ -592,6 +592,18 @@ func (fs *FS) flushBeforeReplacing(ctx context.Context, from, to entryRef) error
 // Rename moves an entry, replacing an existing entry of a compatible type at
 // the destination.
 func (fs *FS) Rename(ctx context.Context, cred Cred, srcDir uint64, srcName string, dstDir uint64, dstName string) (src, dst ChangeInfo, err error) {
+	return fs.rename(ctx, cred, srcDir, srcName, dstDir, dstName, false)
+}
+
+// RenameNoReplace moves an entry to a name that is free: when the
+// destination exists it is ErrExist, also when both names are links to the
+// same file. The look and the move are one step: no entry that appears
+// meanwhile is replaced.
+func (fs *FS) RenameNoReplace(ctx context.Context, cred Cred, srcDir uint64, srcName string, dstDir uint64, dstName string) (src, dst ChangeInfo, err error) {
+	return fs.rename(ctx, cred, srcDir, srcName, dstDir, dstName, true)
+}
+
+func (fs *FS) rename(ctx context.Context, cred Cred, srcDir uint64, srcName string, dstDir uint64, dstName string, noReplace bool) (src, dst ChangeInfo, err error) {
 	cred = fs.squash(cred)
 	if cred.ReadOnly {
 		return src, dst, ErrReadOnly
@@ -611,8 +623,10 @@ func (fs *FS) Rename(ctx context.Context, cred Cred, srcDir uint64, srcName stri
 		}
 		return changes[0], changes[1], nil
 	}
-	if err := fs.flushBeforeReplacing(ctx, entryRef{srcDir, srcName}, entryRef{dstDir, dstName}); err != nil {
-		return src, dst, err
+	if !noReplace {
+		if err := fs.flushBeforeReplacing(ctx, entryRef{srcDir, srcName}, entryRef{dstDir, dstName}); err != nil {
+			return src, dst, err
+		}
 	}
 	if srcDir != dstDir {
 		fs.renameMu.Lock()
@@ -657,6 +671,9 @@ func (fs *FS) Rename(ctx context.Context, cred Cred, srcDir uint64, srcName stri
 	}
 	if err := checkSticky(cred, sd, n); err != nil {
 		return src, dst, err
+	}
+	if noReplace && entries[1].found {
+		return src, dst, ErrExist
 	}
 	if entries[1].found && entries[1].Ino == n.Ino {
 		// Both names are links to the same inode: nothing to do.

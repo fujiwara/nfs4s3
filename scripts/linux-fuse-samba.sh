@@ -98,21 +98,29 @@ known() {
 }
 
 # Samba makes a directory under another name and renames it without
-# replacing (renameat2 with RENAME_NOREPLACE), or does without.
+# replacing (renameat2 with RENAME_NOREPLACE).
 smb 'mkdir made'
 test "$(stat -c %a /mnt/samba/made)" != 0
 smb 'rmdir made'
-mkdir /mnt/samba/from
-python3 - <<'PY' | tee /tmp/noreplace
-import ctypes, os
+mkdir /mnt/samba/from /mnt/samba/taken
+# noreplace FROM TO prints what renameat2 says.
+noreplace() {
+    python3 - "$1" "$2" <<'PY'
+import ctypes, os, sys
 libc = ctypes.CDLL(None, use_errno=True)
-r = libc.renameat2(-100, b"/mnt/samba/from", -100, b"/mnt/samba/to", 1)
+r = libc.renameat2(-100, sys.argv[1].encode(), -100, sys.argv[2].encode(), 1)
 print("ok" if r == 0 else os.strerror(ctypes.get_errno()))
 PY
-if [ "$(cat /tmp/noreplace)" != ok ]; then
-    known "#77 renameat2 with RENAME_NOREPLACE: $(cat /tmp/noreplace)"
+}
+test "$(noreplace /mnt/samba/from /mnt/samba/taken)" = "File exists"
+test "$(noreplace /mnt/samba/from /mnt/samba/to)" = ok
+test -d /mnt/samba/to
+test ! -e /mnt/samba/from
+rmdir /mnt/samba/to /mnt/samba/taken
+# No rename with a flag was refused: Samba did not have to do without.
+if grep 'rename with flags' /root/server-samba.log; then
+    exit 1
 fi
-rmdir /mnt/samba/from /mnt/samba/to 2>/dev/null || true
 
 # Samba keeps the ACL of Windows in the attribute security.NTACL.
 echo acl >/mnt/samba/acl
