@@ -267,7 +267,8 @@ By default a change is in S3 when the client gets its answer: creating, removing
 | `fsync`, `O_SYNC`, and the data a client sends when it closes a file | in S3 when answered | in S3 when answered, with every change made before | in S3 within `--flush-interval` |
 | Other written data | in S3 within `--flush-interval` | in S3 within `--flush-interval` | in S3 within `--flush-interval` |
 
-- After a crash the file system is as it was at some moment before: the changes are lost from one of them on, never one in the middle. Its consistency does not depend on the mode.
+- After a crash the file system is consistent in every mode, and its names and attributes are as they were at some moment before: those changes are lost from one of them on, never one in the middle.
+- Data that was written and not yet uploaded can be lost while a later change of the names is kept: a new file that was written and renamed can have its new name and no data. **A file that is renamed over another is the exception**: its data is uploaded before the rename, which waits for that. So a program that saves a document by writing a new file and renaming it over the old one finds the old one or the new one.
 - With `namespace`, the Linux client still waits for S3 once per file that it writes and closes, because it sends the data of a small file as a synchronous write. Removing, renaming and creating empty files no longer wait.
 - With `all` the server answers synchronous writes and `COMMIT` before the data is in S3, as the `async` export option of the Linux NFS server does. A program that relies on `fsync` can lose what it was told is safe.
 - A client that holds a file open across a crash that took the file back gets `ESTALE`.

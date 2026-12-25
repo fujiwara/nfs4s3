@@ -568,6 +568,27 @@ func (fs *FS) isEmptyDir(ctx context.Context, ino uint64) (bool, error) {
 	return len(kvs) == 0, err
 }
 
+// flushBeforeReplacing flushes the buffered writes of a file that a rename
+// is about to put in the place of another, so that the commit of the flush
+// comes before the commit of the rename. That is how a program saves a
+// document; without it a crash could leave the name with a file that has
+// lost its data, and the old file gone (tla/Save.tla).
+//
+// It is called without the locks of the rename, which a flush takes itself.
+// What is written to the file after it has looked is not waited for: that
+// write was not finished when the rename was asked for.
+func (fs *FS) flushBeforeReplacing(ctx context.Context, from, to entryRef) error {
+	moved, found, err := fs.getDirent(ctx, from.dir, from.name)
+	if err != nil || !found || moved.Type != TypeRegular {
+		return err
+	}
+	replaced, found, err := fs.getDirent(ctx, to.dir, to.name)
+	if err != nil || !found || replaced.Ino == moved.Ino {
+		return err
+	}
+	return fs.flushFile(ctx, moved.Ino, false)
+}
+
 // Rename moves an entry, replacing an existing entry of a compatible type at
 // the destination.
 func (fs *FS) Rename(ctx context.Context, cred Cred, srcDir uint64, srcName string, dstDir uint64, dstName string) (src, dst ChangeInfo, err error) {
@@ -589,6 +610,9 @@ func (fs *FS) Rename(ctx context.Context, cred Cred, srcDir uint64, srcName stri
 			return src, dst, err
 		}
 		return changes[0], changes[1], nil
+	}
+	if err := fs.flushBeforeReplacing(ctx, entryRef{srcDir, srcName}, entryRef{dstDir, dstName}); err != nil {
+		return src, dst, err
 	}
 	if srcDir != dstDir {
 		fs.renameMu.Lock()

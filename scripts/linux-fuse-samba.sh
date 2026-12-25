@@ -140,7 +140,8 @@ head -c 300000 /dev/urandom >/tmp/new
 smb 'put /tmp/old doc'
 # The old document is in S3 when the server has stopped. The next one keeps
 # data for a minute, so that the crash is at a known point: the rename is
-# in S3 (within --async-interval, 1 s) and the data of the file is not.
+# in S3 (within --async-interval, 1 s), and the data of the file only if
+# the rename waited for it.
 share_stop
 kill "$guest_server_pid"
 wait "$guest_server_pid"
@@ -152,8 +153,8 @@ sleep 3
 fuse_crash
 share_stop
 fuse_again --async all --flush-interval 1m
-if ! cmp -s /tmp/old /mnt/sambacrash/doc && ! cmp -s /tmp/new /mnt/sambacrash/doc; then
-    known "#75 a document that replaced another is neither the old one nor the new one after a crash: $(stat -c %s /mnt/sambacrash/doc) bytes, of which $(tr -d '\0' </mnt/sambacrash/doc | wc -c) are not zero"
-fi
+# The rename had three seconds to reach S3, and it waited for the data: the
+# document is the new one. Before the rename waited, it was empty (#75).
+cmp /tmp/new /mnt/sambacrash/doc
 guest_server_stop
 echo NFS4S3-TEST-DONE

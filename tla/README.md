@@ -21,6 +21,7 @@ $ tla/check.sh Replay     # those of one module
 | [`Lazy.tla`](Lazy.tla) | Which requests the commit loop of the metadata store answers, and what is in S3 by then | see below |
 | [`Pending.tla`](Pending.tla) | What the metadata store reports about the commit in progress, which the health check reads | see below |
 | [`Clients.tla`](Clients.tla) | The records of the clients against expiry, the grace period and restarts | see below |
+| [`Save.tla`](Save.tla) | A file that is written and renamed over another, against the flush of its data and a crash | see below |
 
 ### Replay
 
@@ -195,6 +196,22 @@ All three are the server as it was, and each is a test in `nfs4/records_test.go`
 A record is now written when a client can hold something: when it has reclaimed, or has said that it has nothing more to reclaim (`RECLAIM_COMPLETE`), which a client does before it asks for anything new. The first version of that rule forgot the clients that have reclaimed and not yet said that they are done when the time of the grace period is up; `Recorded` is there because the model found that.
 
 Time is not in the model. A client whose lease ran out stops using what it holds by its own clock; in the model it is stale from the moment the server discards it.
+
+### Save
+
+A program writes a new file and renames it over an old one, as programs save a document. The server answers before S3 has the changes. A write stays in the buffer of the file; a flush uploads what the buffer holds and applies the commit that makes the file refer to it; the rename applies a commit; the commits reach S3 in their order, later. Another program may write the file once more while it is renamed.
+
+The property:
+
+- `OldOrNew`: what the next server finds under the name is the old file, or the new one with what was written to it: never the new one without its data.
+
+| Configuration | The rename of a file over another | Result |
+|---|---|---|
+| `Save.cfg` | waits until a flush of what the file held is applied ([ADR 0051](../docs/ADR/0051-flush-before-a-rename-that-replaces.md)) | holds |
+| `Save.fails.cfg` | does not look at what is buffered, as it was | violated |
+| `Save.uploaded.fails.cfg` | waits for the upload of the data, and not for its commit | violated |
+
+`Save.fails.cfg`: the file is written, the rename is applied and uploaded, and the server goes away before the timer flushes the file. `TestAsyncRenameOverKeepsADocument` in `vfs` is this sequence. The write of the other program is not waited for and need not be: what the buffer holds is the whole file, so whichever flush is applied before the rename has what the first program wrote.
 
 ## What the models are not
 

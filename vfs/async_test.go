@@ -320,6 +320,9 @@ func TestAsyncNeedsALazyStore(t *testing.T) {
 // moments of their own, and kills the server again and again. After every
 // crash the file system must be consistent, and with AsyncNamespace a file
 // must hold what a synchronous write or a commit left in it.
+//
+// A file that was put in the place of another by a rename has what it held
+// then, when the rename is not lost.
 func TestAsyncCrashes(t *testing.T) {
 	rounds, steps := 15, 60
 	if testing.Short() {
@@ -339,8 +342,15 @@ func TestAsyncCrashes(t *testing.T) {
 				names   = map[string]uint64{} // what the directory holds
 				content = map[uint64][]byte{} // what the files hold now
 				durable = map[uint64][]byte{} // what a crash must leave in them
-				seq     int
+				// The files that were put in the place of another: the name
+				// that has such a file after a crash has it with what it held.
+				saved = map[string]savedFile{}
+				seq   int
 			)
+			// rewritten: the file is no longer what was saved.
+			rewritten := func(ino uint64) {
+				maps.DeleteFunc(saved, func(_ string, s savedFile) bool { return s.ino == ino })
+			}
 			pick := func() (string, uint64) {
 				if len(names) == 0 {
 					return "", 0
@@ -370,7 +380,7 @@ func TestAsyncCrashes(t *testing.T) {
 				for range steps {
 					name, ino := pick()
 					seq++
-					switch op := rng.IntN(10); {
+					switch op := rng.IntN(11); {
 					case op < 2 || name == "":
 						name = fmt.Sprint("f", seq)
 						names[name] = env.create(alice, RootIno, name, 0o644).Ino
@@ -385,6 +395,7 @@ func TestAsyncCrashes(t *testing.T) {
 						}
 						content[ino] = append(content[ino][:off:off], append(data, content[ino][min(off+len(data), len(content[ino])):]...)...)
 						delete(durable, ino)
+						rewritten(ino)
 						if sync && mode.async == AsyncNamespace {
 							durable[ino] = content[ino]
 						}
@@ -398,6 +409,7 @@ func TestAsyncCrashes(t *testing.T) {
 						env.truncate(alice, ino, uint64(size))
 						content[ino] = content[ino][:size:size]
 						delete(durable, ino)
+						rewritten(ino)
 					case op < 8:
 						to := fmt.Sprint("r", seq)
 						if err := tRename(env.fs, ctx, alice, RootIno, name, RootIno, to); err != nil {
@@ -411,6 +423,19 @@ func TestAsyncCrashes(t *testing.T) {
 							t.Fatal(err)
 						}
 						names[to] = ino
+					case op < 10:
+						// As a program saves a document: over another file.
+						to, victim := pick()
+						if victim == ino {
+							break
+						}
+						if err := tRename(env.fs, ctx, alice, RootIno, name, RootIno, to); err != nil {
+							t.Fatal(err)
+						}
+						delete(names, name)
+						forget(to)
+						names[to] = ino
+						saved[to] = savedFile{ino, bytes.Clone(content[ino])}
 					default:
 						if err := tRemove(env.fs, ctx, alice, RootIno, name); err != nil {
 							t.Fatal(err)
@@ -450,6 +475,15 @@ func TestAsyncCrashes(t *testing.T) {
 						t.Fatalf("round %d: inode %d holds %d bytes after the crash, which is not what was committed (%d bytes)", round, ino, len(got), len(want))
 					}
 				}
+				for name, s := range saved {
+					if !env.exists(RootIno, name) || env.lookup(alice, RootIno, name).Ino != s.ino {
+						continue // the rename is lost, with all after it
+					}
+					if got := env.readAll(alice, s.ino); !bytes.Equal(got, s.content) {
+						t.Fatalf("round %d: %q was replaced by inode %d, which holds %d bytes after the crash and held %d when it was renamed", round, name, s.ino, len(got), len(s.content))
+					}
+				}
+				clear(saved)
 				// Go on from what the crash left.
 				lost := len(names)
 				clear(names)
@@ -470,4 +504,11 @@ func TestAsyncCrashes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// savedFile is a file that a rename put in the place of another, and what
+// it held then.
+type savedFile struct {
+	ino     uint64
+	content []byte
 }
