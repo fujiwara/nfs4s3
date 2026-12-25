@@ -57,9 +57,19 @@ func openMeta(t *testing.T, objs *objstore.Inject) metastore.Store {
 	return meta
 }
 
+// noWritebackCache says that the tests run without the write-back cache of
+// the kernel, as "make test" runs them a second time: what a mount promises
+// does not depend on it.
+var noWritebackCache = os.Getenv("NFS4S3_TEST_FUSE_NO_WRITEBACK_CACHE") != ""
+
 // mount mounts a new file system. Work on the clock is off: what reaches
 // the object store got there because the mount committed it.
 func mount(t *testing.T) *mounted {
+	t.Helper()
+	return mountWith(t, Options{NoWritebackCache: noWritebackCache})
+}
+
+func mountWith(t *testing.T, opts Options) *mounted {
 	t.Helper()
 	fusetest.Require(t)
 	ctx := context.Background()
@@ -74,7 +84,9 @@ func mount(t *testing.T) *mounted {
 	}
 	e.fs = fs
 	t.Cleanup(func() { _ = fs.Close(context.Background()) })
-	m, err := New(fs, e.dir, Options{Timeout: time.Second, OnFenced: func() { e.fenced.Add(1) }})
+	opts.Timeout = time.Second
+	opts.OnFenced = func() { e.fenced.Add(1) }
+	m, err := New(fs, e.dir, opts)
 	if err != nil {
 		t.Fatalf("mount: %v", err)
 	}
@@ -656,7 +668,7 @@ func TestMapHelper(t *testing.T) {
 // Small writes are gathered by the kernel: it does not ask once for each,
 // neither to write it nor about anything else.
 func TestSmallWritesAreGathered(t *testing.T) {
-	e := mount(t)
+	e := mountWith(t, Options{})
 	f, err := os.Create(e.path("f"))
 	must(t, err)
 	defer f.Close()
@@ -675,6 +687,41 @@ func TestSmallWritesAreGathered(t *testing.T) {
 	must(t, err)
 	if len(got) != writes*4096 {
 		t.Errorf("%d bytes written", len(got))
+	}
+}
+
+// Without the write-back cache every write of a program is a request, and
+// the server has the data when the write returns: nothing that was written
+// is unknown to it when a later request, such as a rename, arrives.
+func TestWritesWithoutTheWritebackCache(t *testing.T) {
+	e := mountWith(t, Options{NoWritebackCache: true})
+	f, err := os.Create(e.path("f"))
+	must(t, err)
+	defer f.Close()
+	st, err := f.Stat()
+	must(t, err)
+	ino := st.Sys().(*syscall.Stat_t).Ino
+	const writes = 64
+	buf := pattern(4096, 1)
+	before := e.m.fs.requests.Load()
+	for range writes {
+		_, err := f.Write(buf)
+		must(t, err)
+	}
+	if asked := e.m.fs.requests.Load() - before; asked < writes {
+		t.Errorf("%d requests for %d writes", asked, writes)
+	}
+	// Nothing was synced or closed.
+	a, err := e.fs.GetAttr(context.Background(), ino)
+	must(t, err)
+	if a.Size != writes*4096 {
+		t.Errorf("the server has %d bytes of the %d that were written", a.Size, writes*4096)
+	}
+	must(t, os.Rename(e.path("f"), e.path("g")))
+	got, _, err := e.fs.Read(context.Background(), vfs.Cred{}, ino, 0, writes*4096)
+	must(t, err)
+	if !bytes.Equal(got, bytes.Repeat(buf, writes)) {
+		t.Errorf("the server has %d bytes that are not what was written", len(got))
 	}
 }
 

@@ -36,6 +36,12 @@ type Options struct {
 	// Source is what the mount shows as its device, in the list of
 	// mounts and in df. Default "nfs4s3".
 	Source string
+	// NoWritebackCache: the kernel does not gather the writes of
+	// programs in its page cache before it sends them. Every write is
+	// then a request that is answered before the write returns, so
+	// nothing that a program wrote is unknown here, and each costs a
+	// request.
+	NoWritebackCache bool
 	// Debug logs every request.
 	Debug bool
 	// Logger gets the changes of the namespace that fail.
@@ -148,6 +154,10 @@ func New(fs *vfs.FS, dir string, opts Options) (*Mount, error) {
 		return nil, err
 	}
 	f := &FS{RawFileSystem: fuse.NewDefaultRawFileSystem(), vfs: fs, timeout: opts.Timeout, opts: opts, dirs: make(map[uint64]*openDir)}
+	caps := uint64(capabilities)
+	if opts.NoWritebackCache {
+		caps &^= fuse.CAP_WRITEBACK_CACHE
+	}
 	server, err := fuse.NewServer(f, dir, &fuse.MountOptions{
 		// Others than the one who mounts: only root may allow them,
 		// unless /etc/fuse.conf says otherwise.
@@ -158,7 +168,7 @@ func New(fs *vfs.FS, dir string, opts Options) (*Mount, error) {
 		// The kernel checks the mode bits, the owner and the sticky bit
 		// before it asks.
 		Options:           []string{"default_permissions"},
-		ExtraCapabilities: capabilities,
+		ExtraCapabilities: caps,
 		Debug:             opts.Debug,
 	})
 	if err != nil {
@@ -179,6 +189,9 @@ func New(fs *vfs.FS, dir string, opts Options) (*Mount, error) {
 
 // Done is closed when the mount is gone, whoever unmounted it.
 func (m *Mount) Done() <-chan struct{} { return m.done }
+
+// Requests returns how many requests the kernel has made.
+func (m *Mount) Requests() int64 { return m.fs.requests.Load() }
 
 // Close unmounts. While files are open the directory is detached instead,
 // and the requests for those files are answered for as long as wait.

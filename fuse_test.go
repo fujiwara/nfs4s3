@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"github.com/fujiwara/nfs4s3/internal/testutil/fusetest"
 	"github.com/fujiwara/nfs4s3/internal/testutil/s3test"
 	"github.com/fujiwara/nfs4s3/metastore"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 )
 
 // startFuse runs the serve command with a FUSE mount at a new directory, and
@@ -136,5 +138,68 @@ func TestServeFuseMount(t *testing.T) {
 	check := newCLI()
 	if err := check.fsck(t.Context(), logger); err != nil {
 		t.Errorf("fsck: %v", err)
+	}
+}
+
+// With --fuse-no-writeback-cache every write of a program is a request to
+// the mount; without it the kernel gathers them.
+func TestServeFuseNoWritebackCache(t *testing.T) {
+	fusetest.Require(t)
+	// Whatever the environment of the test run says, export nothing.
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	s3 := s3test.Start(t)
+	const writes = 256
+	requests := func(fsid string, noCache bool) int {
+		t.Helper()
+		cli := CLI{Bucket: s3.Bucket, FSID: fsid, Region: s3.Region, Endpoint: s3.Endpoint, PathStyle: true, Dir: t.TempDir()}
+		cli.Init.RootMode = "1777"
+		if err := cli.init(t.Context(), slog.New(slog.DiscardHandler)); err != nil {
+			t.Fatalf("init: %v", err)
+		}
+		reader := sdkmetric.NewManualReader()
+		cli.Serve.MetricReader = reader
+		cli.Serve.FuseNoWritebackCache = noCache
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		dir, wait := startFuse(t, ctx, cli)
+		count := func() int {
+			t.Helper()
+			for line := range strings.SplitSeq(collectLines(t, reader), "\n") {
+				if v, ok := strings.CutPrefix(line, "nfs4s3.fuse.requests{} "); ok {
+					n, err := strconv.Atoi(v)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return n
+				}
+			}
+			t.Fatal("no nfs4s3.fuse.requests among the metrics")
+			return 0
+		}
+		f, err := os.Create(filepath.Join(dir, "file"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := count()
+		for range writes {
+			if _, err := f.Write(make([]byte, 1024)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		asked := count() - before
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		stop()
+		if err := wait(); err != nil {
+			t.Fatalf("the stopped server ended with %v", err)
+		}
+		return asked
+	}
+	if n := requests("gathered", false); n >= writes/4 {
+		t.Errorf("%d requests for %d writes with the write-back cache", n, writes)
+	}
+	if n := requests("each", true); n < writes {
+		t.Errorf("%d requests for %d writes without the write-back cache", n, writes)
 	}
 }

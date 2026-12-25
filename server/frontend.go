@@ -111,9 +111,12 @@ func (o *Options) exports() bool {
 	return o.ExportRoot != "" || o.ExportUID != nil || o.ExportGID != nil || o.ReadOnly
 }
 
-// checkExport reports what is wrong with the options about what the clients
-// get, as far as that shows without the file system.
-func (o *Options) checkExport() error {
+// check reports what is wrong with the options of the front end, as far as
+// that shows without the file system.
+func (o *Options) check() error {
+	if o.FuseNoWritebackCache && o.FuseMount == "" {
+		return errors.New("--fuse-no-writeback-cache is for a FUSE mount: it needs --fuse-mount")
+	}
 	if !o.exports() {
 		return nil
 	}
@@ -179,15 +182,22 @@ type fuseFrontend struct {
 
 func (f fuseFrontend) Serve(ctx context.Context, fs *vfs.FS, env *Env) error {
 	mounted, err := fusefs.New(fs, f.opts.FuseMount, fusefs.Options{
-		Timeout:  time.Second,
-		Source:   f.opts.FSID,
-		Logger:   env.Logger,
-		OnFenced: env.Fenced,
+		Timeout:          time.Second,
+		Source:           f.opts.FSID,
+		Logger:           env.Logger,
+		OnFenced:         env.Fenced,
+		NoWritebackCache: f.opts.FuseNoWritebackCache,
 	})
 	if err != nil {
 		return fmt.Errorf("fuse: %w", err)
 	}
-	env.Logger.Info("mounted", append([]any{"dir", f.opts.FuseMount}, f.where...)...)
+	if env.metrics != nil {
+		if err := env.metrics.watchFUSE(mounted); err != nil {
+			_ = mounted.Close(0)
+			return err
+		}
+	}
+	env.Logger.Info("mounted", append([]any{"dir", f.opts.FuseMount, "writeback_cache", !f.opts.FuseNoWritebackCache}, f.where...)...)
 	if f.opts.OnMount != nil {
 		f.opts.OnMount(f.opts.FuseMount)
 	}

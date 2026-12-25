@@ -20,7 +20,9 @@ autoreconf -ifs >/dev/null 2>&1
 ./configure >/dev/null
 make -s pjdfstest >/dev/null
 
-fuse_mount pjdfstest
+# FUSE_ARGS are more flags for the server, such as --fuse-no-writeback-cache.
+# shellcheck disable=SC2086
+fuse_mount pjdfstest ${FUSE_ARGS:-}
 mkdir /mnt/pjdfstest/pjdfstest
 cd /mnt/pjdfstest/pjdfstest
 

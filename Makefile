@@ -8,6 +8,7 @@ clean:
 
 test:
 	go test -v ./...
+	NFS4S3_TEST_FUSE_NO_WRITEBACK_CACHE=1 go test -v ./fusefs
 	cd examples/pebble-localdir && go test -v ./...
 
 bench:
@@ -35,13 +36,16 @@ test-pjdfstest:
 	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-pjdfstest.sh TIMEOUT=3000 scripts/linux-client-test.sh
 
 # Runs pjdfstest on a FUSE mount of a server in the Linux virtual machine.
+# FUSE_ARGS are more flags for that server, here and for the other tests
+# on FUSE mounts: FUSE_ARGS=--fuse-no-writeback-cache.
+FUSE_ARGS ?=
 test-fuse-pjdfstest:
-	GUEST_SCRIPT=$(CURDIR)/scripts/linux-fuse-pjdfstest.sh TIMEOUT=3000 scripts/linux-client-test.sh
+	GUEST_SCRIPT=$(CURDIR)/scripts/linux-fuse-pjdfstest.sh GUEST_ENV="FUSE_ARGS='$(FUSE_ARGS)'" TIMEOUT=3000 scripts/linux-client-test.sh
 
 # Shares a FUSE mount of a server in the Linux virtual machine with Samba
 # and uses the share.
 test-fuse-samba:
-	GUEST_SCRIPT=$(CURDIR)/scripts/linux-fuse-samba.sh scripts/linux-client-test.sh
+	GUEST_SCRIPT=$(CURDIR)/scripts/linux-fuse-samba.sh GUEST_ENV="FUSE_ARGS='$(FUSE_ARGS)'" scripts/linux-client-test.sh
 
 # Runs the Connectathon suite (cthon04) on a mount in the Linux virtual machine.
 test-cthon:
@@ -67,7 +71,7 @@ test-xfstests:
 
 # The same on FUSE mounts of servers inside the virtual machine.
 test-fuse-xfstests:
-	GUEST_SCRIPT=$(CURDIR)/scripts/linux-fuse-xfstests.sh GUEST_ENV="XFSTESTS_ARGS='$(XFSTESTS_ARGS)' XFSTESTS_SHARD=$(XFSTESTS_SHARD)" \
+	GUEST_SCRIPT=$(CURDIR)/scripts/linux-fuse-xfstests.sh GUEST_ENV="XFSTESTS_ARGS='$(XFSTESTS_ARGS)' XFSTESTS_SHARD=$(XFSTESTS_SHARD) FUSE_ARGS='$(FUSE_ARGS)'" \
 		VM_MEMORY=4096 TIMEOUT=9000 scripts/linux-client-test.sh
 
 # The long-running test. First without a client: random operations on the

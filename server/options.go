@@ -27,11 +27,12 @@ type Options struct {
 	// Logger gets the log. Default: slog.Default().
 	Logger *slog.Logger `kong:"-"`
 
-	FuseMount     string        `name:"fuse-mount" help:"Mount the file system at this directory through FUSE, on this host, instead of serving NFS. Needs fusermount3." placeholder:"DIR" env:"NFS4S3_FUSE_MOUNT"`
-	Listen        string        `help:"Address to listen on." default:"0.0.0.0:2049" env:"NFS4S3_LISTEN"`
-	NoRootSquash  bool          `help:"Do not map UID 0 and GID 0 to 65534." env:"NFS4S3_NO_ROOT_SQUASH"`
-	FlushInterval time.Duration `help:"How long written data may stay in memory before it is uploaded." default:"5s" env:"NFS4S3_FLUSH_INTERVAL"`
-	LeaseTime     time.Duration `help:"How long a client keeps its state without contact, and how long clients may reclaim state after a restart." default:"90s" env:"NFS4S3_LEASE_TIME"`
+	FuseMount            string        `name:"fuse-mount" help:"Mount the file system at this directory through FUSE, on this host, instead of serving NFS. Needs fusermount3." placeholder:"DIR" env:"NFS4S3_FUSE_MOUNT"`
+	FuseNoWritebackCache bool          `name:"fuse-no-writeback-cache" help:"With --fuse-mount: the kernel does not gather the writes of programs before it sends them. Every write is then a request, and the server knows of all that was written when a rename arrives." env:"NFS4S3_FUSE_NO_WRITEBACK_CACHE"`
+	Listen               string        `help:"Address to listen on." default:"0.0.0.0:2049" env:"NFS4S3_LISTEN"`
+	NoRootSquash         bool          `help:"Do not map UID 0 and GID 0 to 65534." env:"NFS4S3_NO_ROOT_SQUASH"`
+	FlushInterval        time.Duration `help:"How long written data may stay in memory before it is uploaded." default:"5s" env:"NFS4S3_FLUSH_INTERVAL"`
+	LeaseTime            time.Duration `help:"How long a client keeps its state without contact, and how long clients may reclaim state after a restart." default:"90s" env:"NFS4S3_LEASE_TIME"`
 
 	ExportRoot string  `name:"export-root" help:"Serve this directory of the file system as the root: clients reach nothing above it. It must exist. NFS only." placeholder:"PATH" env:"NFS4S3_EXPORT_ROOT"`
 	ExportUID  *uint32 `name:"export-uid" help:"Act as this UID for every request, whatever the client sends. Needs --export-gid. NFS only." placeholder:"UID" env:"NFS4S3_EXPORT_UID"`
