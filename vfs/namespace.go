@@ -885,6 +885,10 @@ func (fs *FS) SetAttr(ctx context.Context, cred Cred, ino uint64, sa SetAttr) (A
 		buf.mu.Unlock()
 	}
 	fs.touch(n)
+	if sa.Ctime != nil {
+		n.Ctime = sa.Ctime.UnixNano()
+		fs.setBufferedChangeTime(ino, n.Ctime)
+	}
 	putInode(&b, n)
 	if err := fs.commitLazy(ctx, &b); err != nil {
 		return Attr{}, err

@@ -126,19 +126,21 @@ type fileBuf struct {
 	// they are flushed.
 	wtime    int64  // time of the latest write
 	mtime    bool   // the modification time becomes wtime
+	ctime    int64  // the change time that a front end gave for the writes; 0: that of wtime
 	change   uint64 // change attribute of the latest write
 	killPriv bool   // a write by an unprivileged user clears set-ID bits
 }
 
 // SetWriteTime makes t the time of the writes of a file that are buffered:
 // the flush that stores them stores it as the modification time, in the
-// same commit. It reports whether there are such writes; without them
-// nothing is changed, and the time is set as any other attribute is.
+// same commit, and ctime, if given, as the change time. It reports whether
+// there are such writes; without them nothing is changed, and the times are
+// set as any other attribute is.
 //
-// It is for a front end whose kernel keeps the time of a write itself and
-// sends it apart from the data. The time is then no safer than the data it
-// belongs to, and needs no commit of its own.
-func (fs *FS) SetWriteTime(ino uint64, t time.Time) bool {
+// It is for a front end whose kernel keeps the times of a write itself and
+// sends them apart from the data. They are then no safer than the data they
+// belong to, and need no commit of their own.
+func (fs *FS) SetWriteTime(ino uint64, t time.Time, ctime *time.Time) bool {
 	fs.bufMu.Lock()
 	b := fs.bufs[ino]
 	if b == nil {
@@ -154,13 +156,35 @@ func (fs *FS) SetWriteTime(ino uint64, t time.Time) bool {
 	}
 	b.wtime = t.UnixNano()
 	b.mtime = true
+	if ctime != nil {
+		b.ctime = ctime.UnixNano()
+	}
 	return true
+}
+
+// setBufferedChangeTime replaces a change time that a front end gave for
+// the buffered writes of a file by a later one, so that their flush does
+// not put the earlier one back.
+func (fs *FS) setBufferedChangeTime(ino uint64, ctime int64) {
+	fs.bufMu.Lock()
+	b := fs.bufs[ino]
+	if b == nil {
+		fs.bufMu.Unlock()
+		return
+	}
+	b.mu.Lock()
+	fs.bufMu.Unlock()
+	if b.ctime != 0 {
+		b.ctime = ctime
+	}
+	b.mu.Unlock()
 }
 
 // pendingAttr is what a flush applies to the inode besides the data.
 type pendingAttr struct {
 	wtime    int64
 	mtime    bool
+	ctime    int64
 	change   uint64
 	killPriv bool
 }
@@ -247,7 +271,9 @@ func (fs *FS) visibleAttr(n *inode) Attr {
 	// bytes twice until the flush; never more than the file is long.
 	attr.Used = min(attr.Size, attr.Used+uint64(b.dirtyBytes+b.flushingBytes))
 	attr.Change = max(attr.Change, b.change)
-	if b.wtime > n.Ctime {
+	if b.ctime != 0 {
+		attr.Ctime = time.Unix(0, b.ctime)
+	} else if b.wtime > n.Ctime {
 		attr.Ctime = time.Unix(0, b.wtime)
 	}
 	if b.mtime {
@@ -333,6 +359,8 @@ func (fs *FS) Write(ctx context.Context, cred Cred, ino, offset uint64, data []b
 	fs.setDirty(b, chunks, b.dirtyBytes+added)
 	b.wtime = fs.now()
 	b.mtime = true
+	// A change time that was given was that of the writes before.
+	b.ctime = 0
 	b.change = fs.nextChange()
 	b.killPriv = b.killPriv || !cred.isRoot()
 	b.mu.Unlock()
@@ -592,7 +620,7 @@ func (fs *FS) flushFile(ctx context.Context, ino uint64, wait bool) error {
 	b.flushing, b.dirty = b.dirty, nil
 	b.flushingBytes, b.dirtyBytes = b.dirtyBytes, 0
 	chunks := b.flushing
-	pending := pendingAttr{wtime: b.wtime, mtime: b.mtime, change: b.change, killPriv: b.killPriv}
+	pending := pendingAttr{wtime: b.wtime, mtime: b.mtime, ctime: b.ctime, change: b.change, killPriv: b.killPriv}
 	b.mu.Unlock()
 
 	done, err := fs.flush(ctx, ino, chunks, pending, wait)
@@ -605,7 +633,7 @@ func (fs *FS) flushFile(ctx context.Context, ino uint64, wait bool) error {
 		if len(b.dirty) == 0 {
 			// Nothing was written meanwhile, so the inode now
 			// holds all that the buffer said about it.
-			b.mtime, b.killPriv = false, false
+			b.mtime, b.killPriv, b.ctime = false, false, 0
 		}
 		return err
 	}
@@ -742,7 +770,11 @@ func (fs *FS) commitFlush(ctx, commitCtx context.Context, ino uint64, cuts []byt
 	n.Size = max(n.Size, cuts[len(cuts)-1].End)
 	// The times and the change attribute are those of the write, which
 	// clients have already been shown.
-	n.Ctime = max(n.Ctime, pending.wtime)
+	if pending.ctime != 0 {
+		n.Ctime = pending.ctime
+	} else {
+		n.Ctime = max(n.Ctime, pending.wtime)
+	}
 	if pending.mtime {
 		n.Mtime = pending.wtime
 	}
