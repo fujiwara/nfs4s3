@@ -20,7 +20,7 @@ nfs4s3 is an NFSv4.1 and NFSv4.2 server, written in Go, that runs as a single pr
 - Reads, writes and POSIX semantics with mode bits.
 - Share reservations and byte-range locks.
 - One file system per process. Several file systems are several processes, each with its own key prefix.
-- `AUTH_SYS` and `AUTH_NONE`.
+- `AUTH_SYS` and `AUTH_NONE`. The server can give its clients [a part of the file system](#what-a-connection-gets), as one user or read-only; a command of its own can decide that for each connection.
 - Instead of NFS, a [FUSE](#fuse) mount on the host of the process.
 
 ### Not in scope
@@ -29,7 +29,7 @@ nfs4s3 is an NFSv4.1 and NFSv4.2 server, written in Go, that runs as a single pr
 - NFS and a FUSE mount from one process, or any two front ends.
 - NFSv3, NFSv4.0, NFSv4.2.
 - Delegations, pNFS.
-- Kerberos, RPC over TLS.
+- Kerberos, RPC over TLS. A command of its own can put a listener with TLS in front of NFS.
 - NFSv4 ACLs.
 
 ### What it needs from S3
@@ -93,6 +93,19 @@ The server has one front end, which is given the file system and serves it until
 A front end runs in the process of the server, because the file system keeps its locks there. What a protocol has that the file system does not, the front end keeps: open files, locks, the meaning of a path. A front end that ends, as a mount that was unmounted does, ends the server.
 
 There is one front end per server. Two would have to agree about locks and open files, and nothing is there that they could ask.
+
+### What a connection gets
+
+By default every NFS connection gets the whole file system, as the user that the client says it is. Options of the server give every connection the same part of it instead: a directory as the root, a user that every request acts as, no writing. They say nothing about who may connect. A command of its own can decide for each connection, before its first request, what it gets ([ADR 0050](ADR/0050-exports-per-connection.md)): the command brings the listener, which can terminate TLS, and is asked about every connection that the listener accepts. Its answer holds as long as the connection:
+
+- **A root.** A directory that the clients of the connection see as the root. Nothing above it or beside it can be reached: its parent is not there, and a file handle from elsewhere is not a handle here.
+- **Credentials.** Every request acts as them, whatever the client sends.
+- **Read-only.** Every change is refused.
+- **Nothing.** The connection is closed.
+
+A client is one of what its connection was given: the root, the credentials and read-only together. It is another client than one of the same name on a connection that was given something else, and its sessions are of use only to connections that were given the same. A client that mounts one root twice, once read-only, is therefore two clients, and keeps its two connections apart.
+
+Two things a root does not do. A directory that someone who sees more of the file system moves out of the root stays within reach of the clients that hold its handle, though they get no further up. And a file that has a name outside the root as well is one file.
 
 ## What is stored in S3
 
@@ -322,7 +335,7 @@ The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](
 ### Transport
 
 - ONC RPC version 2 over TCP with record marking; program 100003, version 4, procedures `NULL` and `COMPOUND`.
-- `AUTH_SYS` and `AUTH_NONE`. Users are the numeric UID and GID the client sends, so access to the port must be restricted.
+- `AUTH_SYS` and `AUTH_NONE`. Users are the numeric UID and GID the client sends, so access to the port must be restricted, unless the connection was given [credentials](#what-a-connection-gets).
 - Requests of a connection run in parallel, up to the number of slots of a session.
 - `READ` and `WRITE` are up to 1 MiB.
 
@@ -400,7 +413,7 @@ Opens, locks and sessions are in memory. Only the names of the clients that may 
 
 ### Clients and leases
 
-- A client is its owner ID. The same owner with another verifier is a client that restarted, and its old state is discarded.
+- A client is its owner ID, under [what its connection was given](#what-a-connection-gets). The same owner with another verifier is a client that restarted, and its old state is discarded.
 - The lease is `--lease-time` (90 s), renewed by every `SEQUENCE` and again when its request is answered, so that it runs from the last answer. A client whose lease ran out loses its sessions, opens and locks at once; the server is not courteous. A client with a request in progress is not expired ([ADR 0005](ADR/0005-m3-open-state-and-leases.md)).
 - A client must send `RECLAIM_COMPLETE` before it is given a new open.
 
@@ -464,6 +477,8 @@ With `--fuse-mount` the process mounts the file system at a directory of its own
 ### File handles
 
 A file handle holds a version, the ID of the file system, the inode number, the generation of the inode, and a truncated HMAC-SHA256 over them: 37 bytes. A handle with a wrong MAC is `NFS4ERR_BADHANDLE`; one of a file that is gone is `NFS4ERR_STALE` in the operation that uses it. The key is created by `init` and stored in the metadata; it never changes.
+
+For the clients of a connection that was given [a root](#what-a-connection-gets), the MAC also covers the inode of that root. Their handles are of no use under another root, nor are others of use under theirs; under one root they are the same on every connection and after a restart.
 
 ### Semantics
 

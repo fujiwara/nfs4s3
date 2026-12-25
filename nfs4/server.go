@@ -4,11 +4,13 @@ package nfs4
 import (
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -44,10 +46,112 @@ type Config struct {
 	// only fills a buffer, the others wait for the object store. It is
 	// empty for the other operations.
 	Observe func(op, detail string, status uint32, d time.Duration)
+	// Export, if set, is called once for every connection, before its
+	// first request, and says what the clients of the connection get of
+	// the file system. With an error the connection is closed. A nil
+	// Export, and a nil result, is the whole file system for whoever the
+	// client says it is.
+	//
+	// The connection is the one the listener of Serve accepted, so with
+	// a listener of crypto/tls it is a *tls.Conn. The function may read
+	// and write it, to complete a handshake and see who the peer is. It
+	// has ExportTimeout for that: then its reads and writes fail. They
+	// also fail when the server stops.
+	Export func(conn net.Conn) (*Export, error)
+	// ExportTimeout is how long Export may read from and write to a
+	// connection, so that a peer that connects and says nothing does
+	// not keep it. Default 10 seconds.
+	ExportTimeout time.Duration
 	// Logger receives errors, and at the debug level every operation.
 	Logger *slog.Logger
 	// Now is the clock. Default time.Now.
 	Now func() time.Time
+}
+
+// Export is what the clients of a connection get of the file system.
+//
+// What it keeps them from: a file handle of one root is not one of another,
+// so a handle cannot be guessed or brought along; the parent of the root is
+// not there, nor is the parent of a directory that is no longer below the
+// root; and the state of a client (its sessions, opens and locks) is that
+// of a client of this export (its root, credentials and read-only),
+// whatever name a client of another one gives itself.
+//
+// What it does not: a directory that someone who sees more of the file
+// system moves out of the root stays within reach of the clients that hold
+// its handle, with what is below it; and a file below the root that has
+// another name outside it is the same file.
+type Export struct {
+	// Root is the inode of the directory that the clients see as the
+	// root. 0 is the root of the file system.
+	Root uint64
+	// Cred, if set, is who every request acts as, whatever the client
+	// sends. The file system still maps the user 0 unless it was opened
+	// not to. The attributes of files name the owners that are stored.
+	Cred *vfs.Cred
+	// ReadOnly refuses every change with NFS4ERR_ROFS.
+	ReadOnly bool
+}
+
+// export is an Export as the server keeps it for a connection.
+type export struct {
+	root     uint64 // never 0
+	cred     *vfs.Cred
+	readOnly bool
+	handles  *vfs.HandleCodec
+	// scope tells the clients of the export from those of the others:
+	// see scopeOf.
+	scope string
+}
+
+// scopeMagic begins the name under which the state of a client is kept
+// when the name the client gave is not enough to tell it from the others:
+// see clientOwner.
+const scopeMagic = "\x00nfs4s3-export\x00"
+
+// scopeOf returns what tells the clients of an export from those of every
+// other: its root, its credentials and whether it is read-only. It is empty
+// for the whole file system as whoever the client says it is.
+func scopeOf(root uint64, cred *vfs.Cred, readOnly bool) string {
+	if root == vfs.RootIno && cred == nil && !readOnly {
+		return ""
+	}
+	b := binary.BigEndian.AppendUint64(nil, root)
+	var flags byte
+	if readOnly {
+		flags |= 1
+	}
+	if cred != nil {
+		flags |= 2
+	}
+	b = append(b, flags)
+	if cred != nil {
+		b = binary.BigEndian.AppendUint32(b, cred.UID)
+		b = binary.BigEndian.AppendUint32(b, cred.GID)
+		for _, g := range cred.Groups {
+			b = binary.BigEndian.AppendUint32(b, g)
+		}
+	}
+	return string(b)
+}
+
+// clientOwner returns the name under which the state of a client owner is
+// kept and recorded. The clients of the whole file system keep the name
+// they gave; those of an export have its scope in front of it, so that two
+// clients with one name under two exports are two clients. No name of one
+// export is a name of another: the length of the scope comes first, and a
+// name of the whole file system that begins like the others gets an empty
+// scope in front.
+//
+// The scope is the whole export and not its root alone: a client that is
+// told that it is the same client on two connections uses either for both
+// (the client of Linux does, for two mounts from one host), and would write
+// through the one that was given read-only.
+func (x *export) clientOwner(owner string) string {
+	if x.scope == "" && !strings.HasPrefix(owner, scopeMagic) {
+		return owner
+	}
+	return scopeMagic + string(binary.BigEndian.AppendUint32(nil, uint32(len(x.scope)))) + x.scope + owner
 }
 
 const (
@@ -85,6 +189,54 @@ type Server struct {
 	// recovered is closed when Serve has read what the previous
 	// instance left.
 	recovered chan struct{}
+
+	// whole is the export of a connection that has no other, and
+	// exports has those of the connections that have.
+	whole   *export
+	exports sync.Map // uint64 (rpc.Call.Conn) -> *export
+}
+
+// connect is called for every new connection.
+func (s *Server) connect(conn uint64, c net.Conn) error {
+	if s.cfg.Export == nil {
+		return nil
+	}
+	// By the clock of the network, whatever clock the server was given.
+	if err := c.SetDeadline(time.Now().Add(s.cfg.ExportTimeout)); err != nil {
+		return err
+	}
+	x, err := s.cfg.Export(c)
+	if err != nil {
+		return err
+	}
+	// The requests have no deadline.
+	if err := c.SetDeadline(time.Time{}); err != nil {
+		return err
+	}
+	if x == nil {
+		return nil
+	}
+	root := x.Root
+	if root == 0 {
+		root = vfs.RootIno
+	}
+	e := &export{root: root, readOnly: x.ReadOnly, handles: s.fs.Handles().Bound(root)}
+	if x.Cred != nil {
+		cred := *x.Cred
+		cred.Groups = slices.Clone(cred.Groups)
+		e.cred = &cred
+	}
+	e.scope = scopeOf(e.root, e.cred, e.readOnly)
+	s.exports.Store(conn, e)
+	return nil
+}
+
+// exportOf returns what the connection of a call gets.
+func (s *Server) exportOf(conn uint64) *export {
+	if x, ok := s.exports.Load(conn); ok {
+		return x.(*export)
+	}
+	return s.whole
 }
 
 // NewServer returns a server for a file system.
@@ -101,6 +253,9 @@ func NewServer(fs *vfs.FS, cfg Config) *Server {
 	if cfg.LeaseTime == 0 {
 		cfg.LeaseTime = 90 * time.Second
 	}
+	if cfg.ExportTimeout == 0 {
+		cfg.ExportTimeout = 10 * time.Second
+	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
@@ -115,6 +270,7 @@ func NewServer(fs *vfs.FS, cfg Config) *Server {
 		recorded:  make(map[string]bool),
 		recovered: make(chan struct{}),
 		owner:     fmt.Sprintf("nfs4s3-%016x", fs.ID()),
+		whole:     &export{root: vfs.RootIno, handles: fs.Handles()},
 	}
 	// crypto/rand.Read never fails.
 	_, _ = rand.Read(s.writeVerifier[:])
@@ -324,6 +480,8 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 		Program:       Program,
 		Version:       Version,
 		Handler:       s.Handle,
+		OnConnect:     s.connect,
+		OnDisconnect:  func(conn uint64) { s.exports.Delete(conn) },
 		MaxRecordSize: int(s.maxRequestSize()),
 		MaxConcurrent: int(s.cfg.Slots),
 		DrainTimeout:  s.cfg.DrainTimeout,
@@ -363,8 +521,11 @@ type compound struct {
 	*Server
 	ctx  context.Context
 	cred vfs.Cred
-	d    *xdr.Decoder
-	e    *xdr.Encoder
+	// export is what the connection of the request gets of the file
+	// system.
+	export *export
+	d      *xdr.Decoder
+	e      *xdr.Encoder
 
 	// detail is what the current operation says about itself for
 	// Config.Observe.
@@ -428,12 +589,16 @@ func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.Acce
 	}
 	c := &compound{Server: s, ctx: ctx, d: d, e: xdr.NewEncoder(make([]byte, 0, 512)), ops: ops, requestSize: len(call.Args), args: call.Args}
 	c.principal = principal{flavor: call.Cred.Flavor, uid: call.Cred.UID, gid: call.Cred.GID}
-	switch call.Cred.Flavor {
-	case rpc.AuthSys:
+	c.export = s.exportOf(call.Conn)
+	switch {
+	case c.export.cred != nil:
+		c.cred = *c.export.cred
+	case call.Cred.Flavor == rpc.AuthSys:
 		c.cred = vfs.Cred{UID: call.Cred.UID, GID: call.Cred.GID, Groups: call.Cred.GIDs}
 	default:
 		c.cred = vfs.Cred{UID: nobody, GID: nobody}
 	}
+	c.cred.ReadOnly = c.export.readOnly
 	e := c.e
 	e.Uint32(OK)
 	e.Opaque(tag)
@@ -652,6 +817,8 @@ func (c *compound) status(err error) uint32 {
 		return ErrNospc
 	case errors.Is(err, vfs.ErrCrossDevice):
 		return ErrXdev
+	case errors.Is(err, vfs.ErrReadOnly):
+		return ErrRofs
 	case errors.Is(err, vfs.ErrNoXattr):
 		return ErrNoxattr
 	case errors.Is(err, vfs.ErrXattrTooBig):

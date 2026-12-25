@@ -20,6 +20,7 @@ var (
 	ErrNoXattr     = errors.New("vfs: no such extended attribute")     // ENODATA
 	ErrXattrTooBig = errors.New("vfs: extended attribute too large")   // E2BIG
 	ErrCrossDevice = errors.New("vfs: not in the same directory tree") // EXDEV
+	ErrReadOnly    = errors.New("vfs: read-only file system")          // EROFS
 	ErrStale       = errors.New("vfs: stale file handle")              // ESTALE
 	ErrBadHandle   = errors.New("vfs: malformed file handle")          // EBADHANDLE
 	ErrNotSymlink  = errors.New("vfs: not a symbolic link")            // EINVAL for readlink

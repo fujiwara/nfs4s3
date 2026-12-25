@@ -108,6 +108,7 @@ const (
 	ErrAccess               uint32 = 13
 	ErrExist                uint32 = 17
 	ErrXdev                 uint32 = 18
+	ErrRofs                 uint32 = 30
 	ErrNotdir               uint32 = 20
 	ErrIsdir                uint32 = 21
 	ErrInval                uint32 = 22

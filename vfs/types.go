@@ -81,6 +81,11 @@ type Cred struct {
 	// only name the owner of what is created. Only such a caller may
 	// give a name to a file that was created without one.
 	Checked bool
+
+	// ReadOnly says that whoever calls may change nothing: every call
+	// that would fails with ErrReadOnly, whatever the modes allow, and
+	// Access grants no writing.
+	ReadOnly bool
 }
 
 func (c Cred) isRoot() bool { return c.UID == 0 || c.Checked }

@@ -112,6 +112,14 @@ func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (
 	if opts.LeaseTime != 0 && opts.LeaseTime < time.Second {
 		return errors.New("the lease time must be at least a second")
 	}
+	if f, ok := opts.Frontend.(*NFS); ok && f != nil {
+		opts.Frontend = *f
+	}
+	// What can be said before the file system is taken from another
+	// server is said here.
+	if err := opts.checkExport(); err != nil {
+		return err
+	}
 	async := map[string]vfs.Async{"namespace": vfs.AsyncNamespace, "all": vfs.AsyncAll}[opts.Async]
 	if async != vfs.AsyncNone {
 		if opts.AsyncInterval <= 0 {
@@ -302,18 +310,24 @@ func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (
 			func(ctx context.Context) (vfs.GCStats, error) { return fs.GC(ctx, gcOpts) },
 		)
 	}
-	front := opts.Frontend
-	if front == nil {
-		// Where the file system is, for the log.
-		where := []any{"fs-id", opts.FSID}
-		if opts.Bucket != "" {
-			where = []any{"bucket", opts.Bucket, "fs-id", opts.FSID}
-		}
+	// Where the file system is, for the log.
+	where := []any{"fs-id", opts.FSID}
+	if opts.Bucket != "" {
+		where = []any{"bucket", opts.Bucket, "fs-id", opts.FSID}
+	}
+	var front Frontend
+	switch f := opts.Frontend.(type) {
+	case NFS:
+		f.opts, f.where = opts, where
+		front = f
+	case nil:
 		if opts.FuseMount != "" {
 			front = fuseFrontend{opts: opts, where: where}
 		} else {
-			front = nfsFrontend{opts: opts, where: where}
+			front = NFS{opts: opts, where: where}
 		}
+	default:
+		front = f
 	}
 	// Being asked to stop while still starting is not a failure.
 	if err := front.Serve(ctx, fs, env); err != nil && !(errors.Is(err, context.Canceled) && ctx.Err() != nil) {

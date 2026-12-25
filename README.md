@@ -97,7 +97,18 @@ Clients keep their open files and locks across a restart of the server: after a 
 
 Only one server may serve a file system. A second `serve` for the same bucket and file system ID fails while the first has not stopped, and says where it runs. A server that was killed can be started again where it ran: on the same host, or wherever `--node-id` is the same. Elsewhere, or to replace a server that still runs, start with `--takeover`, and the first one stops.
 
-Users are identified by the numeric UID and GID the client sends (AUTH_SYS), so restrict who can reach the port. UID 0 is mapped to 65534 unless `--no-root-squash` is given.
+Users are identified by the numeric UID and GID the client sends (AUTH_SYS), so restrict who can reach the port.
+
+A server can show its clients less than the whole file system: one directory as the root, one user for every request, or no writing.
+
+```console
+$ nfs4s3 --bucket my-bucket --fs-id fs1 serve --export-root /projects/a --export-uid 1000 --export-gid 1000 --read-only
+```
+
+- Clients reach nothing above `--export-root`, whatever file handle they send, and are the user of `--export-uid` and `--export-gid`, whatever they send.
+- Every connection gets the same, and anyone who reaches the port connects: this limits what a client can do, not who is one. A command of its own can decide [for each connection](#nfs-behind-tls-and-a-part-of-the-file-system-for-each-client), behind TLS.
+- The directory must exist when the server starts. Only one server has a file system, also when it is read-only.
+- Clients mount again after the server is started with other values of these: they are other clients then, and with another root their file handles are of no use. UID 0 is mapped to 65534 unless `--no-root-squash` is given.
 
 `--dir` names a local directory for the working copy of the metadata and for the cache of file data (default: a directory in the user's cache directory). Its content is replaced at every start, so it needs no backup.
 
@@ -209,6 +220,9 @@ $ curl -X POST http://127.0.0.1:9090/promote    # or: kill -USR1 <pid>
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--fuse-mount` | | Mount the file system at this directory through FUSE, on this host, instead of serving NFS |
+| `--export-root` | | Serve this directory of the file system as the root; clients reach nothing above it. NFS only |
+| `--export-uid`, `--export-gid` | | Act as this user for every request, whatever the client sends. NFS only |
+| `--read-only` | off | Refuse every change by clients. NFS only |
 | `--takeover` | off | Take the file system over although its server has not stopped, which stops it if it still runs. Needed after a server was killed and is started on another node. Also for `gc` and `init` |
 | `--node-id` | the name of the host | A name for where the server runs, such as a UUID kept on the host. After a kill, a start with the same name needs no `--takeover`. Set it where the name of the host changes or is shared, as in containers |
 | `--async` | `none` | Which changes are acknowledged before they are in S3; see [Acknowledging before S3 has it](#acknowledging-before-s3-has-it) |
@@ -297,6 +311,35 @@ opts.Frontend = myFrontend{} // Serve(ctx context.Context, fs *vfs.FS, env *serv
 
 The server then neither listens for NFS nor mounts. The front end calls the file system from the process of the server, keeps what its protocol has beyond those calls (open files, locks, paths), and calls `env.Fenced` when a call fails with `metastore.ErrFenced`.
 
+### NFS behind TLS, and a part of the file system for each client
+
+The NFS front end takes a listener and a function that says what each connection gets ([ADR 0050](docs/ADR/0050-exports-per-connection.md)): a directory as the root, credentials that every request acts as, read-only, or an error, which closes the connection. With a listener of `crypto/tls` the function sees the certificate of the peer.
+
+```go
+opts.Frontend = server.NFS{
+	Listen: func() (net.Listener, error) { return tls.Listen("tcp", ":2049", tlsConfig) },
+	Export: func(conn net.Conn) (*nfs4.Export, error) {
+		tc := conn.(*tls.Conn)
+		if err := tc.Handshake(); err != nil { // within 10 s, or the connection is closed
+			return nil, err
+		}
+		tenant, ok := tenants[tc.ConnectionState().PeerCertificates[0].Subject.CommonName]
+		if !ok {
+			return nil, errors.New("unknown client")
+		}
+		return &nfs4.Export{
+			Root:     tenant.dir, // the inode of a directory
+			Cred:     &vfs.Cred{UID: tenant.uid, GID: tenant.gid},
+			ReadOnly: tenant.readOnly,
+		}, nil
+	},
+}
+```
+
+- The clients of such a connection reach nothing above or beside their root, whatever file handle they send, and are who the function says, whatever they send.
+- The client speaks plain NFS to a program on its own host that makes the TLS connection, such as `stunnel`, as the mount helper of Amazon EFS does. This is not RPC over TLS (RFC 9289).
+- What a root does not keep in is in the [known issues](docs/known-issues.md#packages).
+
 ## Development
 
 ```console
@@ -305,6 +348,7 @@ $ make bench         # commit benchmark of the metadata store
 $ make test-linux-client  # mount the server from a Linux VM and run git on it
 $ make test-pynfs         # run the pynfs NFSv4.1 protocol tests against the server
 $ make test-linux-client CLIENT=alma-9  # the same with another distribution
+$ make test-linux-export  # mount parts of one file system behind TLS, by client certificate, from the Linux VM
 $ make test-freebsd-client  # the same from a FreeBSD VM
 $ make test-macos-client  # the same on a Mac, with its own client
 $ make test-pjdfstest     # run pjdfstest (POSIX semantics) on a mount in the Linux VM
@@ -322,7 +366,7 @@ CI runs `make test` and `make test-tla` on every push. The tests with a client, 
 
 `make test-linux-client` boots an Ubuntu 24.04 cloud image in QEMU, which it downloads into `.cache/` the first time. It needs `docker`, `qemu-system-x86_64` with KVM, `curl` and `python3`, and no root. `CLIENT` chooses another distribution, and with it another kernel: `ubuntu-26.04`, `alma-9`, `alma-10` (AlmaLinux, for the kernels of RHEL) or `al2023` (Amazon Linux 2023). `NFS_VERS=4.2` mounts with NFSv4.2 instead of 4.1, here and in the other tests that run in this virtual machine, and adds checks of holes in files. `make test-freebsd-client` does the same from FreeBSD 15, whose NFSv4.1 client was written independently of the one of Linux; it also needs `xz`.
 
-`make test-linux-client` also kills and restarts the server while a process in the VM holds a file open and locked, and checks that the client reclaims both. `make test-pjdfstest` runs [pjdfstest](https://github.com/pjd/pjdfstest) in the same VM, `make test-cthon` the Connectathon suite (cthon04: its basic, general, special and lock tests), and `make test-xfstests` the tests of [xfstests](https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git) for NFS in the group `quick`, and `make test-nfstest` the POSIX and lock tests of [NFStest](https://wiki.linux-nfs.org/wiki/index.php/NFStest). pjdfstest, NFStest and xfstests pass when exactly the tests listed at the end of their scripts fail. The group of xfstests takes an hour and a half in one virtual machine; `XFSTESTS_SHARD=2/4` runs the second of four parts of it, and the `long test` workflow runs the four parts as jobs of their own. `make test-fuse-xfstests` runs the same group on FUSE mounts, with a server inside the virtual machine for every mount; a part of it takes half an hour. `make test-macos-client` runs on a Mac, without a virtual machine and without docker: it starts the S3 server and the server there and mounts `127.0.0.1`. `scripts/macos-client-check.sh SERVER` does the checks alone, against a server that is running elsewhere. What macOS does not get through is in the [known issues](docs/known-issues.md).
+`make test-linux-client` also kills and restarts the server while a process in the VM holds a file open and locked, and checks that the client reclaims both. It ends with mounts of a server that is started with `--export-root`, `--export-uid` and `--export-gid`, and with `--read-only`. `make test-linux-export` starts a server that terminates TLS and gives each client what its certificate says (`internal/testutil/exportserver`), and mounts it in the VM through `stunnel` as several clients at a time. `make test-pjdfstest` runs [pjdfstest](https://github.com/pjd/pjdfstest) in the same VM, `make test-cthon` the Connectathon suite (cthon04: its basic, general, special and lock tests), and `make test-xfstests` the tests of [xfstests](https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git) for NFS in the group `quick`, and `make test-nfstest` the POSIX and lock tests of [NFStest](https://wiki.linux-nfs.org/wiki/index.php/NFStest). pjdfstest, NFStest and xfstests pass when exactly the tests listed at the end of their scripts fail. The group of xfstests takes an hour and a half in one virtual machine; `XFSTESTS_SHARD=2/4` runs the second of four parts of it, and the `long test` workflow runs the four parts as jobs of their own. `make test-fuse-xfstests` runs the same group on FUSE mounts, with a server inside the virtual machine for every mount; a part of it takes half an hour. `make test-macos-client` runs on a Mac, without a virtual machine and without docker: it starts the S3 server and the server there and mounts `127.0.0.1`. `scripts/macos-client-check.sh SERVER` does the checks alone, against a server that is running elsewhere. What macOS does not get through is in the [known issues](docs/known-issues.md).
 
 Every test in the VM ends with `nfs4s3 fsck --verify-data`, a `nfs4s3 gc`, and the check again; a problem fails the test.
 

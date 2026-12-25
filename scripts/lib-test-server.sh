@@ -130,9 +130,13 @@ start_nfs() {
     run_nfs
 }
 
+# nfs_restart_args is more arguments of serve, from whoever asked for the
+# last restart.
+nfs_restart_args=()
+
 # run_nfs starts the server and waits until it accepts connections.
 run_nfs() {
-    "$work/nfs4s3" "${nfs_common[@]}" --log-level "${LOG_LEVEL:-info}" --log-format text serve --listen "127.0.0.1:$nfs_port" "${nfs_serve_args[@]}" \
+    "$work/nfs4s3" "${nfs_common[@]}" --log-level "${LOG_LEVEL:-info}" --log-format text serve --listen "127.0.0.1:$nfs_port" "${nfs_serve_args[@]}" "${nfs_restart_args[@]}" \
         >>"$work/server.log" 2>&1 &
     nfs_pid=$!
     echo "$nfs_pid" >"$work/nfs.pid"
@@ -174,9 +178,13 @@ restart_nfs() {
 # cannot reach the process, in a container or a virtual machine with $work
 # or a way to create files in it, ask for a restart. Run it in the
 # background, in the shell that started the server.
+#
+# What the file holds is more arguments of serve, split at spaces, for the
+# server that starts: until the next restart, which has its own or none.
 serve_restarts() {
     while true; do
         if [ -e "$work/restart-request" ]; then
+            read -r -a nfs_restart_args <"$work/restart-request" || true
             rm -f "$work/restart-request"
             # Answer also when the server did not come back: whoever
             # asked would wait for ever, and finds out soon enough.

@@ -8,6 +8,9 @@ package vfs
 // read them, and whoever may write it, or owns it, may change them. So the
 // attributes follow a change of the mode or of the owner of the file.
 func permits(cred Cred, n *inode, mask uint32) uint32 {
+	if cred.ReadOnly {
+		mask &^= AccessWrite
+	}
 	if file := n.governs; file != nil {
 		got := permits(cred, file, AccessRead|AccessWrite)
 		if cred.UID == file.UID {

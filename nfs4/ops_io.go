@@ -121,6 +121,10 @@ func (c *compound) opOpen() uint32 {
 	if share == 0 || share > shareAccessBoth || deny > shareAccessBoth {
 		return ErrInval
 	}
+	if c.cred.ReadOnly && (share&shareAccessWrite != 0 || openType == openCreate) {
+		// Said here, and not as a lack of permission on the file.
+		return ErrRofs
+	}
 	switch claim {
 	case claimNull, claimFH, claimPrevious:
 		c.state.mu.Lock()

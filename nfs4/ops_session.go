@@ -1,9 +1,10 @@
 package nfs4
 
 import (
+	"slices"
+
 	"github.com/fujiwara/nfs4s3/rpc"
 	"github.com/fujiwara/nfs4s3/xdr"
-	"slices"
 )
 
 func decodeVerifier(d *xdr.Decoder) (v verifier) {
@@ -87,6 +88,9 @@ func (c *compound) opExchangeID() uint32 {
 	if owner == "" {
 		return ErrInval
 	}
+	// A client of an export is another client than one of the same
+	// name elsewhere.
+	owner = c.export.clientOwner(owner)
 	// The server accepts the flags it knows and ignores the rest that
 	// the protocol defines; it refuses bits outside of them.
 	const knownFlags = 0x40070103
@@ -131,7 +135,7 @@ func (c *compound) opExchangeID() uint32 {
 		if old := t.unconfirmed[owner]; old != nil {
 			t.removeClient(old)
 		}
-		cl = t.newClient(owner, v, c.principal, now)
+		cl = t.newClient(owner, c.export.scope, v, c.principal, now)
 		t.unconfirmed[owner] = cl
 	default:
 		// The client asks for its client ID again.
@@ -189,7 +193,7 @@ func (c *compound) opCreateSession() uint32 {
 	t.mu.Lock()
 	defer c.unlockState()
 	cl := t.clients[clientID]
-	if cl == nil {
+	if cl == nil || cl.scope != c.export.scope {
 		return ErrStaleClientid
 	}
 	switch {
@@ -262,7 +266,7 @@ func (c *compound) opDestroySession() uint32 {
 	// Which also deletes the stored results of the session.
 	defer c.unlockState()
 	s := t.sessions[id]
-	if s == nil {
+	if s == nil || s.client.scope != c.export.scope {
 		return ErrBadsession
 	}
 	t.removeSession(s)
@@ -278,7 +282,7 @@ func (c *compound) opDestroyClientid() uint32 {
 	t.mu.Lock()
 	defer c.unlockState()
 	cl := t.clients[id]
-	if cl == nil {
+	if cl == nil || cl.scope != c.export.scope {
 		return ErrStaleClientid
 	}
 	if cl.hasState() {
@@ -297,13 +301,14 @@ func (c *compound) opBindConnToSession() uint32 {
 	}
 	t := c.state
 	t.mu.Lock()
-	_, ok := t.sessions[id]
+	s, ok := t.sessions[id]
+	ok = ok && s.client.scope == c.export.scope
 	t.mu.Unlock()
 	if !ok {
 		return ErrBadsession
 	}
-	// Any connection may be used for a session, so there is nothing to
-	// record.
+	// Any connection of the export of its client may be used for a
+	// session, so there is nothing to record.
 	c.e.Fixed(id[:])
 	switch dir {
 	case cdfc4Fore:
@@ -361,6 +366,10 @@ func (c *compound) opSequence() uint32 {
 		if tags := t.dead[id][slotID]; tags != nil {
 			c.log.Debug("a request for a session of an earlier instance matches no stored result", "slot", slotID, "sequence", seq, "stored", len(tags))
 		}
+		return ErrBadsession
+	}
+	if s.client.scope != c.export.scope {
+		// A session of a client of another export.
 		return ErrBadsession
 	}
 	if slotID >= uint32(len(s.slots)) {

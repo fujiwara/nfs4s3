@@ -2,12 +2,20 @@ package server_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"math/big"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -411,5 +419,153 @@ func TestFrontendEnds(t *testing.T) {
 				t.Errorf("Serve ended with %v", err)
 			}
 		})
+	}
+}
+
+// testCert returns a certificate that signs itself, for the given name.
+func testCert(t *testing.T, name string) tls.Certificate {
+	t.Helper()
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: name},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		DNSNames:     []string{name},
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, pub, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+}
+
+// TestNFSFrontend: the NFS front end with a listener and exports of the
+// caller: TLS in front of NFS, and what a connection gets, or that it gets
+// nothing, decided by the certificate of its peer.
+func TestNFSFrontend(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	disk, objects := memstore.NewDisk(), objstore.NewMemory()
+	formatting := memstore.Open(disk)
+	if err := vfs.Mkfs(ctx, formatting, vfs.MkfsOptions{Mode: 0o1777}); err != nil {
+		t.Fatal(err)
+	}
+	if err := formatting.Close(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	serverCert := testCert(t, "server")
+	var mu sync.Mutex
+	exported := map[string]*nfs4.Export{}
+	listening := make(chan net.Addr, 1)
+	reader := sdkmetric.NewManualReader()
+	opts := server.Options{
+		FSID:   "own",
+		Logger: slog.New(slog.DiscardHandler),
+		// Not where the server listens: the front end has a listener.
+		Listen:        "256.0.0.1:0",
+		FlushInterval: time.Second,
+		MetricReader:  reader,
+		OnListen:      func(addr net.Addr) { listening <- addr },
+		// A pointer is the same front end.
+		Frontend: &server.NFS{
+			Listen: func() (net.Listener, error) {
+				return tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+					Certificates: []tls.Certificate{serverCert},
+					ClientAuth:   tls.RequireAnyClientCert,
+				})
+			},
+			Export: func(conn net.Conn) (*nfs4.Export, error) {
+				tc, ok := conn.(*tls.Conn)
+				if !ok {
+					return nil, fmt.Errorf("a connection of type %T", conn)
+				}
+				if err := tc.HandshakeContext(ctx); err != nil {
+					return nil, err
+				}
+				name := tc.ConnectionState().PeerCertificates[0].Subject.CommonName
+				if name == "stranger" {
+					return nil, errors.New("not one of ours")
+				}
+				x := &nfs4.Export{ReadOnly: name == "reader"}
+				mu.Lock()
+				exported[name] = x
+				mu.Unlock()
+				return x, nil
+			},
+		},
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- server.Serve(ctx, opts, func(context.Context, *server.Env) (*server.Stores, error) {
+			return &server.Stores{Meta: memstore.Open(disk), Objects: objects}, nil
+		})
+	}()
+	var addr net.Addr
+	select {
+	case addr = <-listening:
+	case err := <-done:
+		t.Fatalf("Serve ended before it listened: %v", err)
+	case <-time.After(time.Minute):
+		t.Fatal("the server does not listen")
+	}
+
+	// The NULL procedure of NFS, which a client calls first.
+	call := func(name string) error {
+		t.Helper()
+		conn, err := tls.Dial("tcp", addr.String(), &tls.Config{
+			Certificates:       []tls.Certificate{testCert(t, name)},
+			InsecureSkipVerify: true, // a test certificate that signs itself
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := rpc.NewClient(conn, nfs4.Program, nfs4.Version)
+		defer c.Close()
+		_, err = c.Call(0, nil)
+		return err
+	}
+	for _, name := range []string{"writer", "reader"} {
+		if err := call(name); err != nil {
+			t.Errorf("a call of %s: %v", name, err)
+		}
+	}
+	if err := call("stranger"); err == nil {
+		t.Error("a peer that gets no export was answered")
+	}
+	mu.Lock()
+	if len(exported) != 2 || exported["writer"] == nil || exported["writer"].ReadOnly || exported["reader"] == nil || !exported["reader"].ReadOnly {
+		t.Errorf("the exports that were asked for: %v", exported)
+	}
+	mu.Unlock()
+
+	// It is the NFS front end of the server, with its metrics.
+	var rm metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &rm); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			found = found || m.Name == "nfs4s3.nfs.clients"
+		}
+	}
+	if !found {
+		t.Error("no metrics of the state of NFS")
+	}
+	stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Serve ended with %v", err)
+		}
+	case <-time.After(time.Minute):
+		t.Fatal("Serve did not return")
 	}
 }
