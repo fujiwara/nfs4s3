@@ -696,7 +696,7 @@ func (f *FS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (n uin
 				return err
 			}
 		}
-		if in.WriteFlags&fuse.WRITE_CACHE == 0 && in.Flags&syscall.O_DIRECT != 0 {
+		if in.WriteFlags&fuse.WRITE_CACHE == 0 && in.Flags&openDirect != 0 {
 			// A write that went past the page cache. The kernel
 			// drops the pages it has of that range when such a
 			// write returns to the program, and not when one

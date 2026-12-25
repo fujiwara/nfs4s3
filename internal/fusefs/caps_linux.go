@@ -1,6 +1,10 @@
 package fusefs
 
-import "github.com/hanwen/go-fuse/v2/fuse"
+import (
+	"syscall"
+
+	"github.com/hanwen/go-fuse/v2/fuse"
+)
 
 // What is asked of the kernel beyond the defaults of the library.
 //
@@ -20,3 +24,6 @@ import "github.com/hanwen/go-fuse/v2/fuse"
 // program submitted together on a file opened with O_DIRECT one after the
 // other, each when the one before was answered.
 const capabilities = fuse.CAP_WRITEBACK_CACHE | fuse.CAP_HANDLE_KILLPRIV_V2 | fuse.CAP_EXPORT_SUPPORT | fuse.CAP_ASYNC_DIO
+
+// The flag of a write that says that its file is open for direct I/O.
+const openDirect = syscall.O_DIRECT
