@@ -123,3 +123,20 @@ func (o *Observed) List(ctx context.Context, prefix string) iter.Seq2[ObjectInfo
 		o.observe(Request{OpList, -1, time.Since(start), failed})
 	}
 }
+
+// Attempt is one HTTP request to S3.
+type Attempt struct {
+	// Operation is the name of the S3 API, such as PutObject or
+	// UploadPart.
+	Operation string
+	// Number is 1 for the first attempt of a call and counts its
+	// retries from 2. It is 0 if the SDK did not say.
+	Number int
+	// Status is the HTTP status of the response, and 0 without one.
+	Status int
+	// Err is why there was no response.
+	Err error
+	// Duration is the time until the response began or the request
+	// failed.
+	Duration time.Duration
+}

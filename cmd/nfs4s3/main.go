@@ -7,12 +7,13 @@ import (
 	"os/signal"
 
 	app "github.com/fujiwara/nfs4s3"
+	"github.com/fujiwara/nfs4s3/server"
 )
 
 func main() {
 	// Until the flags are read, and for what goes wrong while reading
 	// them: JSON on the standard error output, as later.
-	if logger, err := app.NewLogger(os.Stderr, "", ""); err == nil {
+	if logger, err := server.NewLogger(os.Stderr, "", ""); err == nil {
 		slog.SetDefault(logger)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), signals()...)

@@ -1,4 +1,4 @@
-package nfs4s3
+package server
 
 import (
 	"context"
@@ -16,14 +16,13 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 
 	"github.com/fujiwara/nfs4s3/blockcache"
-	"github.com/fujiwara/nfs4s3/metastore/sqlitestore"
 	"github.com/fujiwara/nfs4s3/nfs4"
 	"github.com/fujiwara/nfs4s3/objstore"
 	"github.com/fujiwara/nfs4s3/vfs"
 )
 
-// meterName is the instrumentation scope of the metrics of the server.
-const meterName = "github.com/fujiwara/nfs4s3"
+// MeterName is the instrumentation scope of the metrics of the server.
+const MeterName = "github.com/fujiwara/nfs4s3"
 
 // otlpConfigured reports whether the environment asks for metrics to be
 // exported with OTLP, in the variables that OpenTelemetry defines.
@@ -51,7 +50,7 @@ func otlpConfigured() (bool, error) {
 // when nothing asks for them. The exporter is configured by the
 // OTEL_EXPORTER_OTLP_* variables of the environment. The reader, if any,
 // is an additional one, for tests.
-func newMeterProvider(ctx context.Context, o ServeOptions) (*sdkmetric.MeterProvider, error) {
+func newMeterProvider(ctx context.Context, o Options) (*sdkmetric.MeterProvider, error) {
 	reader := o.MetricReader
 	export, err := otlpConfigured()
 	if err != nil {
@@ -115,7 +114,7 @@ var durationBuckets = func() []float64 {
 }()
 
 func newMetrics(provider metric.MeterProvider) (*metrics, error) {
-	m := &metrics{meter: provider.Meter(meterName)}
+	m := &metrics{meter: provider.Meter(MeterName)}
 	var errs []error
 	counter := func(name, desc, unit string) metric.Int64Counter {
 		c, err := m.meter.Int64Counter(name, metric.WithDescription(desc), metric.WithUnit(unit))
@@ -353,33 +352,4 @@ func (m *metrics) watch(fs *vfs.FS, srv *nfs4.Server, metaStats func() MetaStats
 		return nil
 	}, instruments...)
 	return err
-}
-
-// watchStandby registers the metrics of a server that stands by, and
-// returns what removes them when it takes over.
-func (m *metrics) watchStandby(f *sqlitestore.Follower) (func(), error) {
-	generation, err1 := m.meter.Int64ObservableGauge("nfs4s3.standby.generation",
-		metric.WithDescription("The generation of the metadata that the standby follows, or 0."), metric.WithUnit("1"))
-	restored, err2 := m.meter.Int64ObservableGauge("nfs4s3.standby.restored",
-		metric.WithDescription("1 when the standby has a copy of the metadata of that generation."), metric.WithUnit("1"))
-	txid, err3 := m.meter.Int64ObservableGauge("nfs4s3.standby.txid",
-		metric.WithDescription("The last transaction of the metadata that the standby applied."), metric.WithUnit("1"))
-	if err := errors.Join(err1, err2, err3); err != nil {
-		return nil, err
-	}
-	reg, err := m.meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
-		st := f.Status()
-		o.ObserveInt64(generation, int64(st.Generation))
-		if st.Restored {
-			o.ObserveInt64(restored, 1)
-		} else {
-			o.ObserveInt64(restored, 0)
-		}
-		o.ObserveInt64(txid, int64(st.TXID))
-		return nil
-	}, generation, restored, txid)
-	if err != nil {
-		return nil, err
-	}
-	return func() { _ = reg.Unregister() }, nil
 }

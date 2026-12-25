@@ -34,7 +34,7 @@ func NewMemory() *Memory {
 }
 
 func (m *Memory) Put(ctx context.Context, key string, body io.Reader, opts PutOptions) (string, error) {
-	if err := opts.validate(); err != nil {
+	if err := opts.Validate(); err != nil {
 		return "", err
 	}
 	if err := ctx.Err(); err != nil {

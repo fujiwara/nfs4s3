@@ -105,7 +105,7 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 
 ## Object store
 
-- **A large conditional single-part PUT that fails early can break the connection** on some servers; see the comment on `S3.Put`.
+- **A large conditional single-part PUT that fails early can break the connection** on some servers; see the comment on `Put` of the store on S3.
 - **Only the start of a response has a timeout** (30 s). A server that stops in the middle of a response body holds a read until its caller gives up; the block cache does after a minute, other readers have no limit of their own.
 - **A start leaves an empty object behind** in the directory of the generation it restored: the seal that stops the writer it replaced (ADR 0022). Nothing removes them.
 - **A server older than ADR 0022 must not take over from a newer one** while that one may still run: it does not seal, and the newer one no longer looks at the head when it commits. **Nor one older than ADR 0032 while the head names a chain**: it would restore from the last directory alone.

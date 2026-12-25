@@ -1,4 +1,4 @@
-package nfs4s3
+package server
 
 import (
 	"fmt"

@@ -1,4 +1,4 @@
-package nfs4s3_test
+package server_test
 
 import (
 	"context"
@@ -15,12 +15,12 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/alecthomas/kong"
-	"github.com/fujiwara/nfs4s3"
 	"github.com/fujiwara/nfs4s3/metastore"
 	"github.com/fujiwara/nfs4s3/metastore/memstore"
 	"github.com/fujiwara/nfs4s3/nfs4"
 	"github.com/fujiwara/nfs4s3/objstore"
 	"github.com/fujiwara/nfs4s3/rpc"
+	"github.com/fujiwara/nfs4s3/server"
 	"github.com/fujiwara/nfs4s3/vfs"
 )
 
@@ -30,7 +30,7 @@ type ownServer struct {
 	disk    *memstore.Disk
 	meta    *memstore.Store
 	objects objstore.Store
-	env     *nfs4s3.ServeEnv
+	env     *server.Env
 	addr    string
 	admin   string
 	reader  *sdkmetric.ManualReader
@@ -55,7 +55,7 @@ func startOwnServer(t *testing.T, ctx context.Context) *ownServer {
 		t.Fatal(err)
 	}
 	addr, admin := make(chan net.Addr, 1), make(chan net.Addr, 1)
-	opts := nfs4s3.ServeOptions{
+	opts := server.Options{
 		FSID:          "own",
 		Logger:        slog.New(slog.DiscardHandler),
 		Listen:        "127.0.0.1:0",
@@ -68,10 +68,10 @@ func startOwnServer(t *testing.T, ctx context.Context) *ownServer {
 		MetricReader:  s.reader,
 	}
 	go func() {
-		s.done <- nfs4s3.Serve(ctx, opts, func(_ context.Context, env *nfs4s3.ServeEnv) (*nfs4s3.Stores, error) {
+		s.done <- server.Serve(ctx, opts, func(_ context.Context, env *server.Env) (*server.Stores, error) {
 			s.env = env
 			s.meta = memstore.Open(s.disk)
-			return &nfs4s3.Stores{Meta: s.meta, Objects: objstore.NewObserved(s.objects, env.ObserveRequest)}, nil
+			return &server.Stores{Meta: s.meta, Objects: objstore.NewObserved(s.objects, env.ObserveRequest)}, nil
 		})
 	}()
 	// The addresses come after the stores were opened, so env and meta
@@ -200,12 +200,12 @@ func TestServeOnOwnStoresFenced(t *testing.T) {
 // TestServeOpenFails: what open returns is what Serve returns.
 func TestServeOpenFails(t *testing.T) {
 	failed := errors.New("no stores")
-	err := nfs4s3.Serve(t.Context(), nfs4s3.ServeOptions{FSID: "own", Logger: slog.New(slog.DiscardHandler)},
-		func(context.Context, *nfs4s3.ServeEnv) (*nfs4s3.Stores, error) { return nil, failed })
+	err := server.Serve(t.Context(), server.Options{FSID: "own", Logger: slog.New(slog.DiscardHandler)},
+		func(context.Context, *server.Env) (*server.Stores, error) { return nil, failed })
 	if !errors.Is(err, failed) {
 		t.Errorf("Serve: %v", err)
 	}
-	err = nfs4s3.Serve(t.Context(), nfs4s3.ServeOptions{}, nil)
+	err = server.Serve(t.Context(), server.Options{}, nil)
 	if err == nil || !strings.Contains(err.Error(), "ID of the file system") {
 		t.Errorf("Serve without an ID: %v", err)
 	}
@@ -215,8 +215,8 @@ func TestServeOpenFails(t *testing.T) {
 // has the flags of serve with their defaults, and none that are not flags.
 func TestServeOptionsEmbedded(t *testing.T) {
 	var cli struct {
-		FSID                string `name:"fs-id" required:""`
-		nfs4s3.ServeOptions `embed:""`
+		FSID           string `name:"fs-id" required:""`
+		server.Options `embed:""`
 	}
 	parser, err := kong.New(&cli)
 	if err != nil {
@@ -225,7 +225,7 @@ func TestServeOptionsEmbedded(t *testing.T) {
 	if _, err := parser.Parse([]string{"--fs-id", "own", "--cache-memory", "1MiB"}); err != nil {
 		t.Fatal(err)
 	}
-	o := cli.ServeOptions
+	o := cli.Options
 	if o.Listen != "0.0.0.0:2049" || o.GCGrace != time.Hour || o.HealthStall != 30*time.Second || o.CacheMemory != 1<<20 {
 		t.Errorf("parsed %+v", o)
 	}

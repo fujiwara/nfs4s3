@@ -1,4 +1,9 @@
-package nfs4s3
+// Package server is a server of a file system on stores that its caller
+// opens: the metrics, the admin endpoint, the file system, NFS or FUSE, and
+// the stop. The command nfs4s3 is this with S3 and SQLite; a command on other
+// stores is this with its own. The package does not import an
+// implementation of a store.
+package server
 
 import (
 	"context"
@@ -10,6 +15,7 @@ import (
 	"time"
 
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/metric"
 
 	"github.com/fujiwara/nfs4s3/blockcache"
 	"github.com/fujiwara/nfs4s3/fusefs"
@@ -44,8 +50,8 @@ type MetaStats struct {
 	PendingSince time.Time
 }
 
-// ServeEnv is what Serve gives to the function that opens the stores.
-type ServeEnv struct {
+// Env is what Serve gives to the function that opens the stores.
+type Env struct {
 	// Logger is the logger of the server.
 	Logger *slog.Logger
 	// Fenced is to be called when the metadata store finds, other than
@@ -62,21 +68,35 @@ type ServeEnv struct {
 	ObserveAttempt func(objstore.Attempt)
 	ObserveCommit  func(batches int, d time.Duration)
 
-	// metrics is nil when no metrics are exported.
-	metrics *metrics
-	// admin starts the admin endpoint before the server has the file
-	// system, and returns nil when there is none to start.
-	admin func() (*admin, error)
+	// Meter, if not nil, is where a store registers metrics of its own.
+	// It is nil when no metrics are exported.
+	Meter metric.Meter
+
+	waiting func(status func() string, promote func()) error
 }
+
+// Waiting says that the server waits before it opens the stores, as a
+// standby does, until promote is called. If there is an admin endpoint, it
+// is served from now on: /healthz answers with the status, and POST /promote
+// calls promote.
+func (e *Env) Waiting(status func() string, promote func()) error {
+	if e.waiting == nil {
+		return nil
+	}
+	return e.waiting(status, promote)
+}
+
+// ErrStopped is what the function that opens the stores returns when the
+// context ended while it waited to be told to open them. Serve then returns
+// without an error.
+var ErrStopped = errors.New("stopped while waiting")
 
 // Serve serves a file system over NFS, or mounts it through FUSE, until the
 // context ends. It calls open for the stores, after it has set up the
 // metrics, and closes the metadata store when it returns.
 //
-// The command nfs4s3 opens S3 and the metadata store on SQLite. A command
-// that keeps a file system elsewhere opens its own stores here; what they
-// must do is in the packages objstore and metastore.
-func Serve(ctx context.Context, opts ServeOptions, open func(context.Context, *ServeEnv) (*Stores, error)) (err error) {
+// What the stores must do is in the packages objstore and metastore.
+func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (*Stores, error)) (err error) {
 	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
@@ -108,7 +128,7 @@ func Serve(ctx context.Context, opts ServeOptions, open func(context.Context, *S
 	// A server that lost the file system to another one can only stop.
 	// The metadata store notices even when no request is being served.
 	fenced := func() { cancel(metastore.ErrFenced) }
-	env := &ServeEnv{Logger: logger, Fenced: fenced}
+	env := &Env{Logger: logger, Fenced: fenced}
 	// Metrics are measured when the environment says where to send them.
 	var m *metrics
 	provider, err := newMeterProvider(ctx, opts)
@@ -131,7 +151,7 @@ func Serve(ctx context.Context, opts ServeOptions, open func(context.Context, *S
 			return err
 		}
 		logger.Info("exporting metrics")
-		env.metrics = m
+		env.Meter = m.meter
 		env.ObserveRequest, env.ObserveAttempt, env.ObserveCommit = m.observeS3, m.observeAttempt, m.observeCommit
 	}
 	// The admin endpoint of a standby is there before the file system.
@@ -162,19 +182,22 @@ func Serve(ctx context.Context, opts ServeOptions, open func(context.Context, *S
 			stopEarlyAdmin()
 		}
 	}()
-	env.admin = func() (*admin, error) {
-		if opts.AdminListen == "" || adm != nil {
-			return adm, nil
+	env.waiting = func(status func() string, promote func()) error {
+		if opts.AdminListen == "" {
+			return nil
 		}
-		stop, err := listenAdmin()
-		if err != nil {
-			return nil, err
+		if adm == nil {
+			stop, err := listenAdmin()
+			if err != nil {
+				return err
+			}
+			stopEarlyAdmin = stop
 		}
-		stopEarlyAdmin = stop
-		return adm, nil
+		adm.setWaiting(status, promote)
+		return nil
 	}
 	stores, err := open(ctx, env)
-	if errors.Is(err, errStandbyStopped) {
+	if errors.Is(err, ErrStopped) {
 		logger.Info("shutting down")
 		return nil
 	}
@@ -342,7 +365,7 @@ func Serve(ctx context.Context, opts ServeOptions, open func(context.Context, *S
 
 // openCache creates the cache of the data read from the object store, or
 // returns nil when it is turned off.
-func openCache(objs objstore.Store, opts ServeOptions, logger *slog.Logger) (*blockcache.Cache, error) {
+func openCache(objs objstore.Store, opts Options, logger *slog.Logger) (*blockcache.Cache, error) {
 	if opts.CacheMemory <= 0 {
 		return nil, nil
 	}

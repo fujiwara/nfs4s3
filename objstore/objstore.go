@@ -77,7 +77,8 @@ type Store interface {
 	List(ctx context.Context, prefix string) iter.Seq2[ObjectInfo, error]
 }
 
-func (o PutOptions) validate() error {
+// Validate reports conditions that cannot be asked for together.
+func (o PutOptions) Validate() error {
 	if o.IfNoneMatch && o.IfMatch != "" {
 		return errors.New("objstore: IfNoneMatch and IfMatch are mutually exclusive")
 	}

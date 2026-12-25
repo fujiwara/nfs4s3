@@ -1,4 +1,4 @@
-package nfs4s3
+package server
 
 import (
 	"context"
@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fujiwara/nfs4s3/metastore/sqlitestore"
 	"github.com/fujiwara/nfs4s3/vfs"
 )
 
@@ -31,10 +30,18 @@ type admin struct {
 	pending func() time.Time
 	// gc runs the garbage collection.
 	gc func(ctx context.Context) (vfs.GCStats, error)
-	// following describes what a standby has, and promote tells it to
-	// take over. Nil in a server that did not start as a standby.
-	following func() sqlitestore.FollowerStatus
-	promote   func()
+	// waiting says what a server that waits for its stores, as a standby
+	// does, has, and promote tells it to take them. Nil in a server that
+	// did not wait.
+	waiting func() string
+	promote func()
+}
+
+// setWaiting tells that the server waits to be told to take the file system.
+func (a *admin) setWaiting(status func() string, promote func()) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.waiting, a.promote = status, promote
 }
 
 // setServing tells that the server has the file system.
@@ -75,14 +82,13 @@ func (a *admin) healthz(w http.ResponseWriter, r *http.Request) {
 	pending, _ := a.state()
 	if pending == nil {
 		a.mu.Lock()
-		following := a.following
+		waiting := a.waiting
 		a.mu.Unlock()
-		if following == nil {
+		if waiting == nil {
 			http.Error(w, "starting", http.StatusServiceUnavailable)
 			return
 		}
-		st := following()
-		fmt.Fprintf(w, "standby generation=%d restored=%t txid=%d\n", st.Generation, st.Restored, st.TXID)
+		fmt.Fprintln(w, waiting())
 		return
 	}
 	if since := pending(); !since.IsZero() {

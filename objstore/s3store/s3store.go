@@ -1,4 +1,5 @@
-package objstore
+// Package s3store implements objstore.Store on an S3 general purpose bucket.
+package s3store
 
 import (
 	"context"
@@ -19,10 +20,11 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	"github.com/fujiwara/nfs4s3/objstore"
 )
 
-// S3Config is the location of a bucket.
-type S3Config struct {
+// Config is the location of a bucket.
+type Config struct {
 	Bucket string
 	Region string
 
@@ -52,41 +54,24 @@ type S3Config struct {
 	// OnAttempt, if set, is told about every HTTP request to the server:
 	// every attempt of the SDK, where an Observer sees one call however
 	// often the SDK had to try.
-	OnAttempt func(Attempt)
+	OnAttempt func(objstore.Attempt)
 }
 
-// Attempt is one HTTP request to S3.
-type Attempt struct {
-	// Operation is the name of the S3 API, such as PutObject or
-	// UploadPart.
-	Operation string
-	// Number is 1 for the first attempt of a call and counts its
-	// retries from 2. It is 0 if the SDK did not say.
-	Number int
-	// Status is the HTTP status of the response, and 0 without one.
-	Status int
-	// Err is why there was no response.
-	Err error
-	// Duration is the time until the response began or the request
-	// failed.
-	Duration time.Duration
-}
-
-// DefaultResponseTimeout is the default of S3Config.ResponseTimeout.
+// DefaultResponseTimeout is the default of Config.ResponseTimeout.
 const DefaultResponseTimeout = 30 * time.Second
 
-// S3 is a Store backed by an S3 general purpose bucket. Credentials come
+// Store is an objstore.Store backed by an S3 general purpose bucket. Credentials come
 // from the default AWS credential chain.
-type S3 struct {
+type Store struct {
 	client   *s3.Client
 	uploader *transfermanager.Client
 	bucket   string
 }
 
-var _ Store = (*S3)(nil)
+var _ objstore.Store = (*Store)(nil)
 
-// NewS3 opens the bucket described by cfg.
-func NewS3(ctx context.Context, cfg S3Config) (*S3, error) {
+// New opens the bucket described by cfg.
+func New(ctx context.Context, cfg Config) (*Store, error) {
 	if cfg.Bucket == "" {
 		return nil, errors.New("objstore: bucket is required")
 	}
@@ -124,19 +109,19 @@ func NewS3(ctx context.Context, cfg S3Config) (*S3, error) {
 		}
 		o.HTTPClient = &http.Client{Transport: conditionalTransport{rt}}
 	})
-	return NewS3FromClient(client, cfg.Bucket), nil
+	return NewFromClient(client, cfg.Bucket), nil
 }
 
 // attemptTransport reports the requests it sends.
 type attemptTransport struct {
 	base   http.RoundTripper
-	report func(Attempt)
+	report func(objstore.Attempt)
 }
 
 func (t attemptTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	start := time.Now()
 	resp, err := t.base.RoundTrip(req)
-	a := Attempt{
+	a := objstore.Attempt{
 		Operation: awsmiddleware.GetOperationName(req.Context()),
 		Number:    attemptNumber(req.Header.Get("Amz-Sdk-Request")),
 		Err:       err,
@@ -199,11 +184,11 @@ func (e *ambiguousWriteError) Unwrap() error { return e.err }
 // RetryableError tells the retryer of the SDK not to try again.
 func (e *ambiguousWriteError) RetryableError() bool { return false }
 
-// NewS3FromClient wraps an existing client. The client keeps its own HTTP
+// NewFromClient wraps an existing client. The client keeps its own HTTP
 // transport, without the timeout and the handling of conditional writes
-// that NewS3 sets up.
-func NewS3FromClient(client *s3.Client, bucket string) *S3 {
-	return &S3{client: client, uploader: transfermanager.New(client), bucket: bucket}
+// that New sets up.
+func NewFromClient(client *s3.Client, bucket string) *Store {
+	return &Store{client: client, uploader: transfermanager.New(client), bucket: bucket}
 }
 
 // Put uploads the body. Bodies above the uploader's multipart threshold
@@ -213,9 +198,9 @@ func NewS3FromClient(client *s3.Client, bucket string) *S3 {
 // A server may reject a conditional single-request upload before it has read
 // the whole body and close the connection. For a body of several megabytes
 // the client can then see a connection error instead of the 412, so callers
-// that depend on ErrPreconditionFailed should keep such bodies small.
-func (s *S3) Put(ctx context.Context, key string, body io.Reader, opts PutOptions) (string, error) {
-	if err := opts.validate(); err != nil {
+// that depend on objstore.ErrPreconditionFailed should keep such bodies small.
+func (s *Store) Put(ctx context.Context, key string, body io.Reader, opts objstore.PutOptions) (string, error) {
+	if err := opts.Validate(); err != nil {
 		return "", err
 	}
 	in := &transfermanager.UploadObjectInput{Bucket: &s.bucket, Key: &key, Body: body}
@@ -232,12 +217,12 @@ func (s *S3) Put(ctx context.Context, key string, body io.Reader, opts PutOption
 	return aws.ToString(out.ETag), nil
 }
 
-func (s *S3) Get(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, error) {
+func (s *Store) Get(ctx context.Context, key string) (io.ReadCloser, objstore.ObjectInfo, error) {
 	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &s.bucket, Key: &key})
 	if err != nil {
-		return nil, ObjectInfo{}, fmt.Errorf("get %s: %w", key, s3Error(err))
+		return nil, objstore.ObjectInfo{}, fmt.Errorf("get %s: %w", key, s3Error(err))
 	}
-	info := ObjectInfo{
+	info := objstore.ObjectInfo{
 		Key:          key,
 		Size:         aws.ToInt64(out.ContentLength),
 		ETag:         aws.ToString(out.ETag),
@@ -246,7 +231,7 @@ func (s *S3) Get(ctx context.Context, key string) (io.ReadCloser, ObjectInfo, er
 	return out.Body, info, nil
 }
 
-func (s *S3) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
+func (s *Store) GetRange(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {
 	if offset < 0 || length <= 0 {
 		return nil, fmt.Errorf("objstore: invalid range offset=%d length=%d", offset, length)
 	}
@@ -261,12 +246,12 @@ func (s *S3) GetRange(ctx context.Context, key string, offset, length int64) (io
 	return out.Body, nil
 }
 
-func (s *S3) Head(ctx context.Context, key string) (ObjectInfo, error) {
+func (s *Store) Head(ctx context.Context, key string) (objstore.ObjectInfo, error) {
 	out, err := s.client.HeadObject(ctx, &s3.HeadObjectInput{Bucket: &s.bucket, Key: &key})
 	if err != nil {
-		return ObjectInfo{}, fmt.Errorf("head %s: %w", key, s3Error(err))
+		return objstore.ObjectInfo{}, fmt.Errorf("head %s: %w", key, s3Error(err))
 	}
-	return ObjectInfo{
+	return objstore.ObjectInfo{
 		Key:          key,
 		Size:         aws.ToInt64(out.ContentLength),
 		ETag:         aws.ToString(out.ETag),
@@ -276,7 +261,7 @@ func (s *S3) Head(ctx context.Context, key string) (ObjectInfo, error) {
 
 // Copy is one CopyObject: for objects up to 5 GB, which is far above what
 // a segment is.
-func (s *S3) Copy(ctx context.Context, src, dst string) error {
+func (s *Store) Copy(ctx context.Context, src, dst string) error {
 	// The source is a path in a header, and must be escaped as one.
 	source := url.PathEscape(s.bucket) + "/" + strings.ReplaceAll(url.PathEscape(src), "%2F", "/")
 	if _, err := s.client.CopyObject(ctx, &s3.CopyObjectInput{Bucket: &s.bucket, Key: &dst, CopySource: &source}); err != nil {
@@ -285,24 +270,24 @@ func (s *S3) Copy(ctx context.Context, src, dst string) error {
 	return nil
 }
 
-func (s *S3) Delete(ctx context.Context, key string) error {
+func (s *Store) Delete(ctx context.Context, key string) error {
 	if _, err := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &s.bucket, Key: &key}); err != nil {
 		return fmt.Errorf("delete %s: %w", key, s3Error(err))
 	}
 	return nil
 }
 
-func (s *S3) List(ctx context.Context, prefix string) iter.Seq2[ObjectInfo, error] {
-	return func(yield func(ObjectInfo, error) bool) {
+func (s *Store) List(ctx context.Context, prefix string) iter.Seq2[objstore.ObjectInfo, error] {
+	return func(yield func(objstore.ObjectInfo, error) bool) {
 		p := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{Bucket: &s.bucket, Prefix: &prefix})
 		for p.HasMorePages() {
 			page, err := p.NextPage(ctx)
 			if err != nil {
-				yield(ObjectInfo{}, fmt.Errorf("list %s: %w", prefix, s3Error(err)))
+				yield(objstore.ObjectInfo{}, fmt.Errorf("list %s: %w", prefix, s3Error(err)))
 				return
 			}
 			for _, obj := range page.Contents {
-				info := ObjectInfo{
+				info := objstore.ObjectInfo{
 					Key:          aws.ToString(obj.Key),
 					Size:         aws.ToInt64(obj.Size),
 					ETag:         aws.ToString(obj.ETag),
@@ -324,9 +309,9 @@ func s3Error(err error) error {
 	}
 	switch re.HTTPStatusCode() {
 	case http.StatusNotFound:
-		return fmt.Errorf("%w: %w", ErrNotFound, err)
+		return fmt.Errorf("%w: %w", objstore.ErrNotFound, err)
 	case http.StatusPreconditionFailed:
-		return fmt.Errorf("%w: %w", ErrPreconditionFailed, err)
+		return fmt.Errorf("%w: %w", objstore.ErrPreconditionFailed, err)
 	}
 	return err
 }

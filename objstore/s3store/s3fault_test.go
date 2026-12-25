@@ -1,4 +1,4 @@
-package objstore_test
+package s3store_test
 
 import (
 	"bytes"
@@ -16,16 +16,17 @@ import (
 
 	"github.com/fujiwara/nfs4s3/internal/testutil/s3test"
 	"github.com/fujiwara/nfs4s3/objstore"
+	"github.com/fujiwara/nfs4s3/objstore/s3store"
 	"github.com/fujiwara/s3fault"
 )
 
 // newFaultyS3 returns a store on a real S3 compatible server whose HTTP
 // requests go through a transport that can fail them.
-func newFaultyS3(t *testing.T) (*objstore.S3, *s3fault.Transport) {
+func newFaultyS3(t *testing.T) (*s3store.Store, *s3fault.Transport) {
 	t.Helper()
 	srv := s3test.Start(t)
 	var faults *s3fault.Transport
-	store, err := objstore.NewS3(t.Context(), objstore.S3Config{
+	store, err := s3store.New(t.Context(), s3store.Config{
 		Bucket:       srv.Bucket,
 		Region:       srv.Region,
 		Endpoint:     srv.Endpoint,
@@ -396,7 +397,7 @@ func TestS3Attempts(t *testing.T) {
 	var faults *s3fault.Transport
 	var mu sync.Mutex
 	var got []objstore.Attempt
-	store, err := objstore.NewS3(t.Context(), objstore.S3Config{
+	store, err := s3store.New(t.Context(), s3store.Config{
 		Bucket:       srv.Bucket,
 		Region:       srv.Region,
 		Endpoint:     srv.Endpoint,
@@ -478,7 +479,7 @@ func TestS3ResponseTimeout(t *testing.T) {
 	}))
 	defer srv.Close()
 	defer close(release)
-	store, err := objstore.NewS3(t.Context(), objstore.S3Config{
+	store, err := s3store.New(t.Context(), s3store.Config{
 		Bucket: "b", Region: "us-east-1", Endpoint: srv.URL, UsePathStyle: true,
 		ResponseTimeout: 100 * time.Millisecond,
 	})

@@ -14,6 +14,7 @@ import (
 	"github.com/fujiwara/nfs4s3/metastore/metastoretest"
 	"github.com/fujiwara/nfs4s3/metastore/sqlitestore"
 	"github.com/fujiwara/nfs4s3/objstore"
+	"github.com/fujiwara/nfs4s3/objstore/s3store"
 	"github.com/fujiwara/s3fault"
 )
 
@@ -63,7 +64,7 @@ func TestMemoryLazy(t *testing.T) {
 func newS3(t testing.TB) objstore.Store {
 	t.Helper()
 	srv := s3test.Start(t)
-	objectStore, err := objstore.NewS3(t.Context(), objstore.S3Config{
+	objectStore, err := s3store.New(t.Context(), s3store.Config{
 		Bucket:       srv.Bucket,
 		Region:       srv.Region,
 		Endpoint:     srv.Endpoint,
@@ -80,7 +81,7 @@ func newS3(t testing.TB) objstore.Store {
 // file never gets to the end of them.
 func TestRestoreWithFewConnections(t *testing.T) {
 	srv := s3test.Start(t)
-	objectStore, err := objstore.NewS3(t.Context(), objstore.S3Config{
+	objectStore, err := s3store.New(t.Context(), s3store.Config{
 		Bucket: srv.Bucket, Region: srv.Region, Endpoint: srv.Endpoint, UsePathStyle: true,
 		MaxConnections: 4,
 	})
@@ -146,7 +147,7 @@ func BenchmarkCommitS3(b *testing.B) {
 func TestCommitWithLostReply(t *testing.T) {
 	srv := s3test.Start(t)
 	var faults *s3fault.Transport
-	objectStore, err := objstore.NewS3(t.Context(), objstore.S3Config{
+	objectStore, err := s3store.New(t.Context(), s3store.Config{
 		Bucket: srv.Bucket, Region: srv.Region, Endpoint: srv.Endpoint, UsePathStyle: true,
 		WrapTransport: func(base http.RoundTripper) http.RoundTripper {
 			faults = s3fault.New(base)

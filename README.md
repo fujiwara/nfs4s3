@@ -8,11 +8,12 @@ The design is described in [docs/design.md](docs/design.md), and the decisions b
 
 Work in progress. The server can be mounted, clients keep their open files and locks across a restart of the server, it rides out failures of S3, and it deletes what is no longer needed. What it has not seen is time: the long-running tests are minutes long and run against an S3 server in a container, and on Amazon S3 it has run for the hours of a benchmark ([docs/bench-results.md](docs/bench-results.md)). Do not store data on it that you cannot lose.
 
-The command is the root package on the packages below. They can be imported; while the version is 0, what they export changes without notice.
+The command is the root package, which opens S3 and the store on SQLite and hands them to `server`. They can be imported; while the version is 0, what they export changes without notice.
 
 | Package | Contents |
 | --- | --- |
-| `objstore` | Object store abstraction with conditional writes (`If-None-Match`, `If-Match`), an S3 implementation, an in-memory implementation for tests, and a wrapper that counts requests and injects failures |
+| `objstore` | Object store abstraction with conditional writes (`If-None-Match`, `If-Match`), an in-memory implementation for tests, and wrappers that count requests and inject failures |
+| `objstore/s3store` | The object store on S3 |
 | `objstore/objstoretest` | Conformance suite that the object stores run |
 | `metastore` | Interface of the metadata store: `Get`, `MultiGet`, `Scan`, `Commit`, `Close`, and the `ErrFenced` error |
 | `metastore/sqlitestore` | Metadata store on SQLite, replicated by [Litestream](https://litestream.io/) embedded as a library. Pure Go |
@@ -25,6 +26,7 @@ The command is the root package on the packages below. They can be imported; whi
 | `rpc` | ONC RPC server over TCP with AUTH_SYS |
 | `nfs4` | NFSv4.1 and NFSv4.2 server: COMPOUND, sessions with a reply cache, attributes, named attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
 | `fusefs` | FUSE front end on the same file system layer: a mount on the host of the process, with the kernel checking permissions and keeping locks |
+| `server` | A server on stores that the caller opens: metrics, the admin endpoint, the file system, NFS or FUSE, the stop |
 
 What the system is and how its parts fit is in [docs/design.md](docs/design.md); why each thing was decided, and what was measured, in the ADRs of [docs/ADR/](docs/ADR/).
 
@@ -263,22 +265,23 @@ The command keeps a file system in S3 with its metadata in SQLite, and nothing e
 ```go
 var cli struct {
 	FSID                string `name:"fs-id" required:""`
-	nfs4s3.ServeOptions `embed:""` // the flags of serve, with their defaults
+	server.Options `embed:""` // the flags of serve, with their defaults
 }
 kong.Parse(&cli)
-opts := cli.ServeOptions
+opts := cli.Options
 opts.FSID = cli.FSID
-err := nfs4s3.Serve(ctx, opts, func(ctx context.Context, env *nfs4s3.ServeEnv) (*nfs4s3.Stores, error) {
+err := server.Serve(ctx, opts, func(ctx context.Context, env *server.Env) (*server.Stores, error) {
 	meta, err := mykv.Open(ctx, env.Fenced) // a metastore.Store
 	if err != nil {
 		return nil, err
 	}
-	return &nfs4s3.Stores{Meta: meta, Objects: myObjects}, nil // an objstore.Store
+	return &server.Stores{Meta: meta, Objects: myObjects}, nil // an objstore.Store
 })
 ```
 
 - The stores implement `metastore.Store` and `objstore.Store`, and pass `metastoretest.Run` and `objstoretest.Run`. What they must do beyond the methods is in the documentation of the two packages: above all, opening the metadata store ends the writer before, and a commit that returned is durable.
-- The fields of `ServeOptions` are the flags of `serve` that do not depend on the stores. Filled by hand instead of parsed, they have no defaults.
+- The fields of `server.Options` are the flags of `serve` that do not depend on the stores. Filled by hand instead of parsed, they have no defaults.
+- Neither `server` nor the packages of the two interfaces import an implementation of a store: such a command is built without the AWS SDK, SQLite and Litestream.
 - The file system is created with `vfs.Mkfs`, checked with `vfs.Check` and collected with `(*vfs.FS).GC`.
 - The standby, `--takeover` and the look for a server that has not stopped, and `fsck` on a snapshot are parts of the store on SQLite. Such a command does not have them.
 

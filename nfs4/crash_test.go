@@ -17,7 +17,7 @@ import (
 
 	"github.com/fujiwara/nfs4s3/internal/testutil/s3test"
 	"github.com/fujiwara/nfs4s3/metastore/sqlitestore"
-	"github.com/fujiwara/nfs4s3/objstore"
+	"github.com/fujiwara/nfs4s3/objstore/s3store"
 	"github.com/fujiwara/nfs4s3/vfs"
 )
 
@@ -44,7 +44,7 @@ func TestMain(m *testing.M) {
 func crashServer() error {
 	ctx := context.Background()
 	dir := os.Getenv(crashDirEnv)
-	objs, err := objstore.NewS3(ctx, objstore.S3Config{
+	objs, err := s3store.New(ctx, s3store.Config{
 		Bucket:       os.Getenv(crashBucketEnv),
 		Endpoint:     os.Getenv(crashEndpointEnv),
 		UsePathStyle: true,

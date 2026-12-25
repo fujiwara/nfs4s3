@@ -1,4 +1,4 @@
-package objstore_test
+package s3store_test
 
 import (
 	"net/http"
@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fujiwara/nfs4s3/objstore"
+	"github.com/fujiwara/nfs4s3/objstore/s3store"
 )
 
 // TestMaxConnections checks that no more requests are with the server at a
@@ -37,7 +37,7 @@ func TestMaxConnections(t *testing.T) {
 
 	for _, limit := range []int{3, 0} {
 		most.Store(0)
-		store, err := objstore.NewS3(t.Context(), objstore.S3Config{
+		store, err := s3store.New(t.Context(), s3store.Config{
 			Bucket: "bucket", Region: "us-east-1", Endpoint: server.URL, UsePathStyle: true, MaxConnections: limit,
 		})
 		if err != nil {
