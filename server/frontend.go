@@ -2,8 +2,11 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/fujiwara/nfs4s3/fusefs"
@@ -62,6 +65,23 @@ func (f NFS) Serve(ctx context.Context, fs *vfs.FS, env *Env) error {
 		OnFenced:     func(error) { env.Fenced() },
 		Export:       f.Export,
 	}
+	where := f.where
+	if f.opts.exports() {
+		x, err := f.opts.export(ctx, fs)
+		if err != nil {
+			return err
+		}
+		cfg.Export = func(net.Conn) (*nfs4.Export, error) { return x, nil }
+		if f.opts.ExportRoot != "" {
+			where = append(slices.Clone(where), "export_root", f.opts.ExportRoot)
+		}
+		if x.Cred != nil {
+			where = append(slices.Clone(where), "export_uid", x.Cred.UID, "export_gid", x.Cred.GID)
+		}
+		if x.ReadOnly {
+			where = append(slices.Clone(where), "read_only", true)
+		}
+	}
 	if env.metrics != nil {
 		cfg.Observe = env.metrics.observeNFS
 	}
@@ -79,11 +99,76 @@ func (f NFS) Serve(ctx context.Context, fs *vfs.FS, env *Env) error {
 	if err != nil {
 		return err
 	}
-	env.Logger.Info("serving", append([]any{"listen", l.Addr().String()}, f.where...)...)
+	env.Logger.Info("serving", append([]any{"listen", l.Addr().String()}, where...)...)
 	if f.opts.OnListen != nil {
 		f.opts.OnListen(l.Addr())
 	}
 	return srv.Serve(ctx, l)
+}
+
+// exports reports whether the options limit what the clients get.
+func (o *Options) exports() bool {
+	return o.ExportRoot != "" || o.ExportUID != nil || o.ExportGID != nil || o.ReadOnly
+}
+
+// checkExport reports what is wrong with the options about what the clients
+// get, as far as that shows without the file system.
+func (o *Options) checkExport() error {
+	if !o.exports() {
+		return nil
+	}
+	const flags = "--export-root, --export-uid, --export-gid and --read-only"
+	switch f := o.Frontend.(type) {
+	case nil:
+		if o.FuseMount != "" {
+			return errors.New(flags + " are for NFS, not for a FUSE mount")
+		}
+	case NFS:
+		if f.Export != nil {
+			return errors.New(flags + " give every connection the same: this server decides for each connection")
+		}
+	default:
+		return errors.New(flags + " are for NFS, not for another front end")
+	}
+	if (o.ExportUID == nil) != (o.ExportGID == nil) {
+		return errors.New("--export-uid and --export-gid are given together")
+	}
+	if o.ExportRoot != "" && !strings.HasPrefix(o.ExportRoot, "/") {
+		return fmt.Errorf("--export-root %q: not a path from the root of the file system", o.ExportRoot)
+	}
+	return nil
+}
+
+// export returns what the options give to every connection. The root is
+// looked up once: the directory that has the path now is the root from then
+// on, wherever it is moved, and when it is removed the clients have a root
+// that is gone.
+func (o *Options) export(ctx context.Context, fs *vfs.FS) (*nfs4.Export, error) {
+	x := &nfs4.Export{ReadOnly: o.ReadOnly}
+	if o.ExportUID != nil && o.ExportGID != nil {
+		x.Cred = &vfs.Cred{UID: *o.ExportUID, GID: *o.ExportGID}
+	}
+	if o.ExportRoot == "" {
+		return x, nil
+	}
+	attr, err := fs.GetAttr(ctx, vfs.RootIno)
+	if err != nil {
+		return nil, err
+	}
+	// Symbolic links are not followed, and the path has no "." or "..".
+	for name := range strings.SplitSeq(o.ExportRoot, "/") {
+		if name == "" {
+			continue
+		}
+		if attr, err = fs.Lookup(ctx, vfs.Cred{Checked: true}, attr.Ino, name); err != nil {
+			return nil, fmt.Errorf("--export-root %q: %q: %w", o.ExportRoot, name, err)
+		}
+	}
+	if attr.Type != vfs.TypeDirectory {
+		return nil, fmt.Errorf("--export-root %q: %w", o.ExportRoot, vfs.ErrNotDir)
+	}
+	x.Root = attr.Ino
+	return x, nil
 }
 
 // fuseFrontend mounts the file system at a directory of this host.

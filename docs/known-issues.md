@@ -122,6 +122,7 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 - **A directory that is moved out of the root of an export stays within reach** of the clients that hold its handle, with what is below it ([ADR 0050](ADR/0050-exports-per-connection.md)). Only someone who sees more of the file system can move it. The clients get no further up.
 - **A file below the root of an export that has another name outside it is one file.** Links across directories are not refused.
 - **No client of an operating system has mounted an export.** The tests speak NFS themselves.
-- **The command has no flags for exports and no TLS.** They are for a command of its own.
+- **The flags for exports (`--export-root`, `--export-uid`, `--export-gid`, `--read-only`) give every connection the same, and say nothing about who may connect.** Telling clients apart, and TLS, are for a command of its own.
+- **The root of `--export-root` is the directory that has the path when the server starts.** When it is removed, the clients have a root that is gone until the server is started again; when it is renamed, they keep it.
 - **No front end other than NFS and FUSE has been on the file system** ([ADR 0049](ADR/0049-front-end-interface.md)). The interface is the two of them, made one.
 - **A server on another store has no standby, no look for a server that has not stopped and no check on a snapshot** unless its command brings them; they are parts of the store on SQLite.

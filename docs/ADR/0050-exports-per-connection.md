@@ -16,7 +16,12 @@ One process has a file system, so limits per process would mean one set of limit
 
 **The NFS server asks its caller, once for every connection and before the first request, what the connection gets**: a root directory, credentials, read-only, or nothing, which closes the connection. The answer holds as long as the connection. The caller is given the connection as the listener returned it, so with a listener of TLS it sees the certificate of the peer. Without a caller that answers, every connection gets the whole file system, as before. The NFS front end of the server is exported with these two openings: the listener and the answer.
 
-**The command has no flags for it.** Who gets what is the policy of whoever runs a command of their own.
+**The command has flags for one answer that every connection gets**: `--export-root`, `--export-uid` with `--export-gid`, and `--read-only`. That is a server that shows one directory, as one user, or without writing, to whoever reaches it: who reaches it is still for the network to limit, and there is no TLS. Telling clients apart is the policy of whoever runs a command of their own.
+
+- The path of the root is looked up when the server starts, without following symbolic links; a server whose root is missing does not start. The directory that had the path then is the root, wherever it is moved later.
+- What is wrong with the flags without looking at the file system is said before the stores are opened, so that such a server takes the file system from nobody.
+- The flags are refused with a FUSE mount, where the kernel says who asks, and with a front end that decides for each connection.
+- With these flags no connection sees more than the root, so nobody is there to move a directory out of it.
 
 ### The root
 
@@ -50,7 +55,7 @@ One process has a file system, so limits per process would mean one set of limit
 
 Considered and not done:
 
-- **Limits for the process, as flags.** One process has a file system: the tenants of one file system would have had one set of limits.
+- **Only limits for the process, as flags.** One process has a file system: the tenants of one file system would have had one set of limits. The flags are there as the simple case of the answer per connection.
 - **Passing the limits at the start of a connection from a process in front** (PROXY protocol with its extension fields). Not needed when the front is in the process; a command that wants such a front reads that header in its listener.
 - **Handles that are only valid for one connection**, from a table in memory. A client keeps handles across connections and across a restart of the server.
 - **Refusing links across directories**, to make "everything of a tenant is below its root" true for files. It would be a change for everyone, for a case that needs someone outside the root to make the link.
@@ -63,7 +68,7 @@ Considered and not done:
 
 ## Not verified
 
-- **No client of an operating system has mounted an export.** The tests speak NFS themselves. What a Linux client does when the parent of a directory it holds is gone, or with `NFS4ERR_ROFS` from a server whose mount is not read-only, is not known.
+- **No client of an operating system has mounted an export**, with the flags or without. The tests speak NFS themselves. What a Linux client does when the parent of a directory it holds is gone, or with `NFS4ERR_ROFS` from a server whose mount is not read-only, is not known.
 - **No model.** The look at the ancestors is one step under the lock that renames of directories take, and the records of clients are the ones of before under another name; nothing here depends on an order across a crash or between two actors that the models of the records and of the replay do not have already. That is an argument, not a check.
 - The cost of the look at the ancestors in a deep tree was not measured.
 - Nothing was tried with many exports: each connection keeps a small record, and nothing is kept per root.
@@ -71,5 +76,5 @@ Considered and not done:
 ## Consequences
 
 - A command of its own can serve parts of one file system to clients that it tells apart by their certificate, each with a root, credentials and read-only, over TLS.
-- The command of this repository serves as before.
+- The command of this repository serves as before unless it is given the flags.
 - Issue 29 is done in this form.

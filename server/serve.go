@@ -112,6 +112,11 @@ func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (
 	if opts.LeaseTime != 0 && opts.LeaseTime < time.Second {
 		return errors.New("the lease time must be at least a second")
 	}
+	// What can be said before the file system is taken from another
+	// server is said here.
+	if err := opts.checkExport(); err != nil {
+		return err
+	}
 	async := map[string]vfs.Async{"namespace": vfs.AsyncNamespace, "all": vfs.AsyncAll}[opts.Async]
 	if async != vfs.AsyncNone {
 		if opts.AsyncInterval <= 0 {

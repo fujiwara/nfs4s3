@@ -33,6 +33,11 @@ type Options struct {
 	FlushInterval time.Duration `help:"How long written data may stay in memory before it is uploaded." default:"5s" env:"NFS4S3_FLUSH_INTERVAL"`
 	LeaseTime     time.Duration `help:"How long a client keeps its state without contact, and how long clients may reclaim state after a restart." default:"90s" env:"NFS4S3_LEASE_TIME"`
 
+	ExportRoot string  `name:"export-root" help:"Serve this directory of the file system as the root: clients reach nothing above it. It must exist. NFS only." placeholder:"PATH" env:"NFS4S3_EXPORT_ROOT"`
+	ExportUID  *uint32 `name:"export-uid" help:"Act as this UID for every request, whatever the client sends. Needs --export-gid. NFS only." placeholder:"UID" env:"NFS4S3_EXPORT_UID"`
+	ExportGID  *uint32 `name:"export-gid" help:"Act as this GID for every request, whatever the client sends. Needs --export-uid. NFS only." placeholder:"GID" env:"NFS4S3_EXPORT_GID"`
+	ReadOnly   bool    `name:"read-only" help:"Refuse every change by clients. NFS only." env:"NFS4S3_READ_ONLY"`
+
 	Async         string        `help:"Which changes are acknowledged before they are in S3, where a crash loses the latest of them. namespace: creating, removing, renaming and changing attributes, which reach S3 within --async-interval; fsync still waits for S3. all: also writes and fsync, which reach S3 within --flush-interval." enum:"none,namespace,all" default:"none" env:"NFS4S3_ASYNC"`
 	AsyncInterval time.Duration `help:"With --async, how long a change of the namespace may wait for its upload." default:"1s" env:"NFS4S3_ASYNC_INTERVAL"`
 

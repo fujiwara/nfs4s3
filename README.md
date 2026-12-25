@@ -97,7 +97,17 @@ Clients keep their open files and locks across a restart of the server: after a 
 
 Only one server may serve a file system. A second `serve` for the same bucket and file system ID fails while the first has not stopped, and says where it runs. A server that was killed can be started again where it ran: on the same host, or wherever `--node-id` is the same. Elsewhere, or to replace a server that still runs, start with `--takeover`, and the first one stops.
 
-Users are identified by the numeric UID and GID the client sends (AUTH_SYS), so restrict who can reach the port. (A command of its own can do [more](#nfs-behind-tls-and-a-part-of-the-file-system-for-each-client).) UID 0 is mapped to 65534 unless `--no-root-squash` is given.
+Users are identified by the numeric UID and GID the client sends (AUTH_SYS), so restrict who can reach the port.
+
+A server can show its clients less than the whole file system: one directory as the root, one user for every request, or no writing.
+
+```console
+$ nfs4s3 --bucket my-bucket --fs-id fs1 serve --export-root /projects/a --export-uid 1000 --export-gid 1000 --read-only
+```
+
+- Clients reach nothing above `--export-root`, whatever file handle they send, and are the user of `--export-uid` and `--export-gid`, whatever they send.
+- Every connection gets the same, and anyone who reaches the port connects: this limits what a client can do, not who is one. A command of its own can decide [for each connection](#nfs-behind-tls-and-a-part-of-the-file-system-for-each-client), behind TLS.
+- The directory must exist when the server starts. Only one server has a file system, also when it is read-only. UID 0 is mapped to 65534 unless `--no-root-squash` is given.
 
 `--dir` names a local directory for the working copy of the metadata and for the cache of file data (default: a directory in the user's cache directory). Its content is replaced at every start, so it needs no backup.
 
@@ -209,6 +219,9 @@ $ curl -X POST http://127.0.0.1:9090/promote    # or: kill -USR1 <pid>
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--fuse-mount` | | Mount the file system at this directory through FUSE, on this host, instead of serving NFS |
+| `--export-root` | | Serve this directory of the file system as the root; clients reach nothing above it. NFS only |
+| `--export-uid`, `--export-gid` | | Act as this user for every request, whatever the client sends. NFS only |
+| `--read-only` | off | Refuse every change by clients. NFS only |
 | `--takeover` | off | Take the file system over although its server has not stopped, which stops it if it still runs. Needed after a server was killed and is started on another node. Also for `gc` and `init` |
 | `--node-id` | the name of the host | A name for where the server runs, such as a UUID kept on the host. After a kill, a start with the same name needs no `--takeover`. Set it where the name of the host changes or is shared, as in containers |
 | `--async` | `none` | Which changes are acknowledged before they are in S3; see [Acknowledging before S3 has it](#acknowledging-before-s3-has-it) |

@@ -20,7 +20,7 @@ nfs4s3 is an NFSv4.1 and NFSv4.2 server, written in Go, that runs as a single pr
 - Reads, writes and POSIX semantics with mode bits.
 - Share reservations and byte-range locks.
 - One file system per process. Several file systems are several processes, each with its own key prefix.
-- `AUTH_SYS` and `AUTH_NONE`. A command of its own can give each connection [a part of the file system](#what-a-connection-gets), with credentials of the command's choice.
+- `AUTH_SYS` and `AUTH_NONE`. The server can give its clients [a part of the file system](#what-a-connection-gets), as one user or read-only; a command of its own can decide that for each connection.
 - Instead of NFS, a [FUSE](#fuse) mount on the host of the process.
 
 ### Not in scope
@@ -96,7 +96,7 @@ There is one front end per server. Two would have to agree about locks and open 
 
 ### What a connection gets
 
-By default every NFS connection gets the whole file system, as the user that the client says it is. A command of its own can decide for each connection, before its first request, what it gets ([ADR 0050](ADR/0050-exports-per-connection.md)): the command brings the listener, which can terminate TLS, and is asked about every connection that the listener accepts. Its answer holds as long as the connection:
+By default every NFS connection gets the whole file system, as the user that the client says it is. Options of the server give every connection the same part of it instead: a directory as the root, a user that every request acts as, no writing. They say nothing about who may connect. A command of its own can decide for each connection, before its first request, what it gets ([ADR 0050](ADR/0050-exports-per-connection.md)): the command brings the listener, which can terminate TLS, and is asked about every connection that the listener accepts. Its answer holds as long as the connection:
 
 - **A root.** A directory that the clients of the connection see as the root. Nothing above it or beside it can be reached: its parent is not there, and a file handle from elsewhere is not a handle here.
 - **Credentials.** Every request acts as them, whatever the client sends.
