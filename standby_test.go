@@ -45,10 +45,10 @@ func startStandby(t *testing.T, ctx context.Context, cli CLI) *standby {
 	cli.Serve.AdminListen = "127.0.0.1:0"
 	cli.Serve.CacheMemory, cli.Serve.CacheDisk = 16<<20, 16<<20
 	s.reader = sdkmetric.NewManualReader()
-	cli.Serve.metricReader = s.reader
+	cli.Serve.MetricReader = s.reader
 	cli.Serve.onStandby = func(f *sqlitestore.Follower) { s.follower <- f }
-	cli.Serve.onAdminListen = func(a net.Addr) { s.admin <- a }
-	cli.Serve.onListen = func(a net.Addr) { s.addr <- a }
+	cli.Serve.OnAdminListen = func(a net.Addr) { s.admin <- a }
+	cli.Serve.OnListen = func(a net.Addr) { s.addr <- a }
 	go func() { s.done <- cli.serve(ctx, slog.New(slog.DiscardHandler)) }()
 	return s
 }

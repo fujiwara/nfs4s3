@@ -8,9 +8,12 @@ The design is described in [docs/design.md](docs/design.md), and the decisions b
 
 Work in progress. The server can be mounted, clients keep their open files and locks across a restart of the server, it rides out failures of S3, and it deletes what is no longer needed. What it has not seen is time: the long-running tests are minutes long and run against an S3 server in a container, and on Amazon S3 it has run for the hours of a benchmark ([docs/bench-results.md](docs/bench-results.md)). Do not store data on it that you cannot lose.
 
+The command is the root package on the packages below. They can be imported; while the version is 0, what they export changes without notice.
+
 | Package | Contents |
 | --- | --- |
 | `objstore` | Object store abstraction with conditional writes (`If-None-Match`, `If-Match`), an S3 implementation, an in-memory implementation for tests, and a wrapper that counts requests and injects failures |
+| `objstore/objstoretest` | Conformance suite that the object stores run |
 | `metastore` | Interface of the metadata store: `Get`, `MultiGet`, `Scan`, `Commit`, `Close`, and the `ErrFenced` error |
 | `metastore/sqlitestore` | Metadata store on SQLite, replicated by [Litestream](https://litestream.io/) embedded as a library. Pure Go |
 | `metastore/memstore` | Metadata store in memory, for tests |
@@ -252,6 +255,32 @@ By default a change is in S3 when the client gets its answer: creating, removing
 - With `namespace`, the Linux client still waits for S3 once per file that it writes and closes, because it sends the data of a small file as a synchronous write. Removing, renaming and creating empty files no longer wait.
 - With `all` the server answers synchronous writes and `COMMIT` before the data is in S3, as the `async` export option of the Linux NFS server does. A program that relies on `fsync` can lose what it was told is safe.
 - A client that holds a file open across a crash that took the file back gets `ESTALE`.
+
+## Other stores
+
+The command keeps a file system in S3 with its metadata in SQLite, and nothing else. A file system on other stores, such as a key-value store of your own for the metadata, or an object store that does not speak S3, is served by a command of your own that imports the packages ([ADR 0048](docs/ADR/0048-packages-for-other-stores.md)):
+
+```go
+var cli struct {
+	FSID                string `name:"fs-id" required:""`
+	nfs4s3.ServeOptions `embed:""` // the flags of serve, with their defaults
+}
+kong.Parse(&cli)
+opts := cli.ServeOptions
+opts.FSID = cli.FSID
+err := nfs4s3.Serve(ctx, opts, func(ctx context.Context, env *nfs4s3.ServeEnv) (*nfs4s3.Stores, error) {
+	meta, err := mykv.Open(ctx, env.Fenced) // a metastore.Store
+	if err != nil {
+		return nil, err
+	}
+	return &nfs4s3.Stores{Meta: meta, Objects: myObjects}, nil // an objstore.Store
+})
+```
+
+- The stores implement `metastore.Store` and `objstore.Store`, and pass `metastoretest.Run` and `objstoretest.Run`. What they must do beyond the methods is in the documentation of the two packages: above all, opening the metadata store ends the writer before, and a commit that returned is durable.
+- The fields of `ServeOptions` are the flags of `serve` that do not depend on the stores. Filled by hand instead of parsed, they have no defaults.
+- The file system is created with `vfs.Mkfs`, checked with `vfs.Check` and collected with `(*vfs.FS).GC`.
+- The standby, `--takeover` and the look for a server that has not stopped, and `fsck` on a snapshot are parts of the store on SQLite. Such a command does not have them.
 
 ## Development
 

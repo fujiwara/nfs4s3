@@ -1,5 +1,11 @@
 // Package objstore abstracts the object store that holds data segments and
 // other objects written by the Go side of nfs4s3.
+//
+// A store that is not S3 implements Store and passes objstoretest.Run. The
+// file system (package vfs) needs of it: Put with IfNoneMatch, GetRange,
+// Copy, List in key order with LastModified, and an object that can be read
+// as soon as the Put of it has returned. Put with IfMatch is used by the
+// metadata store on SQLite alone.
 package objstore
 
 import (

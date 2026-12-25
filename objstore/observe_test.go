@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/fujiwara/nfs4s3/objstore"
+	"github.com/fujiwara/nfs4s3/objstore/objstoretest"
 )
 
 func TestObserved(t *testing.T) {
@@ -23,7 +24,7 @@ func TestObserved(t *testing.T) {
 		got = append(got, seen{r.Op, r.Size, r.Err})
 	})
 	// The wrapper is a store like any other.
-	testStore(t, store)
+	objstoretest.Run(t, store)
 	got = nil
 
 	ctx := t.Context()

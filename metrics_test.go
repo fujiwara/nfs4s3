@@ -138,8 +138,8 @@ func TestAdmin(t *testing.T) {
 	adminAddr := make(chan net.Addr, 1)
 	reader := sdkmetric.NewManualReader()
 	cli.Serve.AdminListen = "127.0.0.1:0"
-	cli.Serve.onAdminListen = func(a net.Addr) { adminAddr <- a }
-	cli.Serve.metricReader = reader
+	cli.Serve.OnAdminListen = func(a net.Addr) { adminAddr <- a }
+	cli.Serve.MetricReader = reader
 	_, wait := startServe(t, ctx, cli)
 	base := "http://" + (<-adminAddr).String()
 
@@ -331,7 +331,7 @@ func TestOTLPExport(t *testing.T) {
 	defer stop()
 	adminAddr := make(chan net.Addr, 1)
 	cli.Serve.AdminListen = "127.0.0.1:0"
-	cli.Serve.onAdminListen = func(a net.Addr) { adminAddr <- a }
+	cli.Serve.OnAdminListen = func(a net.Addr) { adminAddr <- a }
 	_, wait := startServe(t, ctx, cli)
 	<-adminAddr
 	stop()

@@ -4,6 +4,23 @@
 // The interface is deliberately thin so that every implementation keeps the
 // same semantics. Implementation specific features (transactions with
 // conflict detection, merge operators, TTL, snapshots) are not exposed.
+//
+// The file system (package vfs) relies on more than the methods say, and an
+// implementation that is not the one of this module has to give it:
+//
+//   - A commit that returned is durable. Where the documentation here says
+//     "in S3", another store reads "durable".
+//   - There is one writer. Opening the store ends the writer before: every
+//     commit of it fails with ErrFenced from then on, also one that was on
+//     its way. The file system keeps its locks in the memory of one process,
+//     and two writers destroy it.
+//   - Reads are fast. The file system reads key by key, several times in a
+//     request, and keeps no cache of what it read.
+//   - A store whose readers see a batch before it is durable implements
+//     Syncer.
+//
+// The package metastoretest checks the methods, and that one of several
+// writers that were opened can commit.
 package metastore
 
 import (

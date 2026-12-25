@@ -69,7 +69,7 @@ func startServe(t *testing.T, ctx context.Context, cli CLI) (string, func() erro
 	cli.Serve.Listen = "127.0.0.1:0"
 	cli.Serve.FlushInterval = time.Second
 	cli.Serve.CacheMemory, cli.Serve.CacheDisk = 16<<20, 16<<20
-	cli.Serve.onListen = func(a net.Addr) { addr <- a }
+	cli.Serve.OnListen = func(a net.Addr) { addr <- a }
 	go func() { done <- cli.serve(ctx, slog.New(slog.DiscardHandler)) }()
 	wait := func() error {
 		select {

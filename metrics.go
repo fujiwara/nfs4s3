@@ -51,7 +51,8 @@ func otlpConfigured() (bool, error) {
 // when nothing asks for them. The exporter is configured by the
 // OTEL_EXPORTER_OTLP_* variables of the environment. The reader, if any,
 // is an additional one, for tests.
-func (cli *CLI) newMeterProvider(ctx context.Context, reader sdkmetric.Reader) (*sdkmetric.MeterProvider, error) {
+func newMeterProvider(ctx context.Context, o ServeOptions) (*sdkmetric.MeterProvider, error) {
+	reader := o.MetricReader
 	export, err := otlpConfigured()
 	if err != nil {
 		return nil, err
@@ -64,8 +65,8 @@ func (cli *CLI) newMeterProvider(ctx context.Context, reader sdkmetric.Reader) (
 	res, err := resource.New(ctx,
 		resource.WithAttributes(
 			attribute.String("service.name", "nfs4s3"),
-			attribute.String("nfs4s3.bucket", cli.Bucket),
-			attribute.String("nfs4s3.fs_id", cli.FSID),
+			attribute.String("nfs4s3.bucket", o.Bucket),
+			attribute.String("nfs4s3.fs_id", o.FSID),
 		),
 		resource.WithHost(),
 		resource.WithFromEnv(),
@@ -223,14 +224,14 @@ func (m *metrics) observeCommit(batches int, d time.Duration) {
 
 // watch adds the metrics that are read from the parts of the server
 // whenever metrics are collected. The cache may be nil.
-func (m *metrics) watch(fs *vfs.FS, srv *nfs4.Server, meta *sqlitestore.Store, cache *blockcache.Cache) error {
+func (m *metrics) watch(fs *vfs.FS, srv *nfs4.Server, metaStats func() MetaStats, cache *blockcache.Cache) error {
 	var errs []error
 	var instruments []metric.Observable
 	// What a collection reads: the state of each part, once.
 	type state struct {
 		fs    vfs.Stats
 		nfs   nfs4.Stats
-		meta  sqlitestore.Stats
+		meta  MetaStats
 		cache blockcache.Stats
 	}
 	var observers []func(metric.Observer, *state)
@@ -278,20 +279,23 @@ func (m *metrics) watch(fs *vfs.FS, srv *nfs4.Server, meta *sqlitestore.Store, c
 		})
 	}
 
-	counter("nfs4s3.meta.commits", "Groups of metadata changes persisted in the object store.", "{commit}", func(s *state) uint64 { return s.meta.Commits })
-	counter("nfs4s3.meta.batches", "Metadata changes persisted in the object store. Divided by the commits, this is how many share one upload.", "{batch}", func(s *state) uint64 { return s.meta.Batches })
-	counter("nfs4s3.meta.sync_retries", "Uploads of metadata that failed and were tried again.", "{retry}", func(s *state) uint64 { return s.meta.SyncRetries })
-	pending, err := m.meter.Float64ObservableGauge("nfs4s3.meta.commit.pending",
-		metric.WithDescription("How long the commit in progress has been waiting for the object store, or 0. While it grows, every change of the file system waits."), metric.WithUnit("s"))
-	errs = append(errs, err)
-	instruments = append(instruments, pending)
-	observers = append(observers, func(o metric.Observer, s *state) {
-		var waited float64
-		if since := s.meta.PendingSince; !since.IsZero() {
-			waited = time.Since(since).Seconds()
-		}
-		o.ObserveFloat64(pending, waited)
-	})
+	// A metadata store that does not count has none of these.
+	if metaStats != nil {
+		counter("nfs4s3.meta.commits", "Groups of metadata changes persisted in the object store.", "{commit}", func(s *state) uint64 { return s.meta.Commits })
+		counter("nfs4s3.meta.batches", "Metadata changes persisted in the object store. Divided by the commits, this is how many share one upload.", "{batch}", func(s *state) uint64 { return s.meta.Batches })
+		counter("nfs4s3.meta.sync_retries", "Uploads of metadata that failed and were tried again.", "{retry}", func(s *state) uint64 { return s.meta.SyncRetries })
+		pending, err := m.meter.Float64ObservableGauge("nfs4s3.meta.commit.pending",
+			metric.WithDescription("How long the commit in progress has been waiting for the object store, or 0. While it grows, every change of the file system waits."), metric.WithUnit("s"))
+		errs = append(errs, err)
+		instruments = append(instruments, pending)
+		observers = append(observers, func(o metric.Observer, s *state) {
+			var waited float64
+			if since := s.meta.PendingSince; !since.IsZero() {
+				waited = time.Since(since).Seconds()
+			}
+			o.ObserveFloat64(pending, waited)
+		})
+	}
 
 	counter("nfs4s3.gc.runs", "Runs of the garbage collection that completed.", "{run}", func(s *state) uint64 { return s.fs.GCRuns })
 	counter("nfs4s3.gc.failures", "Runs of the garbage collection that failed.", "{run}", func(s *state) uint64 { return s.fs.GCFailures })
@@ -336,7 +340,10 @@ func (m *metrics) watch(fs *vfs.FS, srv *nfs4.Server, meta *sqlitestore.Store, c
 		return err
 	}
 	_, err = m.meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
-		s := state{fs: fs.Stats(), nfs: srv.Stats(), meta: meta.Stats()}
+		s := state{fs: fs.Stats(), nfs: srv.Stats()}
+		if metaStats != nil {
+			s.meta = metaStats()
+		}
 		if cache != nil {
 			s.cache = cache.Stats()
 		}

@@ -5,8 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"go.opentelemetry.io/otel"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"io"
 	"log/slog"
 	"net"
@@ -16,13 +14,11 @@ import (
 	"strconv"
 	"time"
 
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+
 	"github.com/alecthomas/kong"
 
-	"github.com/fujiwara/nfs4s3/blockcache"
-	"github.com/fujiwara/nfs4s3/fusefs"
-	"github.com/fujiwara/nfs4s3/metastore"
 	"github.com/fujiwara/nfs4s3/metastore/sqlitestore"
-	"github.com/fujiwara/nfs4s3/nfs4"
 	"github.com/fujiwara/nfs4s3/objstore"
 	"github.com/fujiwara/nfs4s3/vfs"
 )
@@ -55,8 +51,25 @@ type InitCmd struct {
 	RootMode string `help:"Mode of the root directory, in octal." default:"0755"`
 }
 
-// ServeCmd serves a file system.
-type ServeCmd struct {
+// ServeOptions are the settings of a server that do not depend on what holds
+// the file system. The tags are those of the command line of nfs4s3, so a
+// command of its own that embeds the struct in what kong parses has the same
+// flags with the same defaults. One that fills the fields itself gets no
+// defaults: a zero is a zero, which turns off what the help says it turns
+// off, and is no grace of the garbage collection and no time for a commit
+// before the server calls itself unhealthy.
+type ServeOptions struct {
+	// FSID is the ID of the file system.
+	FSID string `kong:"-"`
+	// Bucket names what holds the file system, in the logs and as an
+	// attribute of the metrics. It may be empty.
+	Bucket string `kong:"-"`
+	// Dir is a local directory for the cache of data. It is needed with
+	// CacheDisk only.
+	Dir string `kong:"-"`
+	// Logger gets the log. Default: slog.Default().
+	Logger *slog.Logger `kong:"-"`
+
 	FuseMount     string        `name:"fuse-mount" help:"Mount the file system at this directory through FUSE, on this host, instead of serving NFS. Needs fusermount3." placeholder:"DIR" env:"NFS4S3_FUSE_MOUNT"`
 	Listen        string        `help:"Address to listen on." default:"0.0.0.0:2049" env:"NFS4S3_LISTEN"`
 	NoRootSquash  bool          `help:"Do not map UID 0 and GID 0 to 65534." env:"NFS4S3_NO_ROOT_SQUASH"`
@@ -67,7 +80,6 @@ type ServeCmd struct {
 	AsyncInterval time.Duration `help:"With --async, how long a change of the namespace may wait for its upload." default:"1s" env:"NFS4S3_ASYNC_INTERVAL"`
 
 	BufferLimit       Size          `help:"Memory for written data that is not uploaded yet. Above half of it uploads start early; above all of it clients are told to wait." default:"256MiB" env:"NFS4S3_BUFFER_LIMIT"`
-	CommitPipeline    int           `help:"How many uploads of metadata may be on their way to S3 at a time. With 1, a change waits for the upload that is under way before its own begins." default:"1" env:"NFS4S3_COMMIT_PIPELINE"`
 	GroupCommitWindow time.Duration `help:"How long to wait for more changes before uploading, so that they share requests to S3. Adds that much latency to every change." default:"0s" env:"NFS4S3_GROUP_COMMIT_WINDOW"`
 	CacheMemory       Size          `help:"Memory for the cache of data read from S3. 0 disables the cache." default:"256MiB" env:"NFS4S3_CACHE_MEMORY"`
 	CacheDisk         Size          `help:"Disk space, below --dir, for the cache of data read from S3. 0 keeps the cache in memory only." default:"1GiB" env:"NFS4S3_CACHE_DISK"`
@@ -79,9 +91,6 @@ type ServeCmd struct {
 	RepackThreshold float64       `help:"Segments of which less than this share is still in use are rewritten. 0 disables rewriting." default:"0.5" env:"NFS4S3_REPACK_THRESHOLD"`
 	GCMergeBelow    Size          `name:"gc-merge-below" help:"Segments with less data in use than this are copied together into larger ones, so that files written one by one do not take a request to S3 each to read. 0 disables it." default:"1MiB" env:"NFS4S3_GC_MERGE_BELOW"`
 
-	Standby         bool          `help:"Do not serve yet: follow the server that has the file system, keeping a copy of its metadata, and take over when told to, by SIGUSR1 or by POST /promote on the admin endpoint. The server that is replaced stops." env:"NFS4S3_STANDBY"`
-	StandbyInterval time.Duration `help:"How often a standby looks for changes of the metadata." default:"5s" env:"NFS4S3_STANDBY_INTERVAL"`
-
 	AdminListen     string        `help:"Address for the HTTP endpoint with /healthz, POST /gc and POST /promote. Not served when empty. It has no authentication: keep it off public networks." env:"NFS4S3_ADMIN_LISTEN"`
 	AdminPprof      bool          `name:"admin-pprof" help:"Serve the profiles of the Go runtime on the admin endpoint, below /debug/pprof/: where the memory and the CPU time go." env:"NFS4S3_ADMIN_PPROF"`
 	ShutdownTimeout time.Duration `help:"How long requests in progress get to finish and to be answered when the server is stopped. Their clients would send them again to the next server, which fails for a rename, a remove or a link that was done. 0 closes the connections at once." default:"10s" env:"NFS4S3_SHUTDOWN_TIMEOUT"`
@@ -91,17 +100,27 @@ type ServeCmd struct {
 	InlineThreshold Size          `help:"Data up to this size is stored with the metadata instead of in a segment: at the head of a file, and anywhere when the writer waits for S3 (not with --async all)." default:"4KiB" env:"NFS4S3_INLINE_THRESHOLD"`
 	InlineLimit     Size          `help:"How much data of one file may gather with the metadata before it is moved to a segment. 0 never moves it." default:"1MiB" env:"NFS4S3_INLINE_LIMIT"`
 
+	// OnListen, if set, is called with the address the server listens on.
+	// OnAdminListen is the same for the admin endpoint.
+	OnListen      func(net.Addr) `kong:"-"`
+	OnAdminListen func(net.Addr) `kong:"-"`
+	// OnMount, if set, is called with the directory once it is mounted.
+	OnMount func(string) `kong:"-"`
+	// MetricReader, if set, reads the metrics, whether or not they are
+	// exported.
+	MetricReader sdkmetric.Reader `kong:"-"`
+}
+
+// ServeCmd serves a file system that is in S3, with its metadata in SQLite.
+type ServeCmd struct {
+	ServeOptions `embed:""`
+
+	CommitPipeline  int           `help:"How many uploads of metadata may be on their way to S3 at a time. With 1, a change waits for the upload that is under way before its own begins." default:"1" env:"NFS4S3_COMMIT_PIPELINE"`
+	Standby         bool          `help:"Do not serve yet: follow the server that has the file system, keeping a copy of its metadata, and take over when told to, by SIGUSR1 or by POST /promote on the admin endpoint. The server that is replaced stops." env:"NFS4S3_STANDBY"`
+	StandbyInterval time.Duration `help:"How often a standby looks for changes of the metadata." default:"5s" env:"NFS4S3_STANDBY_INTERVAL"`
+
 	// onStandby, if set, is called when the server stands by.
 	onStandby func(*sqlitestore.Follower)
-	// onListen, if set, is called with the address the server listens on.
-	// onAdminListen is the same for the admin endpoint.
-	onAdminListen func(net.Addr)
-	// metricReader, if set, reads the metrics, whether or not they are
-	// exported.
-	metricReader sdkmetric.Reader
-	onListen     func(net.Addr)
-	// onMount, if set, is called with the directory once it is mounted.
-	onMount func(string)
 }
 
 // GCCmd runs the garbage collection.
@@ -209,8 +228,8 @@ func openError(err error) error {
 // openStores opens the object store and the metadata store of the file
 // system. Opening the metadata store takes it over from a process that has
 // it open and is not alive, and with --takeover from any.
-func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced func(), m *metrics) (objstore.Store, *sqlitestore.Store, error) {
-	objs, opts, err := cli.storeOptions(ctx, logger, onFenced, m)
+func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger) (objstore.Store, *sqlitestore.Store, error) {
+	objs, opts, err := cli.storeOptions(ctx, &ServeEnv{Logger: logger})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -222,25 +241,20 @@ func (cli *CLI) openStores(ctx context.Context, logger *slog.Logger, onFenced fu
 }
 
 // storeOptions opens the bucket and returns it with the options of the
-// metadata store.
-func (cli *CLI) storeOptions(ctx context.Context, logger *slog.Logger, onFenced func(), m *metrics) (objstore.Store, sqlitestore.Options, error) {
+// metadata store. The environment says who is told what: that of Serve, or
+// an empty one for a command that does not serve.
+func (cli *CLI) storeOptions(ctx context.Context, env *ServeEnv) (objstore.Store, sqlitestore.Options, error) {
 	var none sqlitestore.Options
 	if cli.Serve.GroupCommitWindow < 0 {
 		return nil, none, errors.New("the group commit window must not be negative")
 	}
-	var onAttempt func(objstore.Attempt)
-	if m != nil {
-		onAttempt = m.observeAttempt
-	}
-	s3, err := cli.openObjects(ctx, onAttempt)
+	s3, err := cli.openObjects(ctx, env.ObserveAttempt)
 	if err != nil {
 		return nil, none, err
 	}
 	var objs objstore.Store = s3
-	var onCommit func(int, time.Duration)
-	if m != nil {
-		objs = objstore.NewObserved(s3, m.observeS3)
-		onCommit = m.observeCommit
+	if env.ObserveRequest != nil {
+		objs = objstore.NewObserved(s3, env.ObserveRequest)
 	}
 	dir, err := cli.localDir()
 	if err != nil {
@@ -260,9 +274,9 @@ func (cli *CLI) storeOptions(ctx context.Context, logger *slog.Logger, onFenced 
 		ObjectStore: objs,
 		Prefix:      cli.FSID + "/meta",
 		Dir:         dir,
-		OnFenced:    onFenced,
-		OnCommit:    onCommit,
-		Logger:      logger,
+		OnFenced:    env.Fenced,
+		OnCommit:    env.ObserveCommit,
+		Logger:      env.Logger,
 
 		Note:  true,
 		Guard: !cli.Takeover,
@@ -362,33 +376,12 @@ func (cli *CLI) localDir() (string, error) {
 	return filepath.Join(cache, "nfs4s3", cli.FSID), nil
 }
 
-// openCache creates the cache of the data read from the object store, or
-// returns nil when it is turned off.
-func (cli *CLI) openCache(objs objstore.Store, logger *slog.Logger) (*blockcache.Cache, error) {
-	if cli.Serve.CacheMemory <= 0 {
-		return nil, nil
-	}
-	opts := blockcache.Options{
-		MemoryBytes: int64(cli.Serve.CacheMemory),
-		DiskBytes:   int64(cli.Serve.CacheDisk),
-		Logger:      logger,
-	}
-	if opts.DiskBytes > 0 {
-		dir, err := cli.localDir()
-		if err != nil {
-			return nil, err
-		}
-		opts.Dir = filepath.Join(dir, "cache")
-	}
-	return blockcache.New(objs, opts)
-}
-
 func (cli *CLI) init(ctx context.Context, logger *slog.Logger) (err error) {
 	mode, err := strconv.ParseUint(cli.Init.RootMode, 8, 32)
 	if err != nil || mode > 0o7777 {
 		return fmt.Errorf("invalid --root-mode %q", cli.Init.RootMode)
 	}
-	_, meta, err := cli.openStores(ctx, logger, nil, nil)
+	_, meta, err := cli.openStores(ctx, logger)
 	if err != nil {
 		return err
 	}
@@ -415,7 +408,7 @@ func (cli *CLI) gc(ctx context.Context, logger *slog.Logger) (err error) {
 		return errors.New("the repack threshold must be between 0 and 1, and the stray age must not be negative")
 	}
 	shutdown := context.WithoutCancel(ctx)
-	objs, meta, err := cli.openStores(ctx, logger, nil, nil)
+	objs, meta, err := cli.openStores(ctx, logger)
 	if err != nil {
 		return err
 	}
@@ -500,241 +493,36 @@ func (cli *CLI) fsck(ctx context.Context, logger *slog.Logger) error {
 	return nil
 }
 
-func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) (err error) {
-	if cli.Serve.GCGrace < 0 || cli.Serve.GCStrayAge < 0 || cli.Serve.RepackThreshold < 0 || cli.Serve.RepackThreshold > 1 {
-		return errors.New("the times of the garbage collection must not be negative, and the repack threshold must be between 0 and 1")
-	}
-	// Zero stands for the default.
-	if cli.Serve.LeaseTime != 0 && cli.Serve.LeaseTime < time.Second {
-		return errors.New("the lease time must be at least a second")
-	}
-	// Shutting down takes requests to S3, which must not be cut short
-	// by the signal that asked for it.
-	shutdown := context.WithoutCancel(ctx)
-	ctx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-	// A server that lost the file system to another one can only stop.
-	// The metadata store notices even when no request is being served.
-	fenced := func() { cancel(metastore.ErrFenced) }
-	// Metrics are measured when the environment says where to send them.
-	var m *metrics
-	provider, err := cli.newMeterProvider(ctx, cli.Serve.metricReader)
+// serve serves the file system in the bucket, with its metadata in SQLite.
+func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) error {
+	opts := cli.Serve.ServeOptions
+	opts.FSID, opts.Bucket, opts.Logger = cli.FSID, cli.Bucket, logger
+	dir, err := cli.localDir()
 	if err != nil {
 		return err
 	}
-	if provider != nil {
-		otel.SetErrorHandler(otel.ErrorHandlerFunc(func(err error) {
-			logger.Warn("metrics", "error", err)
-		}))
-		defer func() {
-			// Send what was measured last.
-			flush, cancel := context.WithTimeout(shutdown, 5*time.Second)
-			defer cancel()
-			if serr := provider.Shutdown(flush); serr != nil {
-				logger.Warn("the last metrics were not exported", "error", serr)
-			}
-		}()
-		if m, err = newMetrics(provider); err != nil {
-			return err
-		}
-		logger.Info("exporting metrics")
-	}
-	// The admin endpoint of a standby is there before the file system.
-	var adm *admin
-	listenAdmin := func() (func(), error) {
-		al, lerr := net.Listen("tcp", cli.Serve.AdminListen)
-		if lerr != nil {
-			return nil, lerr
-		}
-		adm = &admin{stall: cli.Serve.HealthStall, profiling: cli.Serve.AdminPprof}
-		adminDone := make(chan error, 1)
-		go func() { adminDone <- adm.serve(ctx, al) }()
-		logger.Info("serving the admin endpoint", "listen", al.Addr().String())
-		if cli.Serve.onAdminListen != nil {
-			cli.Serve.onAdminListen(al.Addr())
-		}
-		return func() {
-			cancel(nil)
-			if aerr := <-adminDone; aerr != nil {
-				err = errors.Join(err, fmt.Errorf("admin endpoint: %w", aerr))
-			}
-		}, nil
-	}
-	objs, storeOpts, err := cli.storeOptions(ctx, logger, fenced, m)
-	if err != nil {
-		return err
-	}
-	var meta *sqlitestore.Store
-	if cli.Serve.Standby {
-		if cli.Serve.AdminListen != "" {
-			stop, err := listenAdmin()
-			if err != nil {
-				return err
-			}
-			defer stop()
-		}
-		meta, err = cli.standBy(ctx, logger, storeOpts, adm, m)
-		if errors.Is(err, errStandbyStopped) {
-			logger.Info("shutting down")
-			return nil
-		}
-	} else if meta, err = sqlitestore.Open(ctx, storeOpts); err != nil {
-		err = openError(err)
-	}
-	if err != nil {
-		return err
-	}
-	defer func() {
-		err = errors.Join(err, meta.Close(shutdown))
-	}()
-	flush := cli.Serve.FlushInterval
-	if flush <= 0 {
-		flush = -1
-	}
-	cache, err := cli.openCache(objs, logger)
-	if err != nil {
-		return err
-	}
-	if cache != nil {
-		defer cache.Close()
-	}
-	inlineLimit := int64(cli.Serve.InlineLimit)
-	if inlineLimit <= 0 {
-		inlineLimit = -1
-	}
-	readAhead := int64(cli.Serve.ReadAhead)
-	if readAhead <= 0 {
-		readAhead = -1
-	}
-	gcInterval := cli.Serve.GCInterval
-	if gcInterval <= 0 {
-		gcInterval = -1
-	}
-	gcOpts := vfs.GCOptions{
-		Grace:           cli.Serve.GCGrace,
-		StrayAge:        cli.Serve.GCStrayAge,
-		RepackThreshold: cli.Serve.RepackThreshold,
-		RepackLimit:     vfs.DefaultGCOptions().RepackLimit,
-		MergeBelow:      int64(cli.Serve.GCMergeBelow),
-	}
-	var observeWait func(string, time.Duration)
-	if m != nil {
-		observeWait = m.observeLockWait
-	}
-	async := map[string]vfs.Async{"namespace": vfs.AsyncNamespace, "all": vfs.AsyncAll}[cli.Serve.Async]
-	if async != vfs.AsyncNone {
-		if cli.Serve.AsyncInterval <= 0 {
-			return errors.New("--async-interval must be positive")
-		}
-		if async == vfs.AsyncAll && cli.Serve.FlushInterval <= 0 {
-			return errors.New("--async=all needs a positive --flush-interval: nothing else uploads the writes")
-		}
-		logger.Warn("changes are acknowledged before they are in S3: a crash loses the latest of them",
-			"async", cli.Serve.Async, "async_interval", cli.Serve.AsyncInterval.String(), "flush_interval", cli.Serve.FlushInterval.String())
-	}
-	fs, err := vfs.Open(ctx, meta, objs, vfs.Options{
-		Async:       async,
-		FSID:        cli.FSID,
-		ObserveWait: observeWait,
-		// With FUSE the kernel has checked who may do what.
-		DisableRootSquash: cli.Serve.NoRootSquash || cli.Serve.FuseMount != "",
-		GCInterval:        gcInterval,
-		SegmentTargetSize: int64(cli.Serve.SegmentSize),
-		Capacity:          uint64(cli.Serve.Capacity),
-		InlineThreshold:   int(cli.Serve.InlineThreshold),
-		InlineLimit:       inlineLimit,
-		GC:                gcOpts,
-		FlushInterval:     flush,
-		BufferLimit:       int64(cli.Serve.BufferLimit),
-		GroupCommitWindow: cli.Serve.GroupCommitWindow,
-		Cache:             cache,
-		ReadAhead:         readAhead,
-		Logger:            logger,
-	})
-	if errors.Is(err, vfs.ErrNotFormatted) {
-		return fmt.Errorf("%w; create it with the init command", err)
-	}
-	if err != nil {
-		return err
-	}
-	defer func() {
-		// Persist what clients have written but not committed.
-		if cerr := fs.Close(shutdown); cerr != nil && !errors.Is(cerr, metastore.ErrFenced) {
-			err = errors.Join(err, fmt.Errorf("flush: %w", cerr))
-		}
-	}()
-
-	cfg := nfs4.Config{
-		LeaseTime:    cli.Serve.LeaseTime,
-		DrainTimeout: cli.Serve.ShutdownTimeout,
-		Logger:       logger,
-		OnFenced:     func(error) { fenced() },
-	}
-	if m != nil {
-		cfg.Observe = m.observeNFS
-	}
-	srv := nfs4.NewServer(fs, cfg)
-	if m != nil {
-		if err := m.watch(fs, srv, meta, cache); err != nil {
-			return err
-		}
-	}
-	if cli.Serve.AdminListen != "" {
-		if adm == nil {
-			stop, err := listenAdmin()
-			if err != nil {
-				return err
-			}
-			defer stop()
-		}
-		adm.setServing(
-			func() time.Time { return meta.Stats().PendingSince },
-			func(ctx context.Context) (vfs.GCStats, error) { return fs.GC(ctx, gcOpts) },
-		)
-	}
-	if cli.Serve.FuseMount != "" {
-		mounted, err := fusefs.New(fs, cli.Serve.FuseMount, fusefs.Options{
-			Timeout:  time.Second,
-			Source:   cli.FSID,
-			Logger:   logger,
-			OnFenced: fenced,
-		})
+	opts.Dir = dir
+	return Serve(ctx, opts, func(ctx context.Context, env *ServeEnv) (*Stores, error) {
+		objs, storeOpts, err := cli.storeOptions(ctx, env)
 		if err != nil {
-			return fmt.Errorf("fuse: %w", err)
+			return nil, err
 		}
-		logger.Info("mounted", "dir", cli.Serve.FuseMount, "bucket", cli.Bucket, "fs-id", cli.FSID)
-		if cli.Serve.onMount != nil {
-			cli.Serve.onMount(cli.Serve.FuseMount)
+		var meta *sqlitestore.Store
+		if cli.Serve.Standby {
+			adm, err := env.admin()
+			if err != nil {
+				return nil, err
+			}
+			if meta, err = cli.standBy(ctx, env.Logger, storeOpts, adm, env.metrics); err != nil {
+				return nil, err
+			}
+		} else if meta, err = sqlitestore.Open(ctx, storeOpts); err != nil {
+			return nil, openError(err)
 		}
-		select {
-		case <-ctx.Done():
-		case <-mounted.Done():
-			logger.Info("unmounted", "dir", cli.Serve.FuseMount)
-		}
-		if err := mounted.Close(cli.Serve.ShutdownTimeout); err != nil {
-			logger.Warn("unmounting failed", "error", err)
-		}
-		if cause := context.Cause(ctx); errors.Is(cause, metastore.ErrFenced) {
-			return fmt.Errorf("another server has taken over the file system: %w", cause)
-		}
-		logger.Info("shutting down")
-		return nil
-	}
-	l, err := net.Listen("tcp", cli.Serve.Listen)
-	if err != nil {
-		return err
-	}
-	logger.Info("serving", "listen", l.Addr().String(), "bucket", cli.Bucket, "fs-id", cli.FSID)
-	if cli.Serve.onListen != nil {
-		cli.Serve.onListen(l.Addr())
-	}
-	// Being asked to stop while still starting is not a failure.
-	if err := srv.Serve(ctx, l); err != nil && !(errors.Is(err, context.Canceled) && ctx.Err() != nil) {
-		return err
-	}
-	if cause := context.Cause(ctx); errors.Is(cause, metastore.ErrFenced) {
-		return fmt.Errorf("another server has taken over the file system: %w", cause)
-	}
-	logger.Info("shutting down")
-	return nil
+		return &Stores{
+			Meta:      meta,
+			Objects:   objs,
+			MetaStats: func() MetaStats { return MetaStats(meta.Stats()) },
+		}, nil
+	})
 }

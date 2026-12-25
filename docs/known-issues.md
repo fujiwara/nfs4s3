@@ -113,3 +113,10 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 - **A takeover from a server that still runs has not happened on a real S3**, only on versitygw. The starts of the benchmarks sealed directories whose writers had stopped.
 - **Little has run against a real S3**: the long-running test with the Linux client, for ten minutes (ADR 0015), and the benchmarks of [bench-results.md](bench-results.md). No test with failures.
 - **Failures below the SDK are tested against versitygw only.** How a real S3 answers a repeated `CompleteMultipartUpload` or a throttled request may differ.
+
+## Packages
+
+- **What the packages export changes without notice** while the version is 0 ([ADR 0048](ADR/0048-packages-for-other-stores.md)). The names were not chosen to be seen from outside.
+- **No store other than the ones of this repository has been below the file system.** The conformance suites and the tests on the stores in memory are all that says another one would do.
+- **A metadata store whose reads cross a network has not been measured.** The file system reads key by key and has no cache of metadata.
+- **A server on another store has no standby, no look for a server that has not stopped and no check on a snapshot** unless its command brings them; they are parts of the store on SQLite.

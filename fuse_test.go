@@ -31,7 +31,7 @@ func startFuse(t *testing.T, ctx context.Context, cli CLI) (string, func() error
 	cli.Serve.FlushInterval = time.Second
 	cli.Serve.CacheMemory, cli.Serve.CacheDisk = 16<<20, 16<<20
 	cli.Serve.ShutdownTimeout = time.Minute
-	cli.Serve.onMount = func(d string) { mounted <- d }
+	cli.Serve.OnMount = func(d string) { mounted <- d }
 	go func() { done <- cli.serve(ctx, slog.New(slog.DiscardHandler)) }()
 	wait := func() error {
 		select {
