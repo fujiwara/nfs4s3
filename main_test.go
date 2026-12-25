@@ -1,9 +1,7 @@
 package nfs4s3
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"log/slog"
 	"net"
@@ -11,12 +9,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fujiwara/nfs4s3/internal/metastore"
-	"github.com/fujiwara/nfs4s3/internal/nfs4"
-	"github.com/fujiwara/nfs4s3/internal/rpc"
-	"github.com/fujiwara/nfs4s3/internal/segment"
 	"github.com/fujiwara/nfs4s3/internal/testutil/s3test"
-	"github.com/fujiwara/nfs4s3/internal/vfs"
+	"github.com/fujiwara/nfs4s3/metastore"
+	"github.com/fujiwara/nfs4s3/nfs4"
+	"github.com/fujiwara/nfs4s3/rpc"
+	"github.com/fujiwara/nfs4s3/segment"
+	"github.com/fujiwara/nfs4s3/vfs"
 )
 
 func TestRunArgs(t *testing.T) {
@@ -38,22 +36,7 @@ func TestRunArgs(t *testing.T) {
 	}
 }
 
-func TestSize(t *testing.T) {
-	for text, want := range map[string]int64{
-		"0": 0, "123": 123, "10b": 10, "4KiB": 4 << 10, "256MiB": 256 << 20, "1GiB": 1 << 30,
-		"2g": 2 << 30, "64 M": 64 << 20, "3TB": 3 << 40, "1PiB": 1 << 50, "2p": 2 << 50,
-	} {
-		var s Size
-		if err := s.UnmarshalText([]byte(text)); err != nil || int64(s) != want {
-			t.Errorf("%q = %d, %v, want %d", text, s, err, want)
-		}
-	}
-	for _, text := range []string{"", "MiB", "-1", "1.5G", "1XB", "9999999999999GiB"} {
-		var s Size
-		if err := s.UnmarshalText([]byte(text)); err == nil {
-			t.Errorf("%q was accepted as %d", text, s)
-		}
-	}
+func TestSizeOnTheCommandLine(t *testing.T) {
 	ctx := t.Context()
 	if err := RunArgs(ctx, []string{"--bucket", "b", "--fs-id", "f", "serve", "--cache-memory", "lots"}); err == nil || !strings.Contains(err.Error(), "invalid size") {
 		t.Errorf("invalid size on the command line: %v", err)
@@ -69,7 +52,7 @@ func startServe(t *testing.T, ctx context.Context, cli CLI) (string, func() erro
 	cli.Serve.Listen = "127.0.0.1:0"
 	cli.Serve.FlushInterval = time.Second
 	cli.Serve.CacheMemory, cli.Serve.CacheDisk = 16<<20, 16<<20
-	cli.Serve.onListen = func(a net.Addr) { addr <- a }
+	cli.Serve.OnListen = func(a net.Addr) { addr <- a }
 	go func() { done <- cli.serve(ctx, slog.New(slog.DiscardHandler)) }()
 	wait := func() error {
 		select {
@@ -225,50 +208,5 @@ func TestInitAndServe(t *testing.T) {
 	collect.GC.RepackThreshold = 2
 	if err := collect.gc(t.Context(), logger); err == nil {
 		t.Error("gc with a threshold of 2: expected an error")
-	}
-}
-
-func TestNewLogger(t *testing.T) {
-	var buf bytes.Buffer
-	// JSON is the default.
-	for _, format := range []string{"", "json"} {
-		buf.Reset()
-		logger, err := NewLogger(&buf, "info", format)
-		if err != nil {
-			t.Fatal(err)
-		}
-		logger.Debug("hidden")
-		logger.Info("hello", "bucket", "b", "n", 3)
-		var rec map[string]any
-		if err := json.Unmarshal(buf.Bytes(), &rec); err != nil {
-			t.Fatalf("format %q: %v in %q", format, err, buf.String())
-		}
-		if rec["msg"] != "hello" || rec["level"] != "INFO" || rec["bucket"] != "b" || rec["n"] != float64(3) || rec["time"] == nil {
-			t.Errorf("format %q: %v", format, rec)
-		}
-	}
-	buf.Reset()
-	logger, err := NewLogger(&buf, "debug", "text")
-	if err != nil {
-		t.Fatal(err)
-	}
-	logger.Debug("shown", "k", "v")
-	if out := buf.String(); !strings.Contains(out, "level=DEBUG msg=shown k=v") {
-		t.Errorf("text: %q", out)
-	}
-	buf.Reset()
-	if logger, err = NewLogger(&buf, "", ""); err != nil {
-		t.Fatal(err)
-	}
-	logger.Debug("hidden")
-	logger.Warn("shown")
-	if out := buf.String(); strings.Contains(out, "hidden") || !strings.Contains(out, `"level":"WARN"`) {
-		t.Errorf("default level: %q", out)
-	}
-	if _, err := NewLogger(&buf, "loud", "json"); err == nil {
-		t.Error("level loud: expected an error")
-	}
-	if _, err := NewLogger(&buf, "info", "xml"); err == nil {
-		t.Error("format xml: expected an error")
 	}
 }

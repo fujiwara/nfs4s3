@@ -51,7 +51,7 @@ A test that fails on a busy runner and passes when it runs again hides the failu
 - Sleeping to see that something does *not* happen is fine: on a slow machine it sees less, and does not fail.
 - A test that mounts through FUSE does not start a program, and does not map a file of the mount, while its own process has a file of that mount open. The process answers the kernel for the mount, and both hold it until the kernel is answered: with a garbage collection at that moment the test hangs, and cannot be killed. Another process holds the files.
 
-`make test-stress` runs the tests of every package with the race detector, several copies at once on two CPUs, which makes such a test fail within minutes. Run it for the package of a test that is new or changed and has goroutines, waits or timeouts in it (`STRESS_PACKAGES=./internal/vfs`, `RUN=TestName`, `COUNT=20`). All packages run weekly in the `long test` workflow. When a test fails there or on a runner, do not only run it again: make it fail with the script, find which of the above it does, and fix that.
+`make test-stress` runs the tests of every package with the race detector, several copies at once on two CPUs, which makes such a test fail within minutes. Run it for the package of a test that is new or changed and has goroutines, waits or timeouts in it (`STRESS_PACKAGES=./vfs`, `RUN=TestName`, `COUNT=20`). All packages run weekly in the `long test` workflow. When a test fails there or on a runner, do not only run it again: make it fail with the script, find which of the above it does, and fix that.
 
 ## Running tests locally
 

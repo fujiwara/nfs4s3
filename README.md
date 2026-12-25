@@ -8,20 +8,25 @@ The design is described in [docs/design.md](docs/design.md), and the decisions b
 
 Work in progress. The server can be mounted, clients keep their open files and locks across a restart of the server, it rides out failures of S3, and it deletes what is no longer needed. What it has not seen is time: the long-running tests are minutes long and run against an S3 server in a container, and on Amazon S3 it has run for the hours of a benchmark ([docs/bench-results.md](docs/bench-results.md)). Do not store data on it that you cannot lose.
 
+The command is the root package, which opens S3 and the store on SQLite and hands them to `server`. They can be imported; while the version is 0, what they export changes without notice.
+
 | Package | Contents |
 | --- | --- |
-| `internal/objstore` | Object store abstraction with conditional writes (`If-None-Match`, `If-Match`), an S3 implementation, an in-memory implementation for tests, and a wrapper that counts requests and injects failures |
-| `internal/metastore` | Interface of the metadata store: `Get`, `MultiGet`, `Scan`, `Commit`, `Close`, and the `ErrFenced` error |
-| `internal/metastore/sqlitestore` | Metadata store on SQLite, replicated by [Litestream](https://litestream.io/) embedded as a library. Pure Go |
-| `internal/metastore/memstore` | Metadata store in memory, for tests |
-| `internal/metastore/metastoretest` | Conformance suite and benchmark that the metadata stores run |
-| `internal/segment` | Format of the data segments: writer, range reads, checksums |
-| `internal/blockcache` | Cache of segments in blocks, in memory and on local disk |
-| `internal/vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles, the consistency check, and the garbage collection |
-| `internal/xdr` | XDR encoder and decoder |
-| `internal/rpc` | ONC RPC server over TCP with AUTH_SYS |
-| `internal/nfs4` | NFSv4.1 and NFSv4.2 server: COMPOUND, sessions with a reply cache, attributes, named attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
-| `internal/fusefs` | FUSE front end on the same file system layer: a mount on the host of the process, with the kernel checking permissions and keeping locks |
+| `objstore` | Object store abstraction with conditional writes (`If-None-Match`, `If-Match`), an in-memory implementation for tests, and wrappers that count requests and inject failures |
+| `objstore/s3store` | The object store on S3 |
+| `objstore/objstoretest` | Conformance suite that the object stores run |
+| `metastore` | Interface of the metadata store: `Get`, `MultiGet`, `Scan`, `Commit`, `Close`, and the `ErrFenced` error |
+| `metastore/sqlitestore` | Metadata store on SQLite, replicated by [Litestream](https://litestream.io/) embedded as a library. Pure Go |
+| `metastore/memstore` | Metadata store in memory, for tests |
+| `metastore/metastoretest` | Conformance suite and benchmark that the metadata stores run |
+| `segment` | Format of the data segments: writer, range reads, checksums |
+| `blockcache` | Cache of segments in blocks, in memory and on local disk |
+| `vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles, the consistency check, and the garbage collection |
+| `xdr` | XDR encoder and decoder |
+| `rpc` | ONC RPC server over TCP with AUTH_SYS |
+| `nfs4` | NFSv4.1 and NFSv4.2 server: COMPOUND, sessions with a reply cache, attributes, named attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
+| `fusefs` | FUSE front end on the same file system layer: a mount on the host of the process, with the kernel checking permissions and keeping locks |
+| `server` | A server on stores that the caller opens: metrics, the admin endpoint, the file system, NFS or FUSE, the stop |
 
 What the system is and how its parts fit is in [docs/design.md](docs/design.md); why each thing was decided, and what was measured, in the ADRs of [docs/ADR/](docs/ADR/).
 
@@ -253,6 +258,33 @@ By default a change is in S3 when the client gets its answer: creating, removing
 - With `all` the server answers synchronous writes and `COMMIT` before the data is in S3, as the `async` export option of the Linux NFS server does. A program that relies on `fsync` can lose what it was told is safe.
 - A client that holds a file open across a crash that took the file back gets `ESTALE`.
 
+## Other stores
+
+The command keeps a file system in S3 with its metadata in SQLite, and nothing else. A file system on other stores, such as a key-value store of your own for the metadata, or an object store that does not speak S3, is served by a command of your own that imports the packages ([ADR 0048](docs/ADR/0048-packages-for-other-stores.md)):
+
+```go
+var cli struct {
+	FSID                string `name:"fs-id" required:""`
+	server.Options `embed:""` // the flags of serve, with their defaults
+}
+kong.Parse(&cli)
+opts := cli.Options
+opts.FSID = cli.FSID
+err := server.Serve(ctx, opts, func(ctx context.Context, env *server.Env) (*server.Stores, error) {
+	meta, err := mykv.Open(ctx, env.Fenced) // a metastore.Store
+	if err != nil {
+		return nil, err
+	}
+	return &server.Stores{Meta: meta, Objects: myObjects}, nil // an objstore.Store
+})
+```
+
+- The stores implement `metastore.Store` and `objstore.Store`, and pass `metastoretest.Run` and `objstoretest.Run`. What they must do beyond the methods is in the documentation of the two packages: above all, opening the metadata store ends the writer before, and a commit that returned is durable.
+- The fields of `server.Options` are the flags of `serve` that do not depend on the stores. Filled by hand instead of parsed, they have no defaults.
+- Neither `server` nor the packages of the two interfaces import an implementation of a store: such a command is built without the AWS SDK, SQLite and Litestream.
+- The file system is created with `vfs.Mkfs`, checked with `vfs.Check` and collected with `(*vfs.FS).GC`.
+- The standby, `--takeover` and the look for a server that has not stopped, and `fsck` on a snapshot are parts of the store on SQLite. Such a command does not have them.
+
 ## Development
 
 ```console
@@ -296,10 +328,10 @@ Failures are also injected below the AWS SDK, into the HTTP requests of the S3 c
 
 What depends on an order between concurrent actors or across a crash is also a model in TLA+, which TLC checks over every order of the steps: becoming the writer of the metadata, how commits reach S3, the garbage collection, the records of clients, and a request that a client sends again after a restart; see [tla/](tla/README.md).
 
-It also runs scripted scenarios with a crash, and with a failure of S3, at every request the scenario makes (`TestExplore` in `internal/vfs`; see [ADR 0008](docs/ADR/0008-crash-point-exploration.md)). A failure names its point, which can be run alone:
+It also runs scripted scenarios with a crash, and with a failure of S3, at every request the scenario makes (`TestExplore` in `vfs`; see [ADR 0008](docs/ADR/0008-crash-point-exploration.md)). A failure names its point, which can be run alone:
 
 ```console
-$ NFS4S3_EXPLORE_POINT="crash after request 3" go test -run TestExplore/file -v ./internal/vfs/
+$ NFS4S3_EXPLORE_POINT="crash after request 3" go test -run TestExplore/file -v ./vfs/
 ```
 
 Tests that need S3 run against an S3 compatible server:

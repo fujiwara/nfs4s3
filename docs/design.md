@@ -72,6 +72,20 @@ nfs4s3 is an NFSv4.1 and NFSv4.2 server, written in Go, that runs as a single pr
 - Metadata and file data go to S3 through the same object store layer and the same S3 client ([ADR 0001](ADR/0001-m0-storage-foundation.md)). Failures are injected at that layer and below it in tests.
 - The data path uploads a segment first and commits the metadata that refers to it afterwards. This order holds everywhere data is written or moved.
 
+### Other stores
+
+The layers are packages that a program outside this repository can import, and they reach the two stores through interfaces only ([ADR 0048](ADR/0048-packages-for-other-stores.md)). The command `nfs4s3` is these layers on S3 with the metadata in SQLite, and has no other choice. A command of its own can serve a file system on other stores: a durable key-value store for the metadata, any object store for the data. This document describes the command `nfs4s3`; where it says S3, such a command has its stores, and what is promised about S3 is then theirs to keep.
+
+What the layers need from a metadata store:
+
+- what is listed under [The store](#the-store): reads, ordered scans, and an atomic commit that returns when the batch is durable and not before;
+- that opening it ends the writer before, whose commits fail from then on;
+- reads that are fast: the file system reads key by key and has no cache of metadata of its own.
+
+And from an object store: a write that only succeeds when the object does not exist, reads of a range, a listing by prefix in key order with the time of the last change, a copy inside the store, and an object that can be read once its write has returned. Each interface has a conformance suite.
+
+What belongs to the store on SQLite and not to the layers: the [standby](#standby), the [look for a server that has not stopped](#a-server-that-has-not-stopped-is-left-alone), the snapshot that the consistency check of the command reads, the chain of generations, and the counts of commits for the metrics and the health check. A command on another store has them only if it brings them.
+
 ## What is stored in S3
 
 A file system is everything under the key prefix `<fs-id>/` of the bucket.
@@ -117,7 +131,7 @@ The metadata store is an ordered key-value store with a small contract ([ADR 000
 
 Nothing above the store depends on more than this: no transactions with conflict detection, no SQL beyond one table of keys and values.
 
-The store is SQLite, replicated by Litestream, which is embedded as a library. The build is pure Go, and this is the only store ([ADR 0033](ADR/0033-remove-slatedb.md)); the layers above reach it through an interface.
+The store is SQLite, replicated by Litestream, which is embedded as a library. The build is pure Go, and this is the only store that the command has ([ADR 0033](ADR/0033-remove-slatedb.md)); the layers above reach it through an interface, behind which [another store](#other-stores) can be.
 
 - SQLite has one table of keys and values. All writes go through one loop, the commit loop.
 - A commit is applied to the local database first and uploaded then. A reader sees it when it is applied. The VFS keeps this from mattering: whoever makes a change holds the locks of the inodes it changes until the upload has arrived ([ADR 0003](ADR/0003-m1-vfs.md), [ADR 0007](ADR/0007-m5-data-path.md)).
