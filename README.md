@@ -53,6 +53,8 @@ To use the file system on the host of the process itself, mount it through FUSE 
 $ nfs4s3 --bucket my-bucket --fs-id fs1 serve --fuse-mount /mnt/fs1
 ```
 
+In a container it takes the device and the right to mount, and where AppArmor confines containers, a profile that lets them mount: `docker run --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined`. The programs that use the mount run in the same container.
+
 The mount is there until the process ends. Everything else is as with NFS: what waits for S3, `--async`, a standby. Only one process has a file system, so it is NFS or a FUSE mount, not both; see the [design](docs/design.md#fuse) for what differs.
 
 The kernel gathers the writes of programs and sends them later: when the file is synced or closed, or by itself. A file that is renamed while it is open can so have its new name in S3 before the server was sent its data. `--fuse-no-writeback-cache` turns the gathering off: every write is then a request, which the server has when the write returns, and small writes that are not synced cost more: locally they were an eighth as many a second ([ADR 0053](docs/ADR/0053-without-the-write-back-cache.md)).
@@ -356,6 +358,8 @@ $ make test-pynfs         # run the pynfs NFSv4.1 protocol tests against the ser
 $ make test-linux-client CLIENT=alma-9  # the same with another distribution
 $ make test-linux-export  # mount parts of one file system behind TLS, by client certificate, from the Linux VM
 $ make test-fuse-samba    # share a FUSE mount with Samba in the Linux VM and use the share with smbclient
+$ make test-fuse-soak     # work on a FUSE mount in the Linux VM for SOAK_SECONDS while the server is killed again and again
+$ make test-fuse-container # mount through FUSE inside a container; needs docker only
 $ make test-freebsd-client  # the same from a FreeBSD VM
 $ make test-macos-client  # the same on a Mac, with its own client
 $ make test-pjdfstest     # run pjdfstest (POSIX semantics) on a mount in the Linux VM
@@ -378,6 +382,8 @@ CI runs `make test` and `make test-tla` on every push. The tests with a client, 
 Every test in the VM ends with `nfs4s3 fsck --verify-data`, a `nfs4s3 gc`, and the check again; a problem fails the test.
 
 `make test-soak` first runs `TestSoak`: random operations on the VFS, checked against a model, while requests to the object store fail, the garbage collection runs back to back and the file system restarts, with the consistency check after every round. `TestAsyncCrashes` follows: random operations with `--async` and a crash after every round, after which the file system must be consistent and hold what was committed. Then it does the same kind of work as `TestSoak` from the Linux VM through a mount, while the server is killed and restarted every few minutes and collects garbage every 15 seconds. See [ADR 0013](docs/ADR/0013-long-running-test.md).
+
+`make test-fuse-soak` is that with a FUSE mount, of a server inside the VM. A mount does not outlive its server, so the workers stop when the server is killed, every `FUSE_CRASH_SECONDS` (60) and every second time with its disk lost, and look on the new mount: what had completed is there (a change of a name when the call returned, what was written when the file was closed), and what the kill cut off is done, not done, or a write in part.
 
 In the part with the Linux client the server reaches S3 through the [s3fault](https://github.com/fujiwara/s3fault) proxy, which holds every response back for 50 ms, as a distant S3 does, and fails or delays some requests (`SOAK_S3FAULT_ARGS`). Any test with a real client takes such a proxy with `S3FAULT_ARGS`, for example `S3FAULT_ARGS="-delay-reply 50ms" make test-linux-client`.
 

@@ -130,7 +130,7 @@ touch "$seed/vendor-data"
 # Files that guest scripts fetch.
 # The server itself, for the scripts that run one in the guest.
 cp "$work/nfs4s3" "$seed/nfs4s3"
-cp "$root"/scripts/linux-client-*.py "$seed/"
+cp "$root"/scripts/linux-client-*.py "$root"/scripts/linux-fuse-*.py "$seed/"
 python3 "$root/scripts/test-httpd.py" "$http_port" "$seed" "$work" >"$work/http.log" 2>&1 &
 pids+=($!)
 # The guest restarts the server by asking the HTTP server.

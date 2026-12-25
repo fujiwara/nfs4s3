@@ -1,0 +1,113 @@
+#!/bin/bash
+# The server with a FUSE mount inside a container: it mounts where the
+# container has the device /dev/fuse and the capability to mount, programs
+# of the container use the mount, also those of another user, and the mount
+# goes with the server. Without the capability the server ends with an
+# error.
+#
+# Needs docker, and the network for the package of fusermount3.
+#
+#   IMAGE  the image of the container, by default ubuntu:24.04
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$PWD
+cache=$root/.cache/fuse-container
+mkdir -p "$cache"
+work=$(mktemp -d "$cache/run.XXXXXX")
+image=${IMAGE:-ubuntu:24.04}
+s3_container=
+c=
+containers=()
+cleanup() {
+    for c in "${containers[@]}"; do
+        docker rm --force "$c" >/dev/null 2>&1 || true
+    done
+    if [ -n "$s3_container" ]; then
+        docker rm --force "$s3_container" >/dev/null 2>&1 || true
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+. "$root/scripts/lib-test-server.sh"
+
+# The container need not have the libraries of this host.
+CGO_ENABLED=0 go build -o "$work/nfs4s3" ./cmd/nfs4s3
+start_s3
+"$work/nfs4s3" --bucket "$s3_bucket" --fs-id "$s3_fs_id" "${s3_args[@]}" init --root-mode 1777
+
+# container ARGS... starts a container that reaches the S3 server of the
+# test as its own host, with fusermount3 in it, and leaves its name in c.
+container() {
+    c=$(docker run --detach --rm --network "container:$s3_container" "$@" \
+        --env AWS_ACCESS_KEY_ID --env AWS_SECRET_ACCESS_KEY --env AWS_REGION \
+        --volume "$work/nfs4s3:/usr/local/bin/nfs4s3:ro" "$image" sleep 3600)
+    containers+=("$c")
+    docker exec "$c" bash -c 'apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fuse3 >/dev/null'
+}
+serve="nfs4s3 --bucket $s3_bucket --fs-id $s3_fs_id --endpoint http://127.0.0.1:7070 --path-style --dir /var/lib/nfs4s3 --log-format text serve --fuse-mount /mnt/fs"
+
+echo "--- with the device and the capability ---"
+# Where AppArmor confines containers, its profile for them forbids mounting.
+container --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
+docker exec --env SERVE="$serve" "$c" bash -euxc '
+mkdir -p /mnt/fs
+$SERVE >/tmp/server.log 2>&1 &
+pid=$!
+for _ in $(seq 300); do
+    grep -q " /mnt/fs fuse" /proc/mounts && break
+    kill -0 $pid
+    sleep 0.1
+done
+grep " /mnt/fs fuse" /proc/mounts || { cat /tmp/server.log; exit 1; }
+
+echo hello >/mnt/fs/file
+mkdir /mnt/fs/dir
+mv /mnt/fs/file /mnt/fs/dir/moved
+test "$(cat /mnt/fs/dir/moved)" = hello
+head -c 5000000 /dev/urandom >/tmp/big
+cp /tmp/big /mnt/fs/big
+cmp /tmp/big /mnt/fs/big
+# Another user of the container: the server is root there, and lets others in.
+setpriv --reuid 1000 --regid 1000 --clear-groups bash -euxc "
+    echo mine >/mnt/fs/mine
+    test \"\$(cat /mnt/fs/dir/moved)\" = hello
+    test \"\$(stat -c %u:%g /mnt/fs/mine)\" = 1000:1000
+    if echo x >/mnt/fs/dir/moved; then exit 1; fi
+"
+
+# The mount goes with the server, and what was written is there again.
+kill $pid
+wait $pid
+if grep " /mnt/fs " /proc/mounts; then exit 1; fi
+test -z "$(ls -A /mnt/fs)"
+$SERVE >>/tmp/server.log 2>&1 &
+pid=$!
+for _ in $(seq 300); do
+    grep -q " /mnt/fs fuse" /proc/mounts && break
+    kill -0 $pid
+    sleep 0.1
+done
+cmp /tmp/big /mnt/fs/big
+test "$(cat /mnt/fs/mine)" = mine
+kill $pid
+wait $pid
+'
+
+echo "--- without the capability ---"
+container --device /dev/fuse
+docker exec --env SERVE="$serve" "$c" bash -euxc '
+mkdir -p /mnt/fs
+if timeout 60 $SERVE >/tmp/server.log 2>&1; then
+    echo "the server mounted without the capability to mount" >&2
+    exit 1
+fi
+rc=$?
+tail -n 3 /tmp/server.log
+# Ended by itself, and not by the time limit.
+test $rc -ne 124
+if grep " /mnt/fs " /proc/mounts; then exit 1; fi
+'
+
+"$work/nfs4s3" --bucket "$s3_bucket" --fs-id "$s3_fs_id" "${s3_args[@]}" fsck --verify-data | tee "$work/fsck.log"
+grep -q '^0 problems' "$work/fsck.log"
+echo "FUSE container test passed"

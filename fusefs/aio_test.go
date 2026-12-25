@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -179,6 +181,97 @@ func TestDirectWriteDropsCachedPages(t *testing.T) {
 	must(t, err)
 	if !bytes.Equal(got, written) {
 		t.Error("a read after the write completed gives what was there before it")
+	}
+}
+
+// TestDirectWritersAndBufferedReaders: programs write blocks of a file past
+// the page cache, some waiting for each write and some not, while others
+// read the same blocks through the page cache all the time. For every
+// direct write the server tells the kernel to drop its pages of the block
+// before it answers, and the kernel waits there for a page that is being
+// read: nothing may wait for the other in a circle, and a read after a
+// write has completed gives what was written.
+func TestDirectWritersAndBufferedReaders(t *testing.T) {
+	e := mount(t)
+	const blocks, readers, rounds = 4, 4, 100
+	must(t, os.WriteFile(e.path("f"), make([]byte, blocks*aioBlock), 0o644))
+	writers := make([]*aio, blocks)
+	for i := range writers {
+		writers[i] = openAIO(t, e.path("f"), 1)
+	}
+	buffered, err := os.Open(e.path("f"))
+	must(t, err)
+	defer buffered.Close()
+
+	// The writers begin when every reader has read once.
+	var stop atomic.Bool
+	var reading, wg sync.WaitGroup
+	reading.Add(readers)
+	for range readers {
+		wg.Go(func() {
+			first := sync.OnceFunc(reading.Done)
+			defer first()
+			got := make([]byte, blocks*aioBlock)
+			for !stop.Load() {
+				if _, err := buffered.ReadAt(got, 0); err != nil {
+					t.Errorf("reading through the page cache: %v", err)
+					return
+				}
+				// A block is written whole, so it is read whole.
+				for b := range blocks {
+					block := got[b*aioBlock : (b+1)*aioBlock]
+					if bytes.Count(block, block[:1]) != aioBlock {
+						t.Errorf("block %d is of two writes", b)
+						return
+					}
+				}
+				first()
+			}
+		})
+	}
+	var written sync.WaitGroup
+	for b, a := range writers {
+		written.Go(func() {
+			reading.Wait()
+			got := make([]byte, aioBlock)
+			for r := range rounds {
+				for i := range a.mem {
+					a.mem[i] = byte(r%250 + 1)
+				}
+				off := int64(b * aioBlock)
+				if b%2 == 0 {
+					a.submit(aioWrite, off)
+					a.wait(1)
+				} else if _, err := unix.Pwrite(a.fd, a.mem, off); err != nil {
+					t.Errorf("a direct write: %v", err)
+					return
+				}
+				// Nobody else writes this block.
+				if _, err := buffered.ReadAt(got, off); err != nil {
+					t.Errorf("reading through the page cache: %v", err)
+					return
+				}
+				if !bytes.Equal(got, a.mem) {
+					t.Errorf("block %d after its write %d completed: read %d, written %d", b, r, got[0], a.mem[0])
+					return
+				}
+			}
+		})
+	}
+	done := make(chan struct{})
+	go func() {
+		written.Wait()
+		stop.Store(true)
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Minute):
+		// The mount is served by this process: what hangs on it is not
+		// let go by failing the test, only by the end of the process.
+		buf := make([]byte, 1<<20)
+		panic(fmt.Sprintf("writers and readers of one file hang:\n%s", buf[:runtime.Stack(buf, true)]))
 	}
 }
 

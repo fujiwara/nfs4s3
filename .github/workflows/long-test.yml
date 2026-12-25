@@ -184,6 +184,14 @@ jobs:
             id: soak
             target: test-soak
             timeout: 120
+          - name: soak (FUSE)
+            id: soak-fuse
+            target: test-fuse-soak
+            timeout: 60
+          - name: FUSE in a container
+            id: fuse-container
+            target: test-fuse-container
+            timeout: 15
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: ${{ matrix.timeout }}

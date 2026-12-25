@@ -1,4 +1,4 @@
-.PHONY: clean test test-linux-client test-linux-export test-freebsd-client test-macos-client test-pjdfstest test-fuse-pjdfstest test-fuse-samba test-cthon test-nfstest test-xfstests test-fuse-xfstests test-pynfs test-soak test-stress test-tla bench install dist
+.PHONY: clean test test-linux-client test-linux-export test-freebsd-client test-macos-client test-pjdfstest test-fuse-pjdfstest test-fuse-samba test-fuse-soak test-fuse-container test-cthon test-nfstest test-xfstests test-fuse-xfstests test-pynfs test-soak test-stress test-tla bench install dist
 
 nfs4s3: go.* *.go
 	go build -o $@ ./cmd/nfs4s3
@@ -91,6 +91,22 @@ test-soak:
 		SERVE_ARGS="--lease-time 15s --flush-interval 2s --segment-size 4MiB --gc-interval 15s --gc-grace 20s --gc-stray-age 30s" \
 		S3FAULT_ARGS="$(SOAK_S3FAULT_ARGS)" \
 		scripts/linux-client-test.sh
+
+# The same with a FUSE mount of a server inside the virtual machine, for
+# SOAK_SECONDS: programs work on the mount while the server is killed every
+# FUSE_CRASH_SECONDS, every second time with its disk lost. What had
+# completed must be there on the next mount, and fsck must find nothing.
+FUSE_CRASH_SECONDS ?= 60
+test-fuse-soak:
+	GUEST_SCRIPT=$(CURDIR)/scripts/linux-fuse-soak.sh GUEST_ENV="SOAK_SECONDS=$(SOAK_SECONDS) CRASH_SECONDS=$(FUSE_CRASH_SECONDS) FUSE_ARGS='$(FUSE_ARGS)'" \
+		TIMEOUT=$$(( $(SOAK_SECONDS) + 900 )) \
+		S3FAULT_ARGS="$(SOAK_S3FAULT_ARGS)" \
+		scripts/linux-client-test.sh
+
+# Mounts through FUSE inside a container, and uses the mount there. Needs
+# docker, and no virtual machine.
+test-fuse-container:
+	scripts/fuse-container-test.sh
 
 # Looks for tests that fail now and then: runs the tests of every package
 # with the race detector, several copies at once on two CPUs. Needs docker.
