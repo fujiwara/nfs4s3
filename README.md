@@ -349,6 +349,7 @@ $ make test-linux-client  # mount the server from a Linux VM and run git on it
 $ make test-pynfs         # run the pynfs NFSv4.1 protocol tests against the server
 $ make test-linux-client CLIENT=alma-9  # the same with another distribution
 $ make test-linux-export  # mount parts of one file system behind TLS, by client certificate, from the Linux VM
+$ make test-fuse-samba    # share a FUSE mount with Samba in the Linux VM and use the share with smbclient
 $ make test-freebsd-client  # the same from a FreeBSD VM
 $ make test-macos-client  # the same on a Mac, with its own client
 $ make test-pjdfstest     # run pjdfstest (POSIX semantics) on a mount in the Linux VM

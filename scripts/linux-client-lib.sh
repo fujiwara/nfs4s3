@@ -12,6 +12,7 @@ packages() {
             nfs) packages+=(nfs-common) ;;
             build) packages+=(gcc make libc6-dev) ;;
             stunnel) packages+=(stunnel4) ;;
+            samba) packages+=(samba smbclient) ;;
             *) packages+=("$name") ;;
             esac
         done
@@ -24,6 +25,7 @@ packages() {
             build) packages+=(gcc make glibc-devel) ;;
             # The images have curl-minimal, which conflicts with curl.
             curl) command -v curl >/dev/null || packages+=(curl) ;;
+            samba) packages+=(samba samba-client) ;;
             *) packages+=("$name") ;;
             esac
         done
@@ -89,6 +91,28 @@ fuse_mount() {
     shift
     mkdir -p "/mnt/$name"
     guest_server "$name" --fuse-mount "/mnt/$name" "$@" || return 1
+    fuse_wait "$name"
+}
+
+# fuse_crash kills the server of the guest, as a crash would, and takes the
+# dead mount away. fuse_again ARGS... then serves the same file system
+# again, mounted at the same place.
+fuse_crash() {
+    kill -KILL "$guest_server_pid"
+    wait "$guest_server_pid" || true
+    fusermount3 -u -z "/mnt/$guest_server_name"
+}
+
+fuse_again() {
+    echo "--- the server was killed and starts again ---" >>"/root/server-$guest_server_name.log"
+    "${guest_server_common[@]}" serve --fuse-mount "/mnt/$guest_server_name" "$@" >>"/root/server-$guest_server_name.log" 2>&1 &
+    guest_server_pid=$!
+    fuse_wait "$guest_server_name"
+}
+
+# fuse_wait NAME waits for the mount of the server of the guest.
+fuse_wait() {
+    local name=$1
     local _
     for _ in $(seq 300); do
         if grep -q " /mnt/$name fuse" /proc/mounts; then
