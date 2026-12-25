@@ -66,7 +66,7 @@ A process does one or the other. What is stored, and what an acknowledged change
 | The server is restarted or replaced | Clients wait and go on, with their open files and locks | Open files are lost; the programs are started again |
 | A standby | Takes over; the clients go on once the address of the service is moved to it | Takes over and mounts on its own host, for the programs there |
 | Permissions | By the numbers the client sends | Checked by the kernel of the host |
-| Missing | | A clone (`cp --reflink=always`), a rename that must not replace or that exchanges |
+| Missing | A rename that must not replace (the protocol has none) | A clone (`cp --reflink=always`), a rename that exchanges two names |
 
 In speed, on EC2 on 2026-12-24 with `--async all` ([comparison](docs/comparison.md#without-nfs-on-the-machine-of-the-server)):
 

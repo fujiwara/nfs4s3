@@ -26,7 +26,7 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 ## FUSE
 
 - **When the process dies, programs lose their open files.** The mount is dead until the next start; an NFS client waits and goes on. A program in front of the mount has to be started again.
-- **A rename that must not replace, or that exchanges two names** (`renameat2` with `RENAME_NOREPLACE` or `RENAME_EXCHANGE`) fails with `EINVAL`. Programs fall back to a plain rename (`mv -n` checks first).
+- **A rename that exchanges two names** (`renameat2` with `RENAME_EXCHANGE`) fails with `EINVAL`, and so does one that leaves a whiteout (`RENAME_WHITEOUT`).
 - **`cp --reflink=always` fails**: the kernel has no way to ask a FUSE file system for a clone. `cp` without it copies with `copy_file_range`, which the server does itself, for large files in S3.
 - **Many threads that sync one file do not add up.** The kernel lets one of them at a time write to a file and sync it: 16 jobs with `fsync` on one file did 3,400 writes a second, on 16 files 7,800 (NFS over the loopback: 9,100 and 12,500).
 - **Small writes at random places of a large file, not synced, are less than half of what NFS does**: 25,700 a second against 57,700 on EC2 with `--async all` ([bench-results.md](bench-results.md#through-fuse)). Not explained.

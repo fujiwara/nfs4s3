@@ -534,14 +534,22 @@ func (f *FS) Rmdir(cancel <-chan struct{}, h *fuse.InHeader, name string) fuse.S
 	return f.failed("rmdir", f.remove(cancel, h, name, true), "dir", h.NodeId, "name", name)
 }
 
+// renameNoReplace is RENAME_NOREPLACE of renameat2(2).
+const renameNoReplace = 1
+
 func (f *FS) Rename(cancel <-chan struct{}, in *fuse.RenameIn, oldName, newName string) fuse.Status {
-	if in.Flags != 0 {
-		// RENAME_NOREPLACE and RENAME_EXCHANGE: the file system layer
+	rename := f.vfs.Rename
+	switch in.Flags {
+	case 0:
+	case renameNoReplace:
+		rename = f.vfs.RenameNoReplace
+	default:
+		// RENAME_EXCHANGE and RENAME_WHITEOUT: the file system layer
 		// has neither.
 		return f.failed("rename with flags", fuse.EINVAL, "flags", in.Flags, "name", oldName, "to_name", newName)
 	}
 	return f.failed("rename", f.do(cancel, func(ctx context.Context) error {
-		_, _, err := f.vfs.Rename(ctx, f.cred(&in.InHeader), in.NodeId, oldName, in.Newdir, newName)
+		_, _, err := rename(ctx, f.cred(&in.InHeader), in.NodeId, oldName, in.Newdir, newName)
 		return err
 	}), "dir", in.NodeId, "name", oldName, "to_dir", in.Newdir, "to_name", newName)
 }
