@@ -323,7 +323,9 @@ The write verifier is random at every start. A client that sees it change sends 
 | Synchronous writes and `COMMIT` | in S3 when answered | in S3 when answered, with every change made before | in S3 within `--flush-interval` |
 | Unstable writes | in S3 within `--flush-interval` | the same | the same |
 
-- After a crash the file system is as it was at some earlier moment: changes are lost from one of them on, never one in the middle. Consistency does not depend on the mode.
+- After a crash the metadata is as it was at some earlier moment: its changes are lost from one of them on, never one in the middle. Consistency does not depend on the mode.
+- Written data becomes such a change when it is flushed. Until then a later change of the namespace can be in S3 without it: a file that was created, written and renamed can have its new name and not its data.
+- **A file that a rename puts in the place of another is flushed first**, and the rename is applied after the change of the flush. A program that saves a document by writing a new file and renaming it over the old one finds the old one or the new one after a crash ([ADR 0051](ADR/0051-flush-before-a-rename-that-replaces.md)). That rename waits for the upload of the data, where there is some. A rename that replaces nothing and a link do not.
 - A server that is stopped uploads everything first.
 - Unchanged in every mode: data is uploaded before the metadata that refers to it; inode numbers are reserved with a commit that waits; the records of clients and of repeated requests are committed as in the default mode; the garbage collection waits until what it read is in S3.
 - A client that holds a file open across a crash that took the file back gets `ESTALE`.

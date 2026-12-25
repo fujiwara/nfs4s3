@@ -561,9 +561,25 @@ func (fs *FS) Commit(ctx context.Context, ino uint64) error {
 // commit persists the buffered writes of a file, and with them every change
 // that was acknowledged early.
 func (fs *FS) commit(ctx context.Context, ino uint64) error {
+	return fs.flushFile(ctx, ino, true)
+}
+
+// flushFile flushes the buffered writes of a file: what the buffer holds
+// when it is called, and what a flush under way has taken. With wait it
+// returns when they are in S3, and with them every change that was
+// acknowledged early. Without, it may return when the commit of the flush is
+// applied: that is for a caller whose own commit comes after it, since the
+// commits reach S3 in their order (tla/Save.tla).
+func (fs *FS) flushFile(ctx context.Context, ino uint64, wait bool) error {
+	persisted := func() error {
+		if !wait {
+			return nil
+		}
+		return fs.persisted(ctx)
+	}
 	b := fs.lockBuffer(ino, false)
 	if b == nil {
-		return fs.persisted(ctx)
+		return persisted()
 	}
 	defer fs.unlockBuffer(ino, b)
 
@@ -571,7 +587,7 @@ func (fs *FS) commit(ctx context.Context, ino uint64) error {
 	if len(b.dirty) == 0 {
 		b.mu.Unlock()
 		// The creation of the file may still be on its way.
-		return fs.persisted(ctx)
+		return persisted()
 	}
 	b.flushing, b.dirty = b.dirty, nil
 	b.flushingBytes, b.dirtyBytes = b.dirtyBytes, 0
@@ -579,7 +595,7 @@ func (fs *FS) commit(ctx context.Context, ino uint64) error {
 	pending := pendingAttr{wtime: b.wtime, mtime: b.mtime, change: b.change, killPriv: b.killPriv}
 	b.mu.Unlock()
 
-	done, err := fs.flush(ctx, ino, chunks, pending)
+	done, err := fs.flush(ctx, ino, chunks, pending, wait)
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if done {
@@ -631,7 +647,7 @@ func (fs *FS) storedInline(off uint64, length int) bool {
 // commits the extents that point to them together with the new size and
 // times of the inode. It reports whether the chunks are dealt with; if not,
 // they must stay buffered.
-func (fs *FS) flush(ctx context.Context, ino uint64, chunks []chunk, pending pendingAttr) (done bool, err error) {
+func (fs *FS) flush(ctx context.Context, ino uint64, chunks []chunk, pending pendingAttr, wait bool) (done bool, err error) {
 	// The GC leaves the segments of this flush alone until it is over.
 	defer fs.flights.begin()()
 	// A commit that the caller gave up on could still happen, after the
@@ -676,7 +692,7 @@ func (fs *FS) flush(ctx context.Context, ino uint64, chunks []chunk, pending pen
 	}
 
 	done, applied, err := fs.commitFlush(ctx, commitCtx, ino, cuts, added, segTotal, pending)
-	if applied {
+	if applied && wait {
 		// The change is in the metadata store and will reach S3 in its
 		// turn. Wait for that without the lock of the inode: readers
 		// see buffered writes anyway, and writers need not wait for S3
