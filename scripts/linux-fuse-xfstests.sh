@@ -15,7 +15,8 @@
 # part, as the slow tests are next to each other.
 #
 # The script passes when exactly the tests named in the list of expected
-# failures at its end fail; a part passes when no other test fails.
+# failures at its end fail; a part passes when no other test fails. With
+# --fuse-no-writeback-cache in FUSE_ARGS one more is expected to fail.
 set -euxo pipefail
 echo NFS4S3-TEST-BEGIN
 uname -r
@@ -76,7 +77,7 @@ if [ -f "/run/nfs4s3-\$name.pid" ]; then
         sleep 0.05
     done
 fi
-setsid "\${common[@]}" serve --fuse-mount "\$dir" >>"/root/server-\$name.log" 2>&1 </dev/null &
+setsid "\${common[@]}" serve --fuse-mount "\$dir" ${FUSE_ARGS:-} >>"/root/server-\$name.log" 2>&1 </dev/null &
 pid=\$!
 echo \$pid >"/run/nfs4s3-\$name.pid"
 for _ in \$(seq 600); do
@@ -125,12 +126,17 @@ echo "--- not run: $(grep -c 'not run' /root/check.log || true) tests, for these
 grep -o '\[not run\].*' /root/check.log | sed -e 's/^\[not run\] *//' -e 's/[0-9][0-9]*/N/g' | cut -c 1-100 | sort | uniq -c | sort -rn | head -n 40 || true
 
 sed -n 's/^Failures: //p' /root/check.log | tr ' ' '\n' | grep . | sort >/root/failed.txt || true
-sed -n '/^# EXPECTED FAILURES$/,$p' /root/guest.sh | sed -n 's/^# \([a-z]*\/[0-9]*\)$/\1/p' | sort >/root/expected.txt
+expected='/^# EXPECTED FAILURES$/,/^# AND WITHOUT THE WRITE-BACK CACHE$/p'
+case " ${FUSE_ARGS:-} " in
+*" --fuse-no-writeback-cache "*) expected='/^# EXPECTED FAILURES$/,$p' ;;
+esac
+sed -n "$expected" /root/guest.sh | sed -n 's/^# \([a-z]*\/[0-9]*\)$/\1/p' | sort >/root/expected.txt
 echo "--- failed ---"
 cat /root/failed.txt
 for t in $(cat /root/failed.txt); do
     echo "--- $t ---"
     tail -n 25 "results/$t.out.bad" 2>/dev/null | cut -c 1-200 || true
+    tail -n 25 "results/$t.full" 2>/dev/null | cut -c 1-200 || true
 done
 if ! grep -q '^Ran: ' /root/check.log; then
     echo "the tests did not run to the end"
@@ -195,3 +201,11 @@ exit 0
 # than the kernel showed before: the kernel keeps the times of a write
 # itself, and of those the server stores the modification time.
 # generic/003
+#
+# AND WITHOUT THE WRITE-BACK CACHE
+#
+# The test looks for the smallest hole that the file system keeps and finds
+# two bytes: holes are kept to the byte, and the kernel sends writes as they
+# are. From that it computes offsets that are past the end of its file.
+# With the cache the kernel sends whole pages.
+# generic/490

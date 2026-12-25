@@ -58,7 +58,9 @@ smb() {
     smbclient //127.0.0.1/fs --no-pass --command "$1"
 }
 
-fuse_mount samba
+# FUSE_ARGS are more flags for the server, such as --fuse-no-writeback-cache.
+# shellcheck disable=SC2086
+fuse_mount samba ${FUSE_ARGS:-}
 share samba
 smbd --version
 
@@ -140,7 +142,8 @@ guest_server_stop
 # A document that is saved by writing another file and renaming it over the
 # old one, on a server that answers before S3 has the changes, and a crash
 # of the server soon after: the document is the old one or the new one.
-fuse_mount sambacrash --async all
+# shellcheck disable=SC2086
+fuse_mount sambacrash --async all ${FUSE_ARGS:-}
 share sambacrash
 # Too large to be stored with the metadata.
 head -c 300000 /dev/urandom >/tmp/old
@@ -153,14 +156,14 @@ smb 'put /tmp/old doc'
 share_stop
 kill "$guest_server_pid"
 wait "$guest_server_pid"
-fuse_again --async all --flush-interval 1m
+fuse_again --async all --flush-interval 1m ${FUSE_ARGS:-}
 cmp /tmp/old /mnt/sambacrash/doc
 share sambacrash
 smb 'put /tmp/new tmp; rename tmp doc -f'
 sleep 3
 fuse_crash
 share_stop
-fuse_again --async all --flush-interval 1m
+fuse_again --async all --flush-interval 1m ${FUSE_ARGS:-}
 # The rename had three seconds to reach S3, and it waited for the data: the
 # document is the new one. Before the rename waited, it was empty (#75).
 cmp /tmp/new /mnt/sambacrash/doc

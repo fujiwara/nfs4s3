@@ -55,6 +55,8 @@ $ nfs4s3 --bucket my-bucket --fs-id fs1 serve --fuse-mount /mnt/fs1
 
 The mount is there until the process ends. Everything else is as with NFS: what waits for S3, `--async`, a standby. Only one process has a file system, so it is NFS or a FUSE mount, not both; see the [design](docs/design.md#fuse) for what differs.
 
+The kernel gathers the writes of programs and sends them later: when the file is synced or closed, or by itself. A file that is renamed while it is open can so have its new name in S3 before the server was sent its data. `--fuse-no-writeback-cache` turns the gathering off: every write is then a request, which the server has when the write returns, and small writes that are not synced cost more: locally they were an eighth as many a second ([ADR 0053](docs/ADR/0053-without-the-write-back-cache.md)).
+
 #### NFS or FUSE
 
 A process does one or the other. What is stored, and what an acknowledged change means, is the same.
@@ -175,6 +177,7 @@ The metrics, all prefixed `nfs4s3.`:
 | `nfs.operations{op,status}`, `nfs.operation.duration{op}` | NFSv4 operations. `status` is the number of the NFS status: `0` is success, `10008` (`NFS4ERR_DELAY`) is what clients get while S3 fails or the write buffer is full. The duration of `WRITE` also has `stable`: `unstable` writes only fill the buffer, `file_sync` and `data_sync` ones wait for S3 |
 | `lock.wait.duration{lock}` | Time operations waited for a lock inside the server: `inode_read`, `inode_write` (a flush holds it while it waits for S3) and `file_flush` |
 | `nfs.clients`, `nfs.sessions`, `nfs.opens`, `nfs.locks`, `nfs.grace` | State held for clients, and whether the grace period after a start is on. Not with a FUSE mount |
+| `fuse.requests` | Requests of the kernel to a FUSE mount: with the write-back cache many writes of programs are one |
 | `s3.requests{op,result}`, `s3.request.duration{op,size}` | Requests to S3 as the server makes them: a multipart upload is one `put`, and the retries of the SDK are not counted. `size` is the bound the uploaded or downloaded bytes are under: `64KiB`, `1MiB`, `16MiB` or `more` |
 | `s3.attempts{operation,status,retry}`, `s3.attempt.duration{operation}` | The HTTP requests behind them, which is what S3 bills: every attempt, by operation of the S3 API (`PutObject`, `UploadPart`, ...) and HTTP status (`error` without a response). `retry="true"` are the attempts after the first of a call; a status of `503` or `429` is throttling |
 | `meta.commits`, `meta.batches`, `meta.commit.duration`, `meta.sync_retries` | Uploads of metadata. Batches per commit is how many changes share one upload |
@@ -220,6 +223,7 @@ $ curl -X POST http://127.0.0.1:9090/promote    # or: kill -USR1 <pid>
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--fuse-mount` | | Mount the file system at this directory through FUSE, on this host, instead of serving NFS |
+| `--fuse-no-writeback-cache` | | With `--fuse-mount`: the kernel does not gather the writes of programs before it sends them |
 | `--export-root` | | Serve this directory of the file system as the root; clients reach nothing above it. NFS only |
 | `--export-uid`, `--export-gid` | | Act as this user for every request, whatever the client sends. NFS only |
 | `--read-only` | off | Refuse every change by clients. NFS only |

@@ -357,15 +357,16 @@ func TestExportOptions(t *testing.T) {
 		want   string
 		is     error
 	}{
-		"a root that is missing":      {modify: func(o *server.Options) { o.ExportRoot = "/a/missing" }, opens: true, is: vfs.ErrNotExist},
-		"a root that is a file":       {modify: func(o *server.Options) { o.ExportRoot = "/a/file" }, opens: true, is: vfs.ErrNotDir},
-		"a root below a file":         {modify: func(o *server.Options) { o.ExportRoot = "/a/file/x" }, opens: true, is: vfs.ErrNotDir},
-		"a path with ..":              {modify: func(o *server.Options) { o.ExportRoot = "/a/b/../b" }, opens: true, is: vfs.ErrInvalid},
-		"a path that is not absolute": {modify: func(o *server.Options) { o.ExportRoot = "a/b" }, want: "not a path from the root"},
-		"a UID without a GID":         {modify: func(o *server.Options) { o.ExportUID = &uid }, want: "given together"},
-		"a GID without a UID":         {modify: func(o *server.Options) { o.ExportGID = &gid }, want: "given together"},
-		"with a FUSE mount":           {modify: func(o *server.Options) { o.ReadOnly, o.FuseMount = true, t.TempDir() }, want: "not for a FUSE mount"},
-		"with another front end":      {modify: func(o *server.Options) { o.ReadOnly, o.Frontend = true, &ownFrontend{} }, want: "not for another front end"},
+		"a root that is missing":                   {modify: func(o *server.Options) { o.ExportRoot = "/a/missing" }, opens: true, is: vfs.ErrNotExist},
+		"a root that is a file":                    {modify: func(o *server.Options) { o.ExportRoot = "/a/file" }, opens: true, is: vfs.ErrNotDir},
+		"a root below a file":                      {modify: func(o *server.Options) { o.ExportRoot = "/a/file/x" }, opens: true, is: vfs.ErrNotDir},
+		"a path with ..":                           {modify: func(o *server.Options) { o.ExportRoot = "/a/b/../b" }, opens: true, is: vfs.ErrInvalid},
+		"a path that is not absolute":              {modify: func(o *server.Options) { o.ExportRoot = "a/b" }, want: "not a path from the root"},
+		"a UID without a GID":                      {modify: func(o *server.Options) { o.ExportUID = &uid }, want: "given together"},
+		"a GID without a UID":                      {modify: func(o *server.Options) { o.ExportGID = &gid }, want: "given together"},
+		"no write-back cache without a FUSE mount": {modify: func(o *server.Options) { o.FuseNoWritebackCache = true }, want: "needs --fuse-mount"},
+		"with a FUSE mount":                        {modify: func(o *server.Options) { o.ReadOnly, o.FuseMount = true, t.TempDir() }, want: "not for a FUSE mount"},
+		"with another front end":                   {modify: func(o *server.Options) { o.ReadOnly, o.Frontend = true, &ownFrontend{} }, want: "not for another front end"},
 		"with exports per connection, by a pointer": {modify: func(o *server.Options) {
 			o.ExportRoot = "/a"
 			o.Frontend = &server.NFS{Export: func(net.Conn) (*nfs4.Export, error) { return nil, nil }}

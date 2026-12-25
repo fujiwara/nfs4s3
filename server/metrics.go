@@ -16,6 +16,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 
 	"github.com/fujiwara/nfs4s3/blockcache"
+	"github.com/fujiwara/nfs4s3/fusefs"
 	"github.com/fujiwara/nfs4s3/nfs4"
 	"github.com/fujiwara/nfs4s3/objstore"
 	"github.com/fujiwara/nfs4s3/vfs"
@@ -337,6 +338,20 @@ func (m *metrics) watch(fs *vfs.FS, metaStats func() MetaStats, cache *blockcach
 		}
 		return nil
 	}, instruments...)
+	return err
+}
+
+// watchFUSE registers the metrics of a FUSE mount.
+func (m *metrics) watchFUSE(mounted *fusefs.Mount) error {
+	requests, err := m.meter.Int64ObservableCounter("nfs4s3.fuse.requests",
+		metric.WithDescription("Requests of the kernel to the FUSE mount."), metric.WithUnit("{request}"))
+	if err != nil {
+		return err
+	}
+	_, err = m.meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+		o.ObserveInt64(requests, mounted.Requests())
+		return nil
+	}, requests)
 	return err
 }
 
