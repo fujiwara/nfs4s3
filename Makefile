@@ -8,6 +8,7 @@ clean:
 
 test:
 	go test -v ./...
+	cd examples/pebble-localdir && go test -v ./...
 
 bench:
 	go test -run '^$$' -bench . -benchtime 3s ./metastore/sqlitestore/
