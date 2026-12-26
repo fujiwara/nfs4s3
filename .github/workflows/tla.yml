@@ -1,0 +1,47 @@
+# Model-checks the specifications in tla/. They read nothing of the code, so
+# they run where they or what runs them changed, on main, and from the long
+# test. The modules that take longest have a job each: tla/check.sh prints
+# the seconds of every configuration.
+name: tla
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "tla/**"
+      - ".github/workflows/tla.yml"
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  tla:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Takeover
+            modules: Takeover
+          - name: Snapshot
+            modules: Snapshot
+          - name: Gc
+            modules: Gc
+          - name: the other modules
+            modules: --except Takeover Snapshot Gc
+    name: TLA+ (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      MODULES: ${{ matrix.modules }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Model-check the specifications
+        # Split into words on purpose: the names of modules.
+        run: tla/check.sh $MODULES

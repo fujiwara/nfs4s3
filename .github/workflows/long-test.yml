@@ -1,8 +1,9 @@
 # The tests that take long or need a virtual machine: clients of several
 # Linux distributions, of FreeBSD and of macOS on a mount, pjdfstest, Connectathon,
 # NFStest, xfstests, pynfs, the soak test, and the unit tests under load,
-# which finds the ones that fail now and then. They run once a week on main,
-# and when started by hand.
+# which finds the ones that fail now and then. With them the models of tla/,
+# which otherwise run where they change. They run once a week on main, and
+# when started by hand.
 name: long test
 on:
   schedule:
@@ -235,6 +236,9 @@ jobs:
           name: logs-${{ matrix.id }}
           path: .cache/linux-client/last-*
           if-no-files-found: ignore
+
+  tla:
+    uses: ./.github/workflows/tla.yml
 
   stress:
     name: unit tests under load

@@ -453,7 +453,7 @@ $ make test-stress        # the unit tests under load, to find the ones that fai
 $ make test-tla           # model-check the TLA+ specifications in tla/ (needs Java)
 ```
 
-CI runs `make test` and `make test-tla` on every push. The tests with a client, the soak test and the unit tests under load run in the `long test` workflow: once a week on `main`, and when started by hand (`gh workflow run "long test"`, with `-f soak_seconds=N` for another duration).
+CI runs `make test` on every push, and `make test-tla` where a pull request changes `tla/`, on `main` and with the long test. The tests with a client, the soak test and the unit tests under load run in the `long test` workflow: once a week on `main`, and when started by hand (`gh workflow run "long test"`, with `-f soak_seconds=N` for another duration).
 
 `make test-linux-client` boots an Ubuntu 24.04 cloud image in QEMU, which it downloads into `.cache/` the first time. It needs `docker`, `qemu-system-x86_64` with KVM, `curl` and `python3`, and no root. `CLIENT` chooses another distribution, and with it another kernel: `ubuntu-26.04`, `alma-9`, `alma-10` (AlmaLinux, for the kernels of RHEL) or `al2023` (Amazon Linux 2023). `NFS_VERS=4.2` mounts with NFSv4.2 instead of 4.1, here and in the other tests that run in this virtual machine, and adds checks of holes in files. `make test-freebsd-client` does the same from FreeBSD 15, whose NFSv4.1 client was written independently of the one of Linux; it also needs `xz`.
 
