@@ -70,7 +70,9 @@ test "$(stat -c %u:%g /mnt/admin/tenants/b/theirs)" = 2002:2002
 # a limiter of its own. The tenant sees it as the size of its file system,
 # and is told when it is used up; the others are not held to it.
 test "$(df --output=size -B1 /mnt/b | tail -n 1 | xargs)" = 8388608
-test "$(df --output=size -B1 /mnt/a | tail -n 1 | xargs)" != 8388608
+# Without a limit the size is 4 EiB less a gibibyte, which is no size.
+test "$(df --output=size -B1 /mnt/a | tail -n 1 | xargs)" = 4611686017353646080
+df -h /mnt/a /mnt/b
 dd if=/dev/zero of=/mnt/b/fill bs=1M count=6 conv=fsync
 if dd if=/dev/zero of=/mnt/b/over bs=1M count=4 conv=fsync 2>/tmp/quota.err; then
     echo "a tenant wrote more than its quota" >&2

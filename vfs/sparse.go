@@ -131,10 +131,13 @@ func (fs *FS) Allocate(ctx context.Context, cred Cred, ino, offset, length uint6
 		return err
 	}
 	grows := end > n.Size
-	// More than the file system says it has free cannot be promised,
-	// though nothing is reserved for less either.
-	if grows && end-n.Size > fs.bytesFree() {
-		return ErrNoSpace
+	// More than the file system says it has free, or than the owners
+	// of the file may still have, cannot be promised, though nothing
+	// is reserved for less either.
+	if grows {
+		if err := fs.mayHold(ctx, n.UID, n.GID, end-n.Size); err != nil {
+			return err
+		}
 	}
 	if grows && buf != nil {
 		buf.mu.Lock()

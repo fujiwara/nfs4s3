@@ -422,6 +422,26 @@ func (fs *FS) fits(ctx context.Context, g []growth) (left int64, err error) {
 	return left, nil
 }
 
+// mayHold fails when files of these owners may not have so many bytes
+// more: more than the file system reports as free, or than their quotas
+// leave. It reserves nothing.
+func (fs *FS) mayHold(ctx context.Context, uid, gid uint32, bytes uint64) error {
+	if bytes > fs.bytesFree() {
+		return ErrNoSpace
+	}
+	if !fs.quota.enabled {
+		return nil
+	}
+	fs.quota.mu.Lock()
+	defer fs.quota.mu.Unlock()
+	g := growthOf(uid, gid, int64(bytes), 0)
+	_, err := fs.fits(ctx, g)
+	if err != nil && fs.revokeGrants() {
+		_, err = fs.fits(ctx, g)
+	}
+	return err
+}
+
 // take checks that the subjects may grow, and reserves what they grow by
 // until the function it returns is called: after the change is committed,
 // or given up. What is committed is counted twice for that moment, which

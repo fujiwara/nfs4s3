@@ -595,19 +595,28 @@ func TestQuotaSetLimits(t *testing.T) {
 	env.checkStore(true)
 }
 
+// newPlainEnv returns a file system that does not count what is used, as
+// one is that was made without being told to.
+func newPlainEnv(t *testing.T) *testEnv {
+	t.Helper()
+	disk := memstore.NewDisk()
+	meta := memstore.Open(disk)
+	if err := Mkfs(t.Context(), meta, MkfsOptions{Mode: 0o1777}); err != nil {
+		t.Fatal(err)
+	}
+	env := &testEnv{t: t, objs: objstore.NewInject(objstore.NewMemory()), meta: meta, disk: disk,
+		opts: Options{FSID: "fs-test", DisableRootSquash: true, FlushInterval: -1, GCInterval: -1}}
+	env.open()
+	return env
+}
+
 // TestQuotaInit: a file system that did not count is counted, and limited
 // from then on; counts that are wrong are found by the check and put right
 // by counting again.
 func TestQuotaInit(t *testing.T) {
 	ctx := t.Context()
-	disk := memstore.NewDisk()
-	meta := memstore.Open(disk)
-	objs := objstore.NewInject(objstore.NewMemory())
-	if err := Mkfs(ctx, meta, MkfsOptions{Mode: 0o1777}); err != nil {
-		t.Fatal(err)
-	}
-	env := &testEnv{t: t, objs: objs, meta: meta, disk: disk, opts: Options{FSID: "fs-test", DisableRootSquash: true, FlushInterval: -1, GCInterval: -1}}
-	env.open()
+	env := newPlainEnv(t)
+	meta, objs := env.meta, env.objs
 	f := env.create(alice, RootIno, "f", 0o644)
 	env.write(alice, f.Ino, 0, pattern(50_000, 1))
 	env.mkdir(bob, RootIno, "d", 0o755)
@@ -669,7 +678,7 @@ func TestQuotaInit(t *testing.T) {
 // TestQuotaStatFS: the limits are the size that the file system reports,
 // those of a user and a group where the clients are all that user.
 func TestQuotaStatFS(t *testing.T) {
-	env := newEnv(t, func(o *Options) { o.Capacity = 1 << 40 })
+	env := newEnv(t)
 	ctx := t.Context()
 	f := env.create(alice, RootIno, "f", 0o644)
 	env.write(alice, f.Ino, 0, pattern(100_000, 1))
@@ -682,7 +691,7 @@ func TestQuotaStatFS(t *testing.T) {
 		}
 	}
 	// Without limits: what is counted is what is used.
-	want(nil, StatFS{BytesTotal: 1 << 40, BytesFree: 1<<40 - 100_000, FilesTotal: 1 << 32, FilesFree: 1 << 32})
+	want(nil, StatFS{BytesTotal: UnlimitedBytes, BytesFree: UnlimitedBytes - 100_000, FilesTotal: 1 << 32, FilesFree: 1 << 32})
 	env.setLimits(theFS, Limits{Bytes: 1_000_000, Inodes: 10})
 	want(nil, StatFS{BytesTotal: 1_000_000, BytesFree: 900_000, FilesTotal: 10, FilesFree: 8})
 	want(&bob, StatFS{BytesTotal: 1_000_000, BytesFree: 900_000, FilesTotal: 10, FilesFree: 8})

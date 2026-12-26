@@ -382,7 +382,7 @@ The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](
 - `owner` and `owner_group` are numeric strings in both directions.
 - Settable: size, mode, owner, group, access time and modification time. The bits of the file type in a mode, which the client of macOS sends, are dropped ([ADR 0034](ADR/0034-permissions-found-by-xfstests.md)).
 - Operations that change a directory return its change attribute before and after, atomically, so that a client keeps its cache of the directory across its own changes.
-- The space the file system reports in all is an option (`--capacity`, 1 PiB): S3 has no limit, and a compatible store does not tell its own. What is reported as used is the data in the segments as the last run of the garbage collection found it. Neither limits what is written. `ALLOCATE` that would make a file grow by more than is reported as free fails with `NFS4ERR_NOSPC`. The number of files is a fixed value. A file system with [quotas](#quotas) reports what it counts, and its limits.
+- The space the file system reports in all is 4 EiB less a gibibyte, a size that cannot be taken for one: S3 has no limit, and a compatible store does not tell its own. What is reported as used is the data in the segments as the last run of the garbage collection found it. Neither limits what is written. `ALLOCATE` that would make a file grow by more than is reported as free fails with `NFS4ERR_NOSPC`. The number of files is a fixed value. A file system with [quotas](#quotas) reports what it counts, and its limits as its size; there `ALLOCATE` that would make a file longer by more than its owners may still have fails as a write would, though it takes nothing.
 - The space a file uses is the bytes its extents hold, so holes take none. The inode keeps the number, and every change of the extents changes it in the same commit. Writes that are still buffered are added, which can count bytes twice until they are stored; never more than the size.
 
 ### Extended attributes
@@ -671,7 +671,6 @@ Every setting is a flag with an environment variable. There is no configuration 
 | `--commit-pipeline`, `--group-commit-window` | 1, 0 | Latency of commits against requests to S3 |
 | `--segment-size` | 32 MiB | Size at which a segment is closed |
 | `--inline-threshold`, `--inline-limit` | 4 KiB, 1 MiB | What is stored with the metadata, and for how long |
-| `--capacity` | 1 PiB | The space reported to clients |
 | `--buffer-limit`, `--cache-memory`, `--cache-disk` | 256 MiB, 256 MiB, 1 GiB | Memory and disk for data |
 | `--gc-interval`, `--gc-grace`, `--gc-stray-age` | 10 min, 1 h, 24 h | The garbage collection |
 | `--standby` | off | Follow and wait instead of serving |

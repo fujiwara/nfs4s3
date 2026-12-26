@@ -33,7 +33,7 @@ An add is used, and not a value that the file system reads and writes back, beca
 
 **A file that is written reserves ahead.** A check reads the counts of each subject that has a limit, which cost several times what a small write costs. A file therefore reserves more than its write needs, up to a megabyte and never more than a 64th of what its owners have left, and the writes after it take from that without asking. What is reserved ahead and not used is taken back when a change of anyone would otherwise be refused, so a limit can be used up to the byte.
 
-**`df` shows the limits.** A file system that counts reports what is counted as used, and a limit of the file system as its size. Where the clients are known to be one user, they see the limits of that user and that group, where those are smaller: with a FUSE mount the user who asks, with NFS the user that an export makes of its clients.
+**`df` shows the limits, and the option for its size is gone.** `--capacity` was the size that the file system reported, 1 PiB by default, and limited nothing. Beside a limit that does limit it would be a second size, of which one is true. It is removed. A file system that counts reports what is counted as used, and a limit of the file system as its size. One without such a limit reports 4 EiB less a gibibyte: a size that nobody takes for one, where 1 PiB could be a real one. Amazon EFS reports 8 EiB for the same reason. Half of that is used here because twice the free space has to be an offset in a file: `ALLOCATE` is refused beyond the free space that is reported, and a program that tries that (xfstests generic/213) asks for twice of it. A gibibyte less keeps it so when a client has rounded the size up to its blocks; the client of Linux made 8 EiB less a block into 8 EiB, which is more than a signed number of 64 bits holds. `ALLOCATE` is refused also beyond what the owners of the file may still have. Where the clients are known to be one user, they see the limits of that user and that group, where those are smaller: with a FUSE mount the user who asks, with NFS the user that an export makes of its clients.
 
 ## Considered
 
@@ -64,9 +64,11 @@ That a guard is needed was checked once for each: without it a test fails. The c
 
 With clients: a FUSE mount in a container, where a user with a quota was refused with `EDQUOT` at `fsync` and at `touch`, saw the quota as the size of the file system, and could write again after removing a file (`make test-fuse-container`); and a Linux NFS client in a virtual machine (Ubuntu 24.04, kernel 6.8) against a server whose limiter is its own, where the tenant with a quota saw 8 MiB as the size, `dd` failed with `Disk quota exceeded` at `fsync`, and the other tenant wrote more (`make test-linux-export`).
 
+With the size of 4 EiB less a gibibyte, `df -h` shows `4.0E` on a FUSE mount and on the NFS client, and xfstests generic/213, which allocates twice the free space and expects to be refused, and generic/130 pass over NFSv4.2. With 8 EiB less a block the client of Linux showed 9223372036854775808 bytes.
+
 ## Not verified
 
 - No run on EC2, and none of the jobs of the benchmark with a file system that counts. The measurement above has one writer; many writers of one owner share the lock of the checks when they need more than they reserved.
 - A file system with many owners: each has two counters and at most one record of limits. A million owners were not tried.
 - A limiter of one's own that is slow. It is asked under the lock of the checks.
-- The clients of FreeBSD and macOS.
+- The clients of FreeBSD and macOS, with a quota or with the size of 4 EiB.

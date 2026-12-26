@@ -234,7 +234,8 @@ setpriv --reuid 1000 --regid 1000 --clear-groups bash -euxc "
 "
 # Others are not limited, and see the file system.
 dd if=/dev/zero of=/mnt/fs/root bs=100k count=20 conv=fsync
-test "$(stat -f -c %b /mnt/fs)" != 256
+test "$(stat -f -c "%b %S" /mnt/fs)" = "1125899906580480 4096"
+df -h /mnt/fs
 nfs4s3 quota delete --admin 127.0.0.1:9090 user:1000
 setpriv --reuid 1000 --regid 1000 --clear-groups dd if=/dev/zero of=/mnt/fs/q4 bs=100k count=20 conv=fsync
 nfs4s3 quota list --admin 127.0.0.1:9090

@@ -75,10 +75,6 @@ type Options struct {
 	// file system that counts.
 	Limiter Limiter
 
-	// Capacity is the space the file system reports in all. Default
-	// 1 PiB.
-	Capacity uint64
-
 	// InlineThreshold is the size up to which written data is stored in
 	// the metadata store instead of a segment. Default 4 KiB.
 	InlineThreshold int
@@ -153,9 +149,6 @@ type Options struct {
 func (o *Options) setDefaults() error {
 	if o.FSID == "" {
 		return errors.New("vfs: file system ID is required")
-	}
-	if o.Capacity == 0 {
-		o.Capacity = 1 << 50
 	}
 	if o.InlineThreshold == 0 {
 		o.InlineThreshold = 4 << 10
@@ -756,10 +749,17 @@ type StatFS struct {
 	FilesFree  uint64
 }
 
-// StatFS returns the capacity of the file system. The object store tells
-// no limit, so the space in all is what the options say, and what is used
-// of it is the data in the segments as the last run of the garbage
-// collection found it: nothing before the first.
+// UnlimitedBytes is the size that a file system without a limit reports:
+// 4 EiB less a gibibyte. The object store tells no limit, and a size that
+// could be one would be taken for one. Twice of it is still an offset in
+// a file, which a program that tries to allocate more than is free needs,
+// and so it is when a client has rounded it up to its blocks.
+const UnlimitedBytes = 1<<62 - 1<<30
+
+// StatFS returns the size of the file system and what is free of it.
+// Without a limit the size is UnlimitedBytes, and what is used of it is
+// the data in the segments as the last run of the garbage collection found
+// it: nothing before the first.
 //
 // A file system that counts what is used reports that instead, and its
 // limits, where it has them, as its size.
@@ -773,7 +773,7 @@ func (fs *FS) StatFS(ctx context.Context) (StatFS, error) {
 // clients see what they have left.
 func (fs *FS) StatFSFor(ctx context.Context, cred *Cred) (StatFS, error) {
 	const files = 1 << 32
-	st := StatFS{BytesTotal: fs.opts.Capacity, BytesFree: fs.bytesFree(), FilesTotal: files, FilesFree: files}
+	st := StatFS{BytesTotal: UnlimitedBytes, BytesFree: fs.bytesFree(), FilesTotal: files, FilesFree: files}
 	if !fs.quota.enabled {
 		return st, nil
 	}
@@ -820,7 +820,7 @@ func (fs *FS) StatFSFor(ctx context.Context, cred *Cred) (StatFS, error) {
 }
 
 func (fs *FS) bytesFree() uint64 {
-	free := fs.opts.Capacity
+	free := uint64(UnlimitedBytes)
 	if last, ok := fs.LastGC(); ok {
 		free -= min(free, last.SegmentBytes)
 	}

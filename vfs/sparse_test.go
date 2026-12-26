@@ -213,8 +213,8 @@ func TestDeallocate(t *testing.T) {
 	wantContent(t, env.readAll(alice, f.Ino), want)
 
 	// More than the file system reports as free is not allocated.
-	if err := env.fs.Allocate(ctx, alice, f.Ino, 0, 2<<50); !errors.Is(err, ErrNoSpace) {
-		t.Errorf("Allocate of 2 PiB = %v, want ErrNoSpace", err)
+	if err := env.fs.Allocate(ctx, alice, f.Ino, 0, 2*UnlimitedBytes); !errors.Is(err, ErrNoSpace) {
+		t.Errorf("Allocate of twice the free space = %v, want ErrNoSpace", err)
 	}
 	if a := env.attr(f.Ino); a.Size != before.Size {
 		t.Errorf("size = %d, want %d", a.Size, before.Size)
@@ -299,37 +299,60 @@ func TestDeallocateDuringRead(t *testing.T) {
 	}
 }
 
-// TestCapacity: the space the file system reports is what it was told, less
-// what the last run of the garbage collection found stored, and an
-// allocation of more than is free is refused.
-func TestCapacity(t *testing.T) {
-	const capacity = 100 << 20
-	env := newEnv(t, func(o *Options) { o.Capacity = capacity })
+// TestStatFS: a file system that does not count and has no limit reports a
+// size that is none, less what the last run of the garbage collection
+// found stored.
+func TestStatFS(t *testing.T) {
+	env := newPlainEnv(t)
 	ctx := t.Context()
 	st, err := env.fs.StatFS(ctx)
-	if err != nil || st.BytesTotal != capacity || st.BytesFree != capacity {
+	if err != nil || st.BytesTotal != UnlimitedBytes || st.BytesFree != UnlimitedBytes {
 		t.Fatalf("StatFS = %+v, %v", st, err)
 	}
 	f := env.create(alice, RootIno, "f", 0o644)
 	env.write(alice, f.Ino, 0, pattern(3<<20, 1))
 	env.commit(f.Ino)
+	if st, err = env.fs.StatFS(ctx); err != nil || st.BytesFree != UnlimitedBytes {
+		t.Errorf("StatFS before the garbage collection has run = %+v, %v", st, err)
+	}
 	env.gc(GCOptions{})
 	st, err = env.fs.StatFS(ctx)
-	if err != nil || st.BytesTotal != capacity || st.BytesFree != capacity-3<<20 {
+	if err != nil || st.BytesTotal != UnlimitedBytes || st.BytesFree != UnlimitedBytes-3<<20 {
 		t.Errorf("StatFS after 3 MiB were stored = %+v, %v", st, err)
 	}
-	// The file may grow by what is free, not by more.
-	if err := env.fs.Allocate(ctx, alice, f.Ino, 0, capacity+1); !errors.Is(err, ErrNoSpace) {
-		t.Errorf("Allocate beyond the capacity = %v, want ErrNoSpace", err)
+	// A file is made longer by what is free, and not by more: twice
+	// of it is what a program tries.
+	if err := env.fs.Allocate(ctx, alice, f.Ino, 0, 1<<50); err != nil {
+		t.Errorf("Allocate without a limit: %v", err)
 	}
-	if err := env.fs.Allocate(ctx, alice, f.Ino, 0, capacity); err != nil {
-		t.Errorf("Allocate of the capacity: %v", err)
+	wantErr(t, env.fs.Allocate(ctx, alice, f.Ino, 0, 2*st.BytesFree), ErrNoSpace)
+	if 2*uint64(UnlimitedBytes) > MaxFileSize {
+		t.Error("twice the size of a file system without a limit is no offset in a file")
 	}
+}
 
-	// Without the option it is 1 PiB.
-	if st, err := newEnv(t).fs.StatFS(ctx); err != nil || st.BytesTotal != 1<<50 {
-		t.Errorf("StatFS by default = %+v, %v", st, err)
+// TestAllocateQuota: a file is not made longer than its owners may still
+// have, though making it longer takes nothing.
+func TestAllocateQuota(t *testing.T) {
+	const limit = 100 << 20
+	env := newEnv(t)
+	ctx := t.Context()
+	f := env.create(alice, RootIno, "f", 0o644)
+	env.write(alice, f.Ino, 0, pattern(1<<20, 1))
+	env.commit(f.Ino)
+	env.setLimits(theFS, Limits{Bytes: limit})
+	wantErr(t, env.fs.Allocate(ctx, alice, f.Ino, 0, limit+1), ErrNoSpace)
+	if err := env.fs.Allocate(ctx, alice, f.Ino, 0, limit); err != nil {
+		t.Errorf("Allocate of what is left: %v", err)
 	}
+	env.setLimits(userA, Limits{Bytes: 10 << 20})
+	wantErr(t, env.fs.Allocate(ctx, alice, f.Ino, 0, limit+10<<20), ErrQuota)
+	// Nothing was taken: the limit is there to be written.
+	env.wantUsage(userA, 1<<20, 1)
+	g := env.create(alice, RootIno, "g", 0o644)
+	env.write(alice, g.Ino, 0, pattern(9<<20, 2))
+	env.commit(g.Ino)
+	env.checkStore(true)
 }
 
 // TestSparseSetID: making a hole and allocating take the set-ID bits from

@@ -287,7 +287,6 @@ func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (
 		DisableRootSquash: opts.NoRootSquash || opts.FuseMount != "",
 		GCInterval:        gcInterval,
 		SegmentTargetSize: int64(opts.SegmentSize),
-		Capacity:          uint64(opts.Capacity),
 		Limiter:           opts.Limiter,
 		InlineThreshold:   int(opts.InlineThreshold),
 		InlineLimit:       inlineLimit,
