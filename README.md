@@ -365,6 +365,7 @@ err := server.Serve(ctx, opts, func(ctx context.Context, env *server.Env) (*serv
 - The fields of `server.Options` are the flags of `serve` that do not depend on the stores. Filled by hand instead of parsed, they have no defaults.
 - Neither `server` nor the packages of the two interfaces import an implementation of a store: such a command is built without the AWS SDK, SQLite and Litestream.
 - The file system is created with `vfs.Mkfs`, checked with `vfs.Check` and collected with `(*vfs.FS).GC`.
+- [Snapshots](#snapshots-and-backup) need a metadata store that implements `metastore.Viewer`: one that can be read as it is at one moment while it goes on. The admin endpoint makes them; `vfs.BucketSnapshots`, `vfs.RestoreSnapshot` and `vfs.PruneBucket` are what the commands of `nfs4s3` call.
 - The standby, `--takeover` and the look for a server that has not stopped, and `fsck` on a copy of the metadata are parts of the store on SQLite. Such a command does not have them.
 
 [examples/pebble-localdir](examples/pebble-localdir) is such a command: a file system on the local disk, with the metadata in Pebble and the data in files of a directory. It is a module of its own.
