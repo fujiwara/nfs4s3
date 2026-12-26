@@ -65,7 +65,10 @@ type Store struct {
 	closed     bool // guarded by disk.mu
 }
 
-var _ metastore.Store = (*Store)(nil)
+var (
+	_ metastore.Store  = (*Store)(nil)
+	_ metastore.Viewer = (*Store)(nil)
+)
 
 // Open returns a new writer on the disk and fences the writers opened
 // before.
@@ -176,6 +179,26 @@ func (s *Store) Commit(ctx context.Context, batch *metastore.Batch) error {
 	}
 	return injected
 }
+
+// View returns the store as it is now.
+func (s *Store) View(ctx context.Context) (metastore.View, error) {
+	d := s.disk
+	d.mu.Lock()
+	err := s.check(ctx)
+	d.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return view{Open(d.Snapshot())}, nil
+}
+
+type view struct{ s *Store }
+
+func (v view) Scan(ctx context.Context, prefix, start []byte, limit int) ([]metastore.KV, error) {
+	return v.s.Scan(ctx, prefix, start, limit)
+}
+
+func (v view) Close() error { return nil }
 
 func (s *Store) Close(ctx context.Context) error {
 	s.disk.mu.Lock()

@@ -136,6 +136,11 @@ type Options struct {
 	// Now is the clock. Default time.Now.
 	Now func() time.Time
 
+	// TempDir is where the metadata of a snapshot is written before it
+	// is uploaded. Default: the directory for temporary files of the
+	// system.
+	TempDir string
+
 	// Logger receives the errors of background work. Nil discards them.
 	Logger *slog.Logger
 }
@@ -211,6 +216,9 @@ type MkfsOptions struct {
 // Mkfs creates an empty file system in the metadata store. It fails with
 // ErrExist if there already is one.
 func Mkfs(ctx context.Context, meta metastore.Store, opts MkfsOptions) error {
+	if err := checkRestored(ctx, meta); err != nil {
+		return err
+	}
 	v, err := meta.Get(ctx, keyFormat)
 	if err != nil {
 		return err
@@ -321,6 +329,15 @@ type FS struct {
 
 	// flights tells the GC which segments it must leave alone.
 	flights *flights
+	// snapMu is held while a snapshot is made or deleted.
+	snapMu sync.Mutex
+	// snapshotStep, if set, is told how far the making or the deleting
+	// of a snapshot is, and ends it with the error it returns. With
+	// snapshotCrash, what there is of the snapshot is then left as it
+	// is, as when the server goes away. For tests.
+	snapshotStep  func(step string) error
+	snapshotCrash bool
+
 	// gcMu serializes the runs of the GC and guards gcDead: when each
 	// unreferenced segment was first seen so.
 	gcMu   sync.Mutex
@@ -374,6 +391,9 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 	}
 	// A store without it has every change in S3 when a reader sees it.
 	syncer, _ := meta.(metastore.Syncer)
+	if err := checkRestored(ctx, meta); err != nil {
+		return nil, err
+	}
 	v, err := meta.Get(ctx, keyFormat)
 	if err != nil {
 		return nil, err
@@ -412,6 +432,11 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 		flights:      newFlights(),
 	}
 	fs.packer = newPacker(fs, opts.Uploaders, opts.GroupCommitWindow)
+	// A snapshot that the server before left half made keeps the garbage
+	// collection from deleting. A run of it tries again.
+	if err := fs.cleanSnapshots(ctx); err != nil && !errors.Is(err, metastore.ErrReadOnly) {
+		opts.Logger.Warn("could not take away an unfinished snapshot", "error", err)
+	}
 	fs.bg, fs.stop = context.WithCancel(context.Background())
 	fs.wg.Go(func() { fs.flushLoop(fs.bg) })
 	if opts.GCInterval > 0 {
@@ -708,4 +733,17 @@ func (fs *FS) bytesFree() uint64 {
 		free -= min(free, last.SegmentBytes)
 	}
 	return free
+}
+
+// checkRestored fails when the metadata is in the middle of being replaced
+// by that of a snapshot.
+func checkRestored(ctx context.Context, meta metastore.Store) error {
+	v, err := meta.Get(ctx, keyRestoring)
+	if err != nil {
+		return err
+	}
+	if v != nil {
+		return fmt.Errorf("%w (snapshot %s)", ErrRestoring, v)
+	}
+	return nil
 }

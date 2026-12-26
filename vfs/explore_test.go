@@ -18,6 +18,7 @@ import (
 	"github.com/fujiwara/nfs4s3/metastore"
 	"github.com/fujiwara/nfs4s3/metastore/memstore"
 	"github.com/fujiwara/nfs4s3/objstore"
+	"github.com/fujiwara/nfs4s3/segment"
 )
 
 // This file runs scripted scenarios with a crash, or a failure of the
@@ -99,6 +100,8 @@ type exploreRun struct {
 	env  *testEnv
 	live *model
 	held map[string]uint64 // inodes held open, by the path they had
+	// snaps is what the file system held when each snapshot was made.
+	snaps map[segment.ID]map[string]string
 }
 
 // parent returns the inode of the directory of a path, and the name in it.
@@ -200,6 +203,42 @@ func sGC() step {
 		run: func(x *exploreRun) error {
 			_, err := x.env.fs.GC(x.t.Context(), GCOptions{RepackThreshold: 0.9})
 			return err
+		},
+	}
+}
+
+// sSnapshot makes a snapshot, which has what a client can see: the server
+// persists what it has buffered first. It changes nothing a client can see.
+func sSnapshot() step {
+	return step{
+		name: "snapshot",
+		run: func(x *exploreRun) error {
+			snap, err := x.env.fs.CreateSnapshot(x.t.Context(), "")
+			if err == nil {
+				x.snaps[snap.ID] = x.live.state(false)
+			}
+			return err
+		},
+		// What was buffered is persisted, whether the snapshot is made
+		// or not.
+		apply: func(m *model) {
+			for _, f := range m.files {
+				f.durable = f.visible
+			}
+		},
+	}
+}
+
+// sDeleteSnapshot deletes the oldest snapshot.
+func sDeleteSnapshot() step {
+	return step{
+		name: "delete snapshot",
+		run: func(x *exploreRun) error {
+			snaps, err := x.env.fs.Snapshots(x.t.Context())
+			if err != nil || len(snaps) == 0 {
+				return err
+			}
+			return x.env.fs.DeleteSnapshot(x.t.Context(), snaps[0].ID)
 		},
 	}
 }
@@ -599,7 +638,7 @@ func (sc *scenario) runAt(t *testing.T, pt point) []string {
 	})
 	inj := &injector{point: pt}
 	inj.install(env)
-	x := &exploreRun{t: t, env: env, live: newModel(), held: make(map[string]uint64)}
+	x := &exploreRun{t: t, env: env, live: newModel(), held: make(map[string]uint64), snaps: make(map[segment.ID]map[string]string)}
 
 	all := sc.steps()
 	started := make([]bool, len(all))
@@ -676,8 +715,20 @@ groups:
 	if !slices.ContainsFunc(want, func(w map[string]string) bool { return maps.Equal(w, got) }) {
 		t.Errorf("%s (%s): the file system holds\n%s\nwant\n%s", pt, inj.describe(), describeState(got), describeStates(want))
 	}
-	env.checkStore(!pt.crash)
+	if r := env.checkStore(!pt.crash); r.UnfinishedSnapshots != 0 {
+		t.Errorf("%s: %d snapshots are left unfinished", pt, r.UnfinishedSnapshots)
+	}
 	env.checkNamespace()
+	// Every snapshot that is there is whole, and has what the file system
+	// held when it was made.
+	for _, snap := range env.snapshots() {
+		restored := &testEnv{t: t, fs: env.restored(snap.ID), objs: env.objs, opts: env.opts}
+		if want, ok := x.snaps[snap.ID]; ok {
+			if got := restored.dump(); !maps.Equal(got, want) {
+				t.Errorf("%s: snapshot %s holds\n%s\nwant\n%s", pt, snap.ID, describeState(got), describeState(want))
+			}
+		}
+	}
 	// The file system must still work.
 	probe := env.create(alice, RootIno, "probe-after-recovery", 0o644)
 	env.write(alice, probe.Ino, 0, pattern(500, 1))
@@ -867,6 +918,28 @@ var scenarios = []scenario{
 			{sGC()}, {sGC()},
 			{sRead("a")}, {sRead("c")},
 		},
+	},
+	{
+		// Snapshots between changes, with the garbage collection: one
+		// keeps what the files lose, one is deleted, and its segments
+		// go.
+		name: "snapshots",
+		groups: seq(
+			sCreate("a"),
+			sWrite("a", 0, pattern(4000, 1), true),
+			sCreate("b"),
+			sWrite("b", 0, pattern(3500, 2), false), // persisted by the snapshot
+			sSnapshot(),
+			sRemove("a"),
+			sWrite("b", 1000, pattern(1000, 3), true),
+			sGC(),
+			sSnapshot(),
+			sTruncate("b", 500),
+			sDeleteSnapshot(),
+			sGC(), sGC(),
+			sRead("b"),
+			sSnapshot(),
+		),
 	},
 	{
 		name: "removed while open",

@@ -22,6 +22,7 @@ nfs4s3 is an NFSv4.1 and NFSv4.2 server, written in Go, that runs as a single pr
 - One file system per process. Several file systems are several processes, each with its own key prefix.
 - `AUTH_SYS` and `AUTH_NONE`. The server can give its clients [a part of the file system](#what-a-connection-gets), as one user or read-only; a command of its own can decide that for each connection.
 - Instead of NFS, a [FUSE](#fuse) mount on the host of the process.
+- [Snapshots](#snapshots) of the file system, to go back to and to restore from in a copy of the bucket.
 
 ### Not in scope
 
@@ -80,11 +81,12 @@ What the layers need from a metadata store:
 
 - what is listed under [The store](#the-store): reads, ordered scans, and an atomic commit that returns when the batch is durable and not before;
 - that opening it ends the writer before, whose commits fail from then on;
-- reads that are fast: the file system reads key by key and has no cache of metadata of its own.
+- reads that are fast: the file system reads key by key and has no cache of metadata of its own;
+- for [snapshots](#snapshots) only: that it can be read as it is at one moment while it goes on.
 
 And from an object store: a write that only succeeds when the object does not exist, reads of a range, a listing by prefix in key order with the time of the last change, a copy inside the store, and an object that can be read once its write has returned. Each interface has a conformance suite.
 
-What belongs to the store on SQLite and not to the layers: the [standby](#standby), the [look for a server that has not stopped](#a-server-that-has-not-stopped-is-left-alone), the snapshot that the consistency check of the command reads, the chain of generations, and the counts of commits for the metrics and the health check. A command on another store has them only if it brings them.
+What belongs to the store on SQLite and not to the layers: the [standby](#standby), the [look for a server that has not stopped](#a-server-that-has-not-stopped-is-left-alone), the copy of the metadata that the consistency check of the command reads, the chain of generations, and the counts of commits for the metrics and the health check. A command on another store has them only if it brings them.
 
 ### Other front ends
 
@@ -117,6 +119,8 @@ A file system is everything under the key prefix `<fs-id>/` of the bucket.
 | `<fs-id>/meta/owner/<generation>` | The note of the writer of a generation: its node, its process and when it started | Once, at its claim; deleted when it stops, or by a later writer |
 | `<fs-id>/meta/gen/<generation>/` | The replica directory of one generation: the files of Litestream (snapshots and files of transactions in levels) | Only by the writer of that generation; one empty file by the process that seals it |
 | `<fs-id>/seg/<shard>/<segment-id>` | A data segment | Once, with `If-None-Match`; never overwritten; deleted by the garbage collection |
+| `<fs-id>/snap/<snapshot-id>/meta` | The metadata of a [snapshot](#snapshots) | Once, when the snapshot is made; deleted with the snapshot |
+| `<fs-id>/snap/<snapshot-id>/manifest` | What the snapshot is, and the segments it needs | Once, after everything else of the snapshot; deleted first |
 
 There is no other object. The identity of the file system (its numeric ID and the key of the file handles) is in the metadata, under the same fencing as everything else ([ADR 0004](ADR/0004-m2-nfs41-protocol.md)).
 
@@ -171,11 +175,13 @@ Keys are binary: one byte for the kind, then big-endian integers, so that the by
 | `E` | inode, offset in the file | An extent: where the data is in a segment, or the data itself (inline) |
 | `S` | segment ID | Size and creation time of the segment |
 | `S` | segment ID, an ID per commit | Bytes of the segment that one commit freed, or that a clone gave one more reference |
-| `C` | name | Format version, inode counter, identity of the file system |
+| `C` | name | Format version, inode counter, identity of the file system, the mark of a restore that has not finished |
 | `O` | inode | Mark of a file that was removed while open |
 | `L` | hash of the client's owner ID | Record of a client that may reclaim after a restart |
 | `X` | inode, name | Value of an extended attribute. The name of a system attribute follows a byte of zero |
 | `R` | ID of a request | Result of an operation that is not idempotent |
+| `P` | snapshot ID | Record of a snapshot: its name, its time, and whether it is being made, complete or being deleted |
+| `H` | snapshot ID, segment ID | A hold: the snapshot needs the segment |
 
 ### Inodes and directories
 
@@ -513,13 +519,14 @@ Segments are immutable, so overwrites, truncations and removals leave bytes in t
 - **It does not judge a segment that is not settled.** A segment is uploaded before the metadata refers to it, and the flushes that share it commit one by one. The server knows which flushes are under way, and a run leaves alone every segment that one of them can still refer to. It asks for them after it read the records of the segments ([ADR 0020](ADR/0020-more-models.md)).
 - **It waits until what it read is in S3 before it deletes an object.** What makes a segment garbage may be a removal that is applied and still on its way; a crash would bring the file back ([ADR 0027](ADR/0027-gc-waits-for-what-it-read.md)).
 - **It deletes the object first and the records of the segment after.** A stop in between leaves records without an object, which the next run removes.
+- **It asks what the snapshots need after it has read the extents.** A segment that a snapshot holds is neither deleted nor rewritten, and while a snapshot is being made no segment is deleted ([Snapshots](#snapshots)).
 
 ### What it does
 
 | | When | Default |
 | --- | --- | --- |
 | Delete a segment that nothing refers to | It has been seen so for the grace time. The grace time is for reads that found their extents before | `--gc-grace` 1 h |
-| Delete an object that the metadata does not know | No flush under way can refer to it, and it is older than the stray age. The age guards against the upload of a server that was taken over and has not noticed | `--gc-stray-age` 24 h |
+| Delete an object that the metadata does not know | No flush under way can refer to it, and it is older than the stray age. The age guards against the upload of a server that was taken over and has not noticed. The same for an object of a snapshot that has no record | `--gc-stray-age` 24 h |
 | Repack a sparse segment | Less than the threshold of it is in use: what is in use is copied into a new segment, and the old one loses its references. Bytes that files share are copied for each of them | `--repack-threshold` 0.5 |
 | Merge small segments | Segments with less than this in use are copied together into segments of the usual size, so that files written one by one do not take a request each to read ([ADR 0029](ADR/0029-merge-small-segments.md)) | `--gc-merge-below` 1 MiB |
 
@@ -527,6 +534,46 @@ Segments are immutable, so overwrites, truncations and removals leave bytes in t
 - A run copies at most 1 GiB.
 - When a segment was first seen without references is kept in memory. After a restart the grace time starts again, which is safe because a restart leaves no reads behind.
 - The compaction of the metadata replica is Litestream's.
+
+## Snapshots
+
+A snapshot is the file system of one moment, kept for as long as the snapshot is. It copies no data ([ADR 0059](ADR/0059-snapshots.md)); the orders below are modelled in `tla/Snapshot.tla`.
+
+- **What it is.** Two objects: the metadata of that moment, and a manifest with the name and the time of the snapshot, the size and the checksum of the metadata, and the segments that the metadata refers to. In the metadata of the file system, a record and a hold on each of those segments. The manifest is written last, so a snapshot that has one is whole.
+- **The metadata of a snapshot** is every key and value, in the order of the keys, compressed. It does not depend on what the metadata store is. Left out is what belongs to a server: the records of clients, the results of requests, the snapshots.
+- **What it has.** What was written to the server before the snapshot was asked for; the server persists what it has buffered first. What a client has not sent is not in it.
+
+### Making and deleting
+
+The server makes a snapshot while it serves, one at a time:
+
+1. It commits the record, as pending.
+2. It reads the metadata as it is at one moment after that, into a local file. The metadata store shows itself so while it goes on; a store that cannot has no snapshots.
+3. It commits the holds and waits until they are in S3, and with them everything that it read.
+4. It uploads the metadata, then the manifest.
+5. It commits the record as complete.
+
+A snapshot is deleted in the other order: the record says that it is being deleted, the manifest goes, then the record with the holds, then the metadata. A server that starts, and each run of the garbage collection, takes away what is left of a snapshot that was not finished or not fully deleted.
+
+The garbage collection deletes no segment while a record is pending: what was read refers to segments that are not held yet. It never deletes or rewrites a segment that is held. It reads the records and the holds after the extents: a segment that it found without references never gets one again, so a snapshot that begins later cannot need it.
+
+### Restoring
+
+A restore makes the metadata store hold what a snapshot has. It needs the file system for itself, like `gc`, and copies no data: the segments are where they were.
+
+- It checks the metadata of the snapshot against the manifest, and that every segment is there, before it changes anything.
+- It marks the store, removes what is there, loads the metadata, and removes the mark. A store with the mark is not opened; restoring again makes it whole.
+- The identity of the file system and the key of its file handles are those of the snapshot. Clients have to mount again: the server knows none of them.
+- The file system keeps every snapshot whose objects are all in the bucket, with its holds, also those made after the one it was put back to. A segment that only such a snapshot needs gets a record. What was written after the last snapshot is garbage.
+
+### A copy of the bucket
+
+A backup is a copy of the objects under `<fs-id>/seg/` and `<fs-id>/snap/` in another bucket, made by the replication of S3 or by any tool, without the deletions. The metadata replica is not copied: the snapshots have the metadata.
+
+- The objects arrive in any order. A snapshot is complete there when its manifest, its metadata and all its segments have arrived. The list of snapshots reads the objects alone and says which are.
+- A complete snapshot is restored there as anywhere, into a metadata store that is empty. From then on the copy is a file system, and nothing must be copied into it any more.
+- Nothing is deleted in the copy until it is pruned. Pruning keeps the newest complete snapshots, as many as it is told, and those that may still become complete; it deletes the other snapshots, and the segments that no snapshot that is kept names and that are older than the newest complete snapshot by a margin (24 h). A segment is uploaded before a file refers to it: one that is younger may be named by a snapshot that has not arrived.
+- Pruning refuses where the metadata of a file system is: there the files need segments that no snapshot names.
 
 ## Start, stop and failures
 
@@ -610,15 +657,21 @@ The inline threshold decides the size of the metadata database, and with it the 
 | --- | --- |
 | `init` | Creates an empty file system: its identity and its root directory |
 | `serve` | Serves the file system over NFS, or mounts it through FUSE. Takes it over from a server that serves it |
-| `fsck` | Checks the consistency of the file system and changes nothing. It reads a snapshot of the metadata without becoming the writer, so a running server is not disturbed. `--verify-data` also downloads every segment and verifies its checksums ([ADR 0010](ADR/0010-fsck.md)) |
+| `fsck` | Checks the consistency of the file system and changes nothing. It reads a copy of the metadata as S3 has it, without becoming the writer, so a running server is not disturbed. `--verify-data` also downloads every segment and verifies its checksums ([ADR 0010](ADR/0010-fsck.md)) |
 | `gc` | Runs the garbage collection until nothing is left to do, without serving and without the grace time. It needs the file system for itself: it fails while a server runs, and with `--takeover` that server stops |
+| `snapshot create`, `snapshot delete` | Ask the server that serves the file system, at its admin endpoint, to make or to delete a [snapshot](#snapshots) |
+| `snapshot list` | Lists the snapshots that the bucket has objects of, and whether they are complete. Reads the objects alone |
+| `snapshot restore` | Makes the file system what a snapshot has. It needs the file system for itself; where there is one already, it must be told to replace it |
+| `snapshot prune` | In a copy of the bucket, deletes the snapshots beyond those to keep and the segments that they alone needed |
+
+`fsck` also checks that every snapshot has its objects and holds the segments that its manifest names, and that those exist.
 
 `fsck` reports as problems the states that cannot arise. What a crash may leave behind (files removed while open, bytes of a segment that nothing accounts for, objects that the metadata does not know) is counted and left to the garbage collection. There is no repair.
 
 ### Monitoring
 
 - **Health.** With `--admin-listen`, the server answers `GET /healthz`. Healthy means that changes can be persisted: it reports failure when a commit has been waiting for S3 for longer than `--health-stall` (30 s). A failing check makes the server do nothing; what to do is for whoever watches ([ADR 0012](ADR/0012-metrics-and-health.md)).
-- **Admin endpoint.** The same endpoint takes `POST /gc`, which runs the garbage collection now, and `POST /promote`, which tells a standby to take over. It has no authentication and is off by default. On request it also gives the profiles of the Go runtime.
+- **Admin endpoint.** The same endpoint takes `POST /gc`, which runs the garbage collection now, `POST /promote`, which tells a standby to take over, and the requests that make, list and delete snapshots. It has no authentication and is off by default. On request it also gives the profiles of the Go runtime.
 - **Metrics** are sent with OpenTelemetry, OTLP over HTTP, when the environment names a collector, and not measured otherwise ([ADR 0014](ADR/0014-opentelemetry-metrics.md)). They cover the NFS operations with their latency and status, the state held for clients, the requests to S3 as the server makes them and as S3 bills them, the commits of the metadata, the write buffer, the cache, the garbage collection and what it saw of the segments, and the standby. The list is in the [README](../README.md).
 - **Logs** are structured and go to the standard error output.
 
@@ -632,6 +685,7 @@ Decisions that depend on an order between concurrent actors, or across a crash, 
 | `Lazy` | Which requests the commit loop answers, and what is in S3 by then |
 | `Pending` | What the metadata store reports about the commit in progress |
 | `Gc` | The garbage collection against flushes, moves, removals and restarts |
+| `Snapshot` | Snapshots against the garbage collection and restarts, and the pruning of a copy of the bucket |
 | `Clients` | The records of clients against expiry, the grace period and restarts |
 | `Replay` | A request that is not idempotent, sent again after a restart |
 

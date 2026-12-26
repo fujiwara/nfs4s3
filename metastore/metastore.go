@@ -89,6 +89,23 @@ type Syncer interface {
 	Sync(ctx context.Context) error
 }
 
+// Viewer is a Store that can show itself as it is at one moment. A snapshot
+// of the file system is made of such a view; a store without it has none.
+type Viewer interface {
+	// View returns the store as it is now: with every batch that was
+	// applied before the call, whether it is in S3 yet or not, and with
+	// none that is applied after. The store goes on meanwhile. The view
+	// is to be closed.
+	View(ctx context.Context) (View, error)
+}
+
+// View is a store at one moment.
+type View interface {
+	// Scan is Store.Scan, on the view.
+	Scan(ctx context.Context, prefix, start []byte, limit int) ([]KV, error)
+	Close() error
+}
+
 // Lazy is a Store that can acknowledge a batch before it is in S3.
 type Lazy interface {
 	Store

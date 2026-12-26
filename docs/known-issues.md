@@ -106,6 +106,23 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 - **Metrics about segments and extents are as old as the last run of the garbage collection**, and missing until the first one.
 - **The object store metrics count what the server asks for**, not HTTP requests: retries inside the SDK and the parts of a multipart upload are not visible in them.
 
+## Snapshots
+
+- **The metadata of a snapshot is written whole each time**: 20 MB for a million keys, about three keys a file, and a second to read them locally ([ADR 0059](ADR/0059-snapshots.md)). Nothing is shared between snapshots but the segments. It is read into a local file first, in `--dir`, which needs that much space.
+- **While the metadata is read, the metadata store keeps what the view needs.** A writer made 142 commits a second instead of 184 for the second that took. What a view of minutes costs, with a file system of tens of millions of files, is not measured.
+- **A snapshot has a key in the metadata for each of its segments.** Many snapshots of a file system with many segments make the metadata larger, and every run of the garbage collection reads them all.
+- **While a snapshot is being made, the garbage collection deletes no segment.** A snapshot that takes long, because the upload of its metadata does, delays it.
+- **Snapshots are not for every minute**, for the three reasons above. There is no schedule in the server: a timer runs the command.
+- **A snapshot cannot be mounted or read by itself.** To get a file out of one, restore it in a copy of the bucket and serve that.
+- **A restore loses the clients.** The server that starts afterwards knows none, and the file handles they hold may name other files than before: they have to mount again.
+- **A restore in the bucket of the file system is not atomic.** It removes the metadata and loads that of the snapshot in many commits; interrupted, the file system cannot be opened until the restore is run again. It takes 18 s for a million keys without the time of S3.
+- **After a restore in the bucket of the file system, a copy of the bucket can lack segments.** The file system refers again to segments that later snapshots did not name, which `snapshot prune` may have deleted in the copy, and the replication of S3 does not copy an object twice. Snapshots made afterwards then wait for segments there for ever; the segments have to be copied again.
+- **`snapshot prune` goes by the time in the ID of a segment and the time of a snapshot**, both from the clock of the server that made them. Clocks that differ by more than `--margin`, or a segment that is referred to more than that long after its upload began, are not covered.
+- **A copy that is served must not be copied into any more**, and nothing checks that. Its garbage collection deletes the objects of snapshots that arrive later and that it has no record of, when they are older than `--gc-stray-age`.
+- **`fsck` while a snapshot is deleted** can report that snapshot: it reads the metadata of one moment and the objects of a later one.
+- **A metadata store other than the one on SQLite has snapshots only if it can show itself as it is at one moment.** The example on Pebble cannot.
+- **Not tried on a real S3**, and not with the replication of S3: the copy of the tests is made by copying objects.
+
 ## Object store
 
 - **A large conditional single-part PUT that fails early can break the connection** on some servers; see the comment on `Put` of the store on S3.

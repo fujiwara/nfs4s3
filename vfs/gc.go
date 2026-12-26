@@ -75,6 +75,14 @@ type GCStats struct {
 	DeletedStrays int // objects unknown to the metadata
 	WaitingStrays int
 
+	// HeldSegments counts the segments that snapshots need, which the
+	// run leaves as they are, and HeldBytes their data. With
+	// SnapshotPending a snapshot was being made, and the run deleted no
+	// segment.
+	HeldSegments    int
+	HeldBytes       uint64
+	SnapshotPending bool
+
 	RepackedSegments int
 	RepackedBytes    uint64 // copied into new segments
 	SkippedBytes     uint64 // copied, but changed meanwhile
@@ -86,11 +94,16 @@ type GCStats struct {
 
 // String summarizes the stats in one line.
 func (s GCStats) String() string {
+	pending := ""
+	if s.SnapshotPending {
+		pending = "; a snapshot was being made, so no segment was deleted"
+	}
 	return fmt.Sprintf("%d segments with %d bytes, %d referenced; deleted %d segments (%d bytes) and %d stray objects; "+
-		"%d segments and %d stray objects wait; repacked %d segments (%d bytes); merged %d of %d small segments (%d bytes)",
+		"%d segments and %d stray objects wait; repacked %d segments (%d bytes); merged %d of %d small segments (%d bytes); "+
+		"snapshots hold %d segments (%d bytes)%s",
 		s.Segments, s.SegmentBytes, s.LiveBytes, s.DeletedSegments, s.DeletedBytes, s.DeletedStrays,
 		s.WaitingSegments, s.WaitingStrays, s.RepackedSegments, s.RepackedBytes,
-		s.MergedSegments, s.SmallSegments, s.MergedBytes)
+		s.MergedSegments, s.SmallSegments, s.MergedBytes, s.HeldSegments, s.HeldBytes, pending)
 }
 
 // flights tells which segments may still gain references.
@@ -317,6 +330,10 @@ func (fs *FS) LastGC() (GCStats, bool) {
 func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 	var stats GCStats
 
+	// What a server left of a snapshot that it did not finish.
+	if err := fs.cleanSnapshots(ctx); err != nil {
+		return stats, err
+	}
 	if fs.gcBeforeScan != nil {
 		fs.gcBeforeScan()
 	}
@@ -418,6 +435,16 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 		delete(segments, id)
 	}
 
+	// What the snapshots need is asked now, after the extents were read
+	// and before anything is decided: asked earlier, a snapshot that was
+	// made in between would hold what this run takes for garbage
+	// (tla/Snapshot.tla).
+	pending, held, err := fs.snapshotHolds(ctx)
+	if err != nil {
+		return stats, err
+	}
+	stats.SnapshotPending = pending
+
 	ordered := make([]*gcSegment, 0, len(segments))
 	for _, s := range segments {
 		ordered = append(ordered, s)
@@ -433,12 +460,23 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 		stats.LiveBytes += s.live
 		stats.LiveRatio[min(int(s.ratio()*10), 10)]++
 
+		// A segment that a snapshot needs stays as it is, whatever the
+		// files still refer to: it is neither deleted nor rewritten,
+		// which would only make a second copy of its data.
+		if _, ok := held[s.id]; ok {
+			stats.HeldSegments++
+			stats.HeldBytes += s.total
+			continue
+		}
 		if s.live == 0 {
 			since, ok := fs.gcDead[s.id]
 			if !ok {
 				since = now
 			}
-			if now.Sub(since) < opts.Grace {
+			// While a snapshot is being made nothing is deleted: its
+			// view may refer to what the files have lost since, and
+			// its holds are not there yet.
+			if pending || now.Sub(since) < opts.Grace {
 				seenDead[s.id] = since
 				stats.WaitingSegments++
 				continue
@@ -474,6 +512,9 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 	}
 
 	if err := fs.deleteStrays(ctx, opts, &stats); err != nil {
+		return stats, err
+	}
+	if err := fs.deleteSnapshotStrays(ctx, opts, &stats); err != nil {
 		return stats, err
 	}
 	if len(sparse) > 0 {

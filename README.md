@@ -21,7 +21,7 @@ The command is the root package, which opens S3 and the store on SQLite and hand
 | `metastore/metastoretest` | Conformance suite and benchmark that the metadata stores run |
 | `segment` | Format of the data segments: writer, range reads, checksums |
 | `blockcache` | Cache of segments in blocks, in memory and on local disk |
-| `vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles, the consistency check, and the garbage collection |
+| `vfs` | POSIX file system on the metadata store and the object store: inodes, directories, extents, write buffer and flush, reads with read-ahead, permission checks, file handles, the consistency check, the garbage collection, and snapshots |
 | `xdr` | XDR encoder and decoder |
 | `rpc` | ONC RPC server over TCP with AUTH_SYS |
 | `nfs4` | NFSv4.1 and NFSv4.2 server: COMPOUND, sessions with a reply cache, attributes, named attributes, opens and share reservations, byte-range locks, leases, the grace period and reclaim |
@@ -129,7 +129,7 @@ $ nfs4s3 --bucket my-bucket --fs-id fs1 fsck
 
 `fsck` reads the whole file system and reports what is inconsistent in it: directory entries without an inode and inodes without a name, wrong link counts, directories that cannot be reached, extents that overlap or lie outside their file, and data that the metadata refers to and S3 does not hold. It exits with an error when it found a problem, and changes nothing.
 
-It reads a snapshot of the metadata, so it can run while a server serves the file system, and it then checks the state of the last change that was acknowledged when it started. With `--verify-data` it downloads every segment that is in use and verifies the checksums; without, it only asks S3 whether the segments exist.
+It reads a copy of the metadata as S3 has it, so it can run while a server serves the file system, and it then checks the state of the last change that was acknowledged when it started. With `--verify-data` it downloads every segment that is in use and verifies the checksums; without, it only asks S3 whether the segments exist.
 
 The report also counts what a server that stopped at a bad moment may leave behind, which is not a problem and which the garbage collection removes: files that were removed while open, bytes of segments that nothing refers to, and objects that the metadata does not know.
 
@@ -144,6 +144,61 @@ Data in S3 is never overwritten. A file that is overwritten, truncated or remove
 
 `nfs4s3 gc` does the same once, without serving and without the waiting times. It opens the file system as `serve` does, so a server that serves it stops. To have a running server collect now, send `POST /gc` to its admin endpoint.
 
+### Snapshots and backup
+
+A snapshot keeps the file system as it is at one moment. It takes a second or so and copies no data: it is the metadata of that moment, in an object of its own, and the server keeps the segments that it needs for as long as the snapshot is there. A snapshot costs what the file system changes afterwards.
+
+The server makes it while it serves. The commands ask it at its admin endpoint (`--admin-listen`):
+
+```console
+$ nfs4s3 snapshot create --admin 127.0.0.1:9090 --name before-upgrade
+0193f8a1c2d45e6f8a9b0c1d2e3f4a5b
+$ nfs4s3 --bucket my-bucket --fs-id fs1 snapshot list
+ID                                TIME                  STATE     SEGMENTS  BYTES       NAME
+0193f8a1c2d45e6f8a9b0c1d2e3f4a5b  2026-12-26T09:00:00Z  complete  412       1288490188  before-upgrade
+$ nfs4s3 snapshot delete --admin 127.0.0.1:9090 0193f8a1c2d45e6f8a9b0c1d2e3f4a5b
+```
+
+- A snapshot has what the server was sent before it was asked for. What a client still holds in its page cache is not in it: run `sync -f /mnt` on the clients first, or stop what writes.
+- `snapshot list` reads the bucket and needs no server; `--json` prints a line of JSON for each snapshot. The admin endpoint answers the same requests itself: `POST /snapshots?name=...`, `GET /snapshots` and `DELETE /snapshots/<id>`.
+- Deleting a snapshot frees nothing at once: the garbage collection deletes the segments that only it needed.
+- `fsck` checks that every snapshot has its objects and its segments.
+
+To put the file system back to a snapshot, stop the server and run:
+
+```console
+$ nfs4s3 --bucket my-bucket --fs-id fs1 snapshot restore --replace 0193f8a1c2d45e6f8a9b0c1d2e3f4a5b
+```
+
+It replaces the metadata and copies no data. What was written after the snapshot is gone, except for what later snapshots have: those stay, and can be restored in turn. Clients have to mount again. If the restore is interrupted, the file system cannot be served until it is run again.
+
+#### A backup in another bucket
+
+A snapshot is in the bucket of the file system, and is lost with it. For a backup, copy the objects under `<fs-id>/seg/` and `<fs-id>/snap/` to another bucket, with the replication of S3 or with any tool that copies objects, and do not copy deletions. Nothing else is needed there: not `<fs-id>/meta/`, which the snapshots replace.
+
+In the copy:
+
+```console
+$ nfs4s3 --bucket my-backup --fs-id fs1 snapshot list
+ID                                TIME                  STATE                   SEGMENTS  BYTES       NAME
+0193f8a1c2d45e6f8a9b0c1d2e3f4a5b  2026-12-26T09:00:00Z  complete                412       1288490188  nightly
+0193fdc7a4b05f6e7d8c9b0a1f2e3d4c  2026-12-27T09:00:00Z  waiting for 3 segments  431       1341002211  nightly
+$ nfs4s3 --bucket my-backup --fs-id fs1 snapshot prune --keep 7
+$ nfs4s3 --bucket my-backup --fs-id fs1 snapshot restore 0193f8a1c2d45e6f8a9b0c1d2e3f4a5b
+$ nfs4s3 --bucket my-backup --fs-id fs1 serve
+```
+
+- The objects arrive in any order. A snapshot can be restored when the list says it is complete.
+- Nothing is deleted in the copy by itself. `snapshot prune --keep N` keeps the N newest complete snapshots and deletes the older ones, with the segments that no snapshot that is kept needs. It leaves every segment that is not older than the newest complete snapshot by `--margin` (default 24h): such a segment may belong to a snapshot that has not arrived. `--dry-run` says what it would delete. It refuses to run on a bucket that has `<fs-id>/meta/`.
+- `snapshot restore` makes the file system there, which `serve` then serves. From then on the copy is a file system of its own: stop copying into it before.
+- A snapshot that is made after the file system was put back to an older one can need segments that the copy has pruned. Copy `<fs-id>/seg/` again after a restore in the bucket of the file system.
+
+With the replication of S3:
+
+- Replicate the prefixes `<fs-id>/seg/` and `<fs-id>/snap/`, and leave the replication of delete markers off.
+- Replication needs versioning on both buckets, which nfs4s3 does not use: every object that it deletes or replaces, the files of the metadata above all, stays as a noncurrent version. Give both buckets a lifecycle rule that expires noncurrent versions after a day or so and removes expired delete markers, or the bucket of the file system grows with every change.
+- An object is replicated some time after it was written; a snapshot is complete in the copy later than in the bucket of the file system.
+
 ### Monitoring
 
 With `--admin-listen 127.0.0.1:9090`, `serve` answers HTTP on that address:
@@ -153,6 +208,9 @@ With `--admin-listen 127.0.0.1:9090`, `serve` answers HTTP on that address:
 | `GET /healthz` | `200` while the server can persist changes; `503` when a change has been waiting for S3 for longer than `--health-stall` (default 30s) |
 | `POST /gc` | Runs the garbage collection now and answers with its summary |
 | `POST /promote` | Tells a [standby](#a-standby) to take over. Answers `202` at once; `/healthz` says `ok` when it serves |
+| `POST /snapshots?name=...` | Makes a [snapshot](#snapshots-and-backup) and answers with it, as JSON, when it is complete |
+| `GET /snapshots` | Lists the snapshots of the file system, as JSON |
+| `DELETE /snapshots/<id>` | Deletes a snapshot |
 
 A standby answers `/healthz` with `200` and `standby generation=... restored=... txid=...`.
 
@@ -307,7 +365,7 @@ err := server.Serve(ctx, opts, func(ctx context.Context, env *server.Env) (*serv
 - The fields of `server.Options` are the flags of `serve` that do not depend on the stores. Filled by hand instead of parsed, they have no defaults.
 - Neither `server` nor the packages of the two interfaces import an implementation of a store: such a command is built without the AWS SDK, SQLite and Litestream.
 - The file system is created with `vfs.Mkfs`, checked with `vfs.Check` and collected with `(*vfs.FS).GC`.
-- The standby, `--takeover` and the look for a server that has not stopped, and `fsck` on a snapshot are parts of the store on SQLite. Such a command does not have them.
+- The standby, `--takeover` and the look for a server that has not stopped, and `fsck` on a copy of the metadata are parts of the store on SQLite. Such a command does not have them.
 
 [examples/pebble-localdir](examples/pebble-localdir) is such a command: a file system on the local disk, with the metadata in Pebble and the data in files of a directory. It is a module of its own.
 

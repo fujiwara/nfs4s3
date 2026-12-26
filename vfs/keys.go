@@ -20,16 +20,20 @@ import (
 //	L <hash of a name>           client of the server
 //	R <request ID>               result of a request that must not be carried out twice
 //	X <ino> <name>               extended attribute
+//	P <snapshot ID>              snapshot
+//	H <snapshot ID> <segment ID> segment that a snapshot needs
 const (
-	kindInode   = 'I'
-	kindDirent  = 'D'
-	kindExtent  = 'E'
-	kindSegment = 'S'
-	kindConfig  = 'C'
-	kindOrphan  = 'O'
-	kindClient  = 'L'
-	kindOnce    = 'R'
-	kindXattr   = 'X'
+	kindInode    = 'I'
+	kindDirent   = 'D'
+	kindExtent   = 'E'
+	kindSegment  = 'S'
+	kindConfig   = 'C'
+	kindOrphan   = 'O'
+	kindClient   = 'L'
+	kindOnce     = 'R'
+	kindXattr    = 'X'
+	kindSnapshot = 'P'
+	kindHold     = 'H'
 )
 
 var (

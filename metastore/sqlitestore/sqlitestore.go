@@ -253,7 +253,10 @@ type group struct {
 	idle bool
 }
 
-var _ metastore.Lazy = (*Store)(nil)
+var (
+	_ metastore.Lazy   = (*Store)(nil)
+	_ metastore.Viewer = (*Store)(nil)
+)
 
 // Open becomes the only writer of the store and restores the database from
 // the object store.
@@ -1075,6 +1078,38 @@ func scan(ctx context.Context, db rowsQueryer, prefix, start []byte, limit int) 
 	}
 	return kvs, nil
 }
+
+// View returns the store as it is now: a read transaction, which SQLite
+// keeps at the state of its first read while the writer goes on.
+func (s *Store) View(ctx context.Context) (metastore.View, error) {
+	if err := s.begin(ctx); err != nil {
+		return nil, err
+	}
+	defer s.mu.RUnlock()
+	tx, err := s.rdb.BeginTx(context.WithoutCancel(ctx), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("sqlitestore: begin view: %w", err)
+	}
+	// The transaction has its state from its first read on, not from
+	// its beginning.
+	var n int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT 1 FROM kv LIMIT 1)`).Scan(&n); err != nil {
+		tx.Rollback()
+		return nil, fmt.Errorf("sqlitestore: begin view: %w", err)
+	}
+	return &view{tx: tx}, nil
+}
+
+type view struct{ tx *sql.Tx }
+
+func (v *view) Scan(ctx context.Context, prefix, start []byte, limit int) ([]metastore.KV, error) {
+	if limit <= 0 {
+		return nil, fmt.Errorf("sqlitestore: scan limit must be positive: %d", limit)
+	}
+	return scan(ctx, v.tx, prefix, start, limit)
+}
+
+func (v *view) Close() error { return v.tx.Rollback() }
 
 // Commit hands the batch to the commit loop and waits for its sync.
 func (s *Store) Commit(ctx context.Context, batch *metastore.Batch) error {

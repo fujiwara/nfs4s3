@@ -37,11 +37,12 @@ type CLI struct {
 	LogLevel         string `help:"Log level." default:"info" enum:"debug,info,warn,error" env:"NFS4S3_LOG_LEVEL"`
 	LogFormat        string `help:"Log format. Logs go to the standard error output." default:"json" enum:"json,text" env:"NFS4S3_LOG_FORMAT"`
 
-	Init    InitCmd    `cmd:"" help:"Create an empty file system."`
-	Serve   ServeCmd   `cmd:"" help:"Serve the file system over NFSv4.1 and NFSv4.2."`
-	GC      GCCmd      `cmd:"" name:"gc" help:"Run the garbage collection once, without serving. Takes the file system over: a server that serves it stops."`
-	Fsck    FsckCmd    `cmd:"" help:"Check the consistency of the file system. Reads a snapshot, so a running server is not disturbed."`
-	Version VersionCmd `cmd:"" help:"Show the version."`
+	Init     InitCmd     `cmd:"" help:"Create an empty file system."`
+	Serve    ServeCmd    `cmd:"" help:"Serve the file system over NFSv4.1 and NFSv4.2."`
+	GC       GCCmd       `cmd:"" name:"gc" help:"Run the garbage collection once, without serving. Takes the file system over: a server that serves it stops."`
+	Fsck     FsckCmd     `cmd:"" help:"Check the consistency of the file system. Reads a copy of the metadata as it is in S3, so a running server is not disturbed."`
+	Snapshot SnapshotCmd `cmd:"" help:"Make, list, delete and restore snapshots of the file system, and prune a copy of the bucket."`
+	Version  VersionCmd  `cmd:"" help:"Show the version."`
 }
 
 // InitCmd creates a file system.
@@ -119,10 +120,23 @@ func (cli *CLI) run(ctx context.Context, command string) error {
 	// the default one, and the package log.
 	slog.SetDefault(logger)
 
+	// These ask the server, and need nothing else.
+	switch command {
+	case "snapshot create":
+		return cli.snapshotCreate(ctx)
+	case "snapshot delete <id>":
+		return cli.snapshotDelete(ctx)
+	}
 	if cli.Bucket == "" || cli.FSID == "" {
 		return errors.New("--bucket and --fs-id are required")
 	}
 	switch command {
+	case "snapshot list":
+		return cli.snapshotList(ctx)
+	case "snapshot restore <id>":
+		return cli.snapshotRestore(ctx, logger)
+	case "snapshot prune":
+		return cli.snapshotPrune(ctx)
 	case "init":
 		return cli.init(ctx, logger)
 	case "serve":

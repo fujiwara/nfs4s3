@@ -18,6 +18,7 @@ $ tla/check.sh Replay     # those of one module
 | [`Replay.tla`](Replay.tla) | A call that is not idempotent (remove, rename, link, mkdir), sent again by its client after the server restarted | see below |
 | [`Takeover.tla`](Takeover.tla) | Becoming the writer of the metadata store: the head object, generations, commits of a writer that was replaced, writes of the head whose outcome is not told | see below |
 | [`Gc.tla`](Gc.tla) | The garbage collection of segments against flushes and restarts | see below |
+| [`Snapshot.tla`](Snapshot.tla) | Snapshots against the garbage collection and restarts, and the pruning of a copy of the bucket | see below |
 | [`Lazy.tla`](Lazy.tla) | Which requests the commit loop of the metadata store answers, and what is in S3 by then | see below |
 | [`Pending.tla`](Pending.tla) | What the metadata store reports about the commit in progress, which the health check reads | see below |
 | [`Clients.tla`](Clients.tla) | The records of the clients against expiry, the grace period and restarts | see below |
@@ -212,6 +213,36 @@ The property:
 | `Save.uploaded.fails.cfg` | waits for the upload of the data, and not for its commit | violated |
 
 `Save.fails.cfg`: the file is written, the rename is applied and uploaded, and the server goes away before the timer flushes the file. `TestAsyncRenameOverKeepsADocument` in `vfs` is this sequence. The write of the other program is not waited for and need not be: what the buffer holds is the whole file, so whichever flush is applied before the rename has what the first program wrote.
+
+### Snapshot
+
+A snapshot is the metadata of one moment in an object, and a manifest that names the segments the metadata refers to; the garbage collection has to keep those. The server commits a record of the snapshot as pending, reads the metadata, commits a hold for each segment, writes the manifest and commits the record as complete. Files are written, cloned and removed meanwhile, the garbage collection runs, and the server restarts at any step; a server that starts takes away a snapshot that was not finished. Elsewhere a copy of the bucket gets the segments and the manifests, in any order and without the deletions, and is pruned: the snapshots from the newest complete one on are kept, and the segments that none of them names are deleted.
+
+The properties:
+
+- `NoDangling`: the segment that a file refers to exists, now and after a restart.
+- `SnapshotWhole`: whatever a manifest names exists, for as long as the manifest does.
+- `CopyWhole`: pruning has deleted nothing that a snapshot from the one it kept from on names, whether its manifest has arrived yet or not.
+
+| Configuration | | Result |
+|---|---|---|
+| `Snapshot.cfg` | as it is, without the copy | holds |
+| `Snapshot.copy.cfg` | as it is, with the copy and its pruning, without the garbage collection | holds |
+| `Snapshot.pending.fails.cfg` | a run that deletes while a snapshot is pending | violated |
+| `Snapshot.holds.fails.cfg` | a run that does not look at the holds | violated |
+| `Snapshot.early.fails.cfg` | a run that reads the snapshots before the extents | violated |
+| `Snapshot.manifest.fails.cfg` | the manifest written before the holds are committed | violated |
+| `Snapshot.margin.fails.cfg` | pruning that deletes whatever the kept snapshots do not name | violated |
+
+`Snapshot.pending.fails.cfg`: the metadata is read while a file refers to a segment; the file is removed, and a run deletes the segment before the hold is committed. `TestGCDeletesNothingWhileASnapshotIsMade`.
+
+`Snapshot.early.fails.cfg`: a run reads the snapshots and finds none; a snapshot is made and its file removed; the run reads the extents and finds the segment without a reference. Read after the extents, the hold is there: and a snapshot that begins after the extents were read cannot need a segment that had no reference then, because such a segment never gets one again. `TestGCAsksForSnapshotsLate`.
+
+`Snapshot.manifest.fails.cfg`: the commits of a snapshot wait for S3, and what was applied before them is there with them. A file is removed, which is applied and not yet in S3; the metadata is read, without the file; the manifest is written and arrives in the copy, which is pruned by it and loses the segment of the file. The server goes away, and the next one has the file again; its next snapshot names a segment that the copy deleted. With the holds committed first, everything that was read is in S3 before the manifest exists. `TestSnapshotOrder` holds the code to the order.
+
+`Snapshot.margin.fails.cfg`: a segment is uploaded and no file refers to it yet when the metadata is read. The manifest does not name it; the next one does. Pruning by the first deletes it. So pruning deletes only the segments that were settled before the metadata was read, which in the code is an age: older than the newest complete snapshot by `--margin`. `TestPruneBucket`.
+
+The copy and the garbage collection are in separate configurations to keep them small: the copy sees of the garbage collection only that nothing is deleted there. Not in the model: the order of the reads of a run against flushes, which is `Gc.tla`; a file system that is put back to a snapshot.
 
 ## What the models are not
 
