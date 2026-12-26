@@ -455,6 +455,27 @@ func (fs *FS) lockEntries(ctx context.Context, refs ...entryRef) ([]lockedEntry,
 // Remove removes the entry name from a directory. The entry may be a file or
 // an empty directory.
 func (fs *FS) Remove(ctx context.Context, cred Cred, dir uint64, name string) (ChangeInfo, error) {
+	return fs.remove(ctx, cred, dir, name, removeAny)
+}
+
+// Unlink is Remove for what is not a directory: a directory is ErrIsDir.
+func (fs *FS) Unlink(ctx context.Context, cred Cred, dir uint64, name string) (ChangeInfo, error) {
+	return fs.remove(ctx, cred, dir, name, removeNonDir)
+}
+
+// Rmdir is Remove for a directory: anything else is ErrNotDir.
+func (fs *FS) Rmdir(ctx context.Context, cred Cred, dir uint64, name string) (ChangeInfo, error) {
+	return fs.remove(ctx, cred, dir, name, removeDir)
+}
+
+// What Remove may remove.
+const (
+	removeAny = iota
+	removeNonDir
+	removeDir
+)
+
+func (fs *FS) remove(ctx context.Context, cred Cred, dir uint64, name string, what int) (ChangeInfo, error) {
 	cred = fs.squash(cred)
 	if cred.ReadOnly {
 		return ChangeInfo{}, ErrReadOnly
@@ -495,6 +516,12 @@ func (fs *FS) Remove(ctx context.Context, cred Cred, dir uint64, name string) (C
 	}
 	if err := checkSticky(cred, d, n); err != nil {
 		return ChangeInfo{}, err
+	}
+	switch isDir := n.Type == TypeDirectory; {
+	case what == removeNonDir && isDir:
+		return ChangeInfo{}, ErrIsDir
+	case what == removeDir && !isDir:
+		return ChangeInfo{}, ErrNotDir
 	}
 
 	var b metastore.Batch
