@@ -121,6 +121,7 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 - **A copy that is served must not be copied into any more**, and nothing checks that. Its garbage collection deletes the objects of snapshots that arrive later and that it has no record of, when they are older than `--gc-stray-age`.
 - **`fsck` while a snapshot is deleted** can report that snapshot: it reads the metadata of one moment and the objects of a later one.
 - **A metadata store other than the one on SQLite has snapshots only if it can show itself as it is at one moment.** The example on Pebble cannot.
+- **A snapshot is restored by a version that knows its format.** The metadata of a snapshot is the keys as they were, with the number of their format, and a version with another format refuses it: nothing converts one. A snapshot that is kept for long is restored with the version that made it.
 - **Not tried on a real S3**, and not with the replication of S3: the copy of the tests is made by copying objects.
 
 ## Object store
