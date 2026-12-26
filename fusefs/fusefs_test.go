@@ -1273,3 +1273,336 @@ func TestSyncedWriteIsOneCommit(t *testing.T) {
 		t.Errorf("modification time in the object store: %v, the mount showed %v", a.Mtime, shown.ModTime())
 	}
 }
+
+// TestTimesOfAnOpenFile: the times that the kernel sends for a file that is
+// open for writing, while none of its writes is buffered, are not a commit
+// of their own. The next sync or close of the file stores them: with the
+// data that came after them, or alone.
+//
+// The requests are made as the kernel makes them.
+func TestTimesOfAnOpenFile(t *testing.T) {
+	e := mount(t)
+	if noWritebackCache {
+		t.Skip("without the write-back cache the kernel keeps no times")
+	}
+	ctx := context.Background()
+	batches := func() uint64 { return e.meta.(*sqlitestore.Store).Stats().Batches }
+	sent := time.Unix(1_000_000_000, 0)
+	status := func(what string, st fuse.Status) {
+		t.Helper()
+		if st != fuse.OK {
+			t.Fatalf("%s: %v", what, st)
+		}
+	}
+	// file creates a file and sends its times as the kernel does for one
+	// that is open for writing. Nothing is committed for them.
+	file := func(name string) uint64 {
+		t.Helper()
+		a, _, _, err := e.fs.Create(ctx, vfs.Cred{}, vfs.RootIno, name, 0o644, false)
+		must(t, err)
+		must(t, e.fs.Hold(ctx, a.Ino))
+		before := batches()
+		times := &fuse.SetAttrIn{}
+		times.NodeId = a.Ino
+		times.Valid = fuse.FATTR_MTIME | fuse.FATTR_CTIME | fuse.FATTR_FH
+		times.Mtime, times.Ctime = uint64(sent.Unix()), uint64(sent.Unix())
+		out := &fuse.AttrOut{}
+		status("the times", e.m.fs.SetAttr(nil, times, out))
+		if n := batches() - before; n != 0 {
+			t.Errorf("%d commits for the times of a file that is open for writing, want none", n)
+		}
+		if out.Mtime != uint64(sent.Unix()) || out.Ctime != uint64(sent.Unix()) {
+			t.Errorf("the answer has the times %d and %d, want those that were sent", out.Mtime, out.Ctime)
+		}
+		return a.Ino
+	}
+	write := func(ino uint64, flags uint32, open uint32) {
+		t.Helper()
+		in := &fuse.WriteIn{Size: 4, WriteFlags: flags, Flags: open}
+		in.NodeId = ino
+		_, st := e.m.fs.Write(nil, in, []byte("data"))
+		status("the write", st)
+	}
+	flush := func(ino uint64) {
+		t.Helper()
+		in := &fuse.FlushIn{}
+		in.NodeId = ino
+		status("the flush", e.m.fs.Flush(nil, in))
+	}
+	// times says whether the inode has the times that were sent.
+	times := func(ino uint64) (mtime, ctime bool) {
+		t.Helper()
+		a, err := e.fs.GetAttr(ctx, ino)
+		must(t, err)
+		return a.Mtime.Equal(sent), a.Ctime.Equal(sent)
+	}
+	want := func(ino uint64, mtime, ctime bool) {
+		t.Helper()
+		if m, c := times(ino); m != mtime || c != ctime {
+			t.Errorf("the inode has the modification time that was sent: %v, the change time: %v; want %v and %v", m, c, mtime, ctime)
+		}
+	}
+
+	t.Run("data after the times", func(t *testing.T) {
+		ino := file("data-after")
+		before := batches()
+		write(ino, fuse.WRITE_CACHE, 0)
+		flush(ino)
+		if n := batches() - before; n != 1 {
+			t.Errorf("%d commits for the data and the times, want 1", n)
+		}
+		want(ino, true, true)
+	})
+	t.Run("no data", func(t *testing.T) {
+		ino := file("no-data")
+		want(ino, false, false)
+		before := batches()
+		flush(ino)
+		if n := batches() - before; n != 1 {
+			t.Errorf("%d commits for the times, want 1", n)
+		}
+		want(ino, true, true)
+	})
+	t.Run("a sync", func(t *testing.T) {
+		ino := file("sync")
+		in := &fuse.FsyncIn{}
+		in.NodeId = ino
+		status("the sync", e.m.fs.Fsync(nil, in))
+		want(ino, true, true)
+	})
+	t.Run("the last close", func(t *testing.T) {
+		ino := file("release")
+		in := &fuse.ReleaseIn{}
+		in.NodeId = ino
+		e.m.fs.Release(nil, in)
+		want(ino, true, true)
+	})
+	t.Run("a change of the mode", func(t *testing.T) {
+		ino := file("mode")
+		in := &fuse.SetAttrIn{}
+		in.NodeId = ino
+		in.Valid = fuse.FATTR_MODE
+		in.Mode = 0o600
+		status("the mode", e.m.fs.SetAttr(nil, in, &fuse.AttrOut{}))
+		// The change time is that of the change of the mode.
+		want(ino, true, false)
+		flush(ino)
+		want(ino, true, false)
+	})
+	t.Run("a truncation", func(t *testing.T) {
+		ino := file("size")
+		in := &fuse.SetAttrIn{}
+		in.NodeId = ino
+		in.Valid = fuse.FATTR_SIZE
+		in.Size = 10
+		status("the size", e.m.fs.SetAttr(nil, in, &fuse.AttrOut{}))
+		flush(ino)
+		want(ino, false, false)
+	})
+	t.Run("a write past the page cache", func(t *testing.T) {
+		ino := file("direct")
+		write(ino, 0, openDirect)
+		flush(ino)
+		want(ino, false, false)
+	})
+	t.Run("later times", func(t *testing.T) {
+		ino := file("later")
+		later := &fuse.SetAttrIn{}
+		later.NodeId = ino
+		later.Valid = fuse.FATTR_MTIME | fuse.FATTR_CTIME | fuse.FATTR_FH
+		later.Mtime, later.Ctime = uint64(sent.Unix())+5, uint64(sent.Unix())+5
+		status("the later times", e.m.fs.SetAttr(nil, later, &fuse.AttrOut{}))
+		flush(ino)
+		a, err := e.fs.GetAttr(ctx, ino)
+		must(t, err)
+		if want := sent.Add(5 * time.Second); !a.Mtime.Equal(want) || !a.Ctime.Equal(want) {
+			t.Errorf("the inode has the times %v and %v, want the later ones", a.Mtime.UTC(), a.Ctime.UTC())
+		}
+	})
+	t.Run("the end of the mount", func(t *testing.T) {
+		ino := file("unmount")
+		must(t, e.m.Close(time.Minute))
+		want(ino, true, true)
+	})
+}
+
+// TestTimesThatAreKept: the times of 4,096 files are kept. Those that are
+// owed to a file are not dropped for others, and when all are owed, no more
+// are taken.
+func TestTimesThatAreKept(t *testing.T) {
+	f := &FS{}
+	at := time.Unix(1, 0)
+	for ino := range uint64(maxSentTimes) {
+		if !f.keepTimes(ino, sentTimes{mtime: at, owed: ino%2 == 0}) {
+			t.Fatalf("the times of file %d were not kept", ino)
+		}
+	}
+	// One more: those that are not owed go.
+	if !f.keepTimes(maxSentTimes, sentTimes{mtime: at, owed: true}) {
+		t.Fatal("times were not kept while others could be dropped")
+	}
+	if _, ok := f.takeTimes(1); ok {
+		t.Error("times that were not owed are still kept beyond the limit")
+	}
+	if _, ok := f.takeTimes(0); !ok {
+		t.Error("times that were owed were dropped")
+	}
+	for ino := uint64(maxSentTimes) + 1; len(f.sent) < maxSentTimes; ino++ {
+		f.keepTimes(ino, sentTimes{mtime: at, owed: true})
+	}
+	if f.keepTimes(1<<40, sentTimes{mtime: at, owed: true}) {
+		t.Error("more times were taken than are kept")
+	}
+	// Those of a file that has some are replaced.
+	if !f.keepTimes(2, sentTimes{mtime: at.Add(time.Second), owed: true}) {
+		t.Error("later times of a file whose times are kept were not taken")
+	}
+}
+
+// TestSmallFileIsTwoCommits: a file that is created, written and closed is
+// two commits, its creation and its content. The kernel sends the times of
+// the write before the data, and they are not a third.
+func TestSmallFileIsTwoCommits(t *testing.T) {
+	e := mount(t)
+	batches := func() uint64 { return e.meta.(*sqlitestore.Store).Stats().Batches }
+	// The first file of a file system also reserves inode numbers.
+	must(t, os.WriteFile(e.path("first"), nil, 0o644))
+	for i := range 5 {
+		before := batches()
+		p := e.path(fmt.Sprintf("f%d", i))
+		must(t, os.WriteFile(p, pattern(4096, byte(i)), 0o644))
+		if n := batches() - before; n != 2 {
+			t.Errorf("file %d: %d commits of metadata for a file that was created, written and closed, want 2", i, n)
+		}
+		st, err := os.Stat(p)
+		must(t, err)
+		a, err := e.fs.GetAttr(context.Background(), st.Sys().(*syscall.Stat_t).Ino)
+		must(t, err)
+		if !a.Mtime.Equal(st.ModTime()) {
+			t.Errorf("file %d: the mount shows the modification time %v, and the inode holds %v", i, st.ModTime().UTC(), a.Mtime.UTC())
+		}
+	}
+}
+
+// TestTimeSetByAProgram: a modification time that a program sets is stored
+// when it is set, also for a file that is open for writing: the request
+// then does not name an open file, as the one with the times of the
+// kernel's own writes does.
+func TestTimeSetByAProgram(t *testing.T) {
+	e := mount(t)
+	p := e.path("f")
+	must(t, os.WriteFile(p, []byte("data"), 0o644))
+	f, err := os.OpenFile(p, os.O_WRONLY, 0)
+	must(t, err)
+	defer f.Close()
+	st, err := f.Stat()
+	must(t, err)
+	ino := st.Sys().(*syscall.Stat_t).Ino
+	set := time.Unix(1_000_000_000, 0)
+	omit := unix.Timespec{Nsec: unix.UTIME_OMIT}
+	for what, change := range map[string]func() error{
+		"by its name": func() error {
+			return unix.UtimesNanoAt(unix.AT_FDCWD, p, []unix.Timespec{omit, unix.NsecToTimespec(set.UnixNano())}, 0)
+		},
+		"by the open file": func() error {
+			return unix.UtimesNanoAt(unix.AT_FDCWD, fmt.Sprintf("/proc/self/fd/%d", f.Fd()), []unix.Timespec{omit, unix.NsecToTimespec(set.UnixNano())}, 0)
+		},
+	} {
+		must(t, change())
+		a, err := e.fs.GetAttr(context.Background(), ino)
+		must(t, err)
+		if !a.Mtime.Equal(set) {
+			t.Errorf("a modification time set %s: the inode holds %v, want %v", what, a.Mtime.UTC(), set.UTC())
+		}
+		set = set.Add(time.Hour)
+	}
+}
+
+// TestTimesOfARemovedFile: the kernel sends the change time of a file that
+// it has just removed. That does not wait for a flush of the file that is
+// under way, as a change of the times of a file that is there does.
+func TestTimesOfARemovedFile(t *testing.T) {
+	e := mount(t)
+	ctx := context.Background()
+	a, _, _, err := e.fs.Create(ctx, vfs.Cred{}, vfs.RootIno, "f", 0o644, false)
+	must(t, err)
+	// The flush waits for its upload, until the test lets it go.
+	uploading, release := make(chan struct{}), make(chan struct{})
+	var once atomic.Bool
+	e.objs.SetHook(func(op objstore.Op, key string) error {
+		if op == objstore.OpPut && once.CompareAndSwap(false, true) {
+			close(uploading)
+			<-release
+		}
+		return nil
+	})
+	write := &fuse.WriteIn{Size: 1 << 20, WriteFlags: fuse.WRITE_CACHE}
+	write.NodeId = a.Ino
+	if _, st := e.m.fs.Write(nil, write, pattern(1<<20, 1)); st != fuse.OK {
+		t.Fatalf("the write: %v", st)
+	}
+	flushed := make(chan fuse.Status, 1)
+	go func() {
+		in := &fuse.FlushIn{}
+		in.NodeId = a.Ino
+		flushed <- e.m.fs.Flush(nil, in)
+	}()
+	<-uploading
+	_, err = e.fs.Unlink(ctx, vfs.Cred{}, vfs.RootIno, "f")
+	must(t, err)
+
+	answered := make(chan fuse.Status, 1)
+	go func() {
+		times := &fuse.SetAttrIn{}
+		times.NodeId = a.Ino
+		times.Valid = fuse.FATTR_MTIME | fuse.FATTR_CTIME
+		times.Mtime, times.Ctime = 1_000_000_000, 1_000_000_000
+		answered <- e.m.fs.SetAttr(nil, times, &fuse.AttrOut{})
+	}()
+	select {
+	case st := <-answered:
+		if st != fuse.OK {
+			t.Errorf("the times of a removed file: %v", st)
+		}
+	case <-time.After(30 * time.Second):
+		t.Error("the times of a removed file were not answered while the flush of the file was under way")
+	}
+	close(release)
+	if st := <-flushed; st != fuse.OK {
+		t.Errorf("the flush: %v", st)
+	}
+}
+
+// TestNamesAreKept: the kernel keeps what it was told about a name, also
+// that there is none, and asks again only after a change of its own.
+func TestNamesAreKept(t *testing.T) {
+	e := mount(t)
+	p := e.path("f")
+	if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a name that is not there: %v", err)
+	}
+	before := e.m.Requests()
+	for range 3 {
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("a name that is not there: %v", err)
+		}
+	}
+	if n := e.m.Requests() - before; n != 0 {
+		t.Errorf("%d requests for a name that the kernel was told is not there, want none", n)
+	}
+	must(t, os.WriteFile(p, []byte("data"), 0o644))
+	if _, err := os.Lstat(p); err != nil {
+		t.Errorf("the name after its file was created: %v", err)
+	}
+	must(t, os.Rename(p, e.path("g")))
+	if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the name after its file was renamed: %v", err)
+	}
+	if _, err := os.Lstat(e.path("g")); err != nil {
+		t.Errorf("the new name: %v", err)
+	}
+	must(t, os.Remove(e.path("g")))
+	if _, err := os.Lstat(e.path("g")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the name after its file was removed: %v", err)
+	}
+}

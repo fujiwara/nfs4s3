@@ -1183,3 +1183,35 @@ func TestRenameNoReplace(t *testing.T) {
 	}
 	env.checkInvariants()
 }
+
+// Unlink removes what is not a directory and Rmdir a directory; each
+// refuses the other, and leaves it there.
+func TestUnlinkAndRmdir(t *testing.T) {
+	env := newEnv(t)
+	fs, ctx := env.fs, t.Context()
+	env.create(alice, RootIno, "f", 0o644)
+	if _, _, err := fs.Mkdir(ctx, alice, RootIno, "d", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := fs.Unlink(ctx, alice, RootIno, "d")
+	wantErr(t, err, ErrIsDir)
+	_, err = fs.Rmdir(ctx, alice, RootIno, "f")
+	wantErr(t, err, ErrNotDir)
+	for _, name := range []string{"f", "d"} {
+		if _, err := fs.Lookup(ctx, alice, RootIno, name); err != nil {
+			t.Errorf("%s after a removal that was refused: %v", name, err)
+		}
+	}
+	if _, err := fs.Unlink(ctx, alice, RootIno, "f"); err != nil {
+		t.Errorf("Unlink of a file: %v", err)
+	}
+	if _, err := fs.Rmdir(ctx, alice, RootIno, "d"); err != nil {
+		t.Errorf("Rmdir of a directory: %v", err)
+	}
+	for _, name := range []string{"f", "d"} {
+		_, err := fs.Lookup(ctx, alice, RootIno, name)
+		wantErr(t, err, ErrNotExist)
+	}
+	_, err = fs.Unlink(ctx, alice, RootIno, "f")
+	wantErr(t, err, ErrNotExist)
+}

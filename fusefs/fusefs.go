@@ -29,9 +29,10 @@ import (
 
 // Options are the settings of a mount.
 type Options struct {
-	// Timeout is how long the kernel keeps names and attributes without
-	// asking again. Nothing but the mount changes the file system, so it
-	// only bounds how long the kernel trusts itself.
+	// Timeout is how long the kernel keeps attributes without asking
+	// again. Nothing but the mount changes the file system, but the
+	// server changes what a file occupies when it stores its writes,
+	// which the kernel is not told.
 	Timeout time.Duration
 	// Source is what the mount shows as its device, in the list of
 	// mounts and in df. Default "nfs4s3".
@@ -91,37 +92,113 @@ type FS struct {
 type sentTimes struct {
 	mtime time.Time
 	ctime *time.Time
+	// owed: the inode does not have these times yet, and no buffered
+	// write carries them. They came for a file that is open for writing
+	// while nothing of it was buffered: its data is on the way, or was
+	// stored before. The next sync or close of the file stores them, with
+	// the data if there is any; a commit for them alone, here, would be
+	// one more wait for S3 for every file that is written and closed.
+	owed bool
 }
 
 // maxSentTimes is how many files have such times kept. Those of a file that
-// is never synced stay; beyond this all are forgotten, and the files have
-// the times of the server's clock.
+// is never synced stay; beyond this, those that the inode or a buffered
+// write has as well are forgotten, and the files have the times of the
+// server's clock. Times that are owed are not forgotten, and at this number
+// no more are taken: they are stored when they arrive.
 const maxSentTimes = 4096
 
-func (f *FS) keepTimes(ino uint64, t sentTimes) {
+// keepTimes keeps the times that the kernel sent for a file, and says
+// whether it could.
+func (f *FS) keepTimes(ino uint64, t sentTimes) bool {
 	f.sentMu.Lock()
 	defer f.sentMu.Unlock()
-	if f.sent == nil || len(f.sent) >= maxSentTimes {
+	if f.sent == nil {
 		f.sent = make(map[uint64]sentTimes)
 	}
+	if _, known := f.sent[ino]; !known && len(f.sent) >= maxSentTimes {
+		for ino, t := range f.sent {
+			if !t.owed {
+				delete(f.sent, ino)
+			}
+		}
+		if len(f.sent) >= maxSentTimes {
+			return false
+		}
+	}
 	f.sent[ino] = t
+	return true
 }
 
-func (f *FS) forgetTimes(ino uint64) {
+// takeTimes returns the times that are kept for a file, and forgets them.
+func (f *FS) takeTimes(ino uint64) (sentTimes, bool) {
 	f.sentMu.Lock()
+	defer f.sentMu.Unlock()
+	t, ok := f.sent[ino]
 	delete(f.sent, ino)
+	return t, ok
+}
+
+// forgetTimes drops the times that are kept for a file: something later
+// than them has given the file its times.
+func (f *FS) forgetTimes(ino uint64) {
+	f.takeTimes(ino)
+}
+
+// settle gives a file the times that are kept for it: to its buffered
+// writes, or, where they are owed and there are no such writes, to the
+// inode.
+func (f *FS) settle(ctx context.Context, ino uint64) error {
+	t, ok := f.takeTimes(ino)
+	if !ok || f.vfs.SetWriteTime(ino, t.mtime, t.ctime) {
+		return nil
+	}
+	return f.store(ctx, ino, t)
+}
+
+// store sets the times that are owed to a file, in a commit of their own.
+func (f *FS) store(ctx context.Context, ino uint64, t sentTimes) error {
+	if !t.owed {
+		return nil
+	}
+	_, err := f.vfs.SetAttr(ctx, vfs.Cred{}, ino, vfs.SetAttr{Mtime: &t.mtime, Ctime: t.ctime})
+	if errors.Is(err, vfs.ErrStale) {
+		// Removed, with the last program that had it open gone.
+		return nil
+	}
+	if err != nil {
+		// For the next attempt, unless later ones have come.
+		f.sentMu.Lock()
+		if _, later := f.sent[ino]; !later {
+			f.sent[ino] = t
+		}
+		f.sentMu.Unlock()
+	}
+	return err
+}
+
+// settleAll stores the times that are owed to any file: the mount ends.
+func (f *FS) settleAll(ctx context.Context) {
+	f.sentMu.Lock()
+	var owed []uint64
+	for ino, t := range f.sent {
+		if t.owed {
+			owed = append(owed, ino)
+		}
+	}
 	f.sentMu.Unlock()
+	for _, ino := range owed {
+		if err := f.settle(ctx, ino); err != nil && f.opts.Logger != nil {
+			f.opts.Logger.Warn("fuse: the times of a file were not stored", "inode", ino, "error", err)
+		}
+	}
 }
 
 // sync is what a sync of a file and its closing do: the writes get the
 // times that the kernel sent for them, and are committed.
 func (f *FS) sync(ctx context.Context, ino uint64) error {
-	f.sentMu.Lock()
-	t, ok := f.sent[ino]
-	delete(f.sent, ino)
-	f.sentMu.Unlock()
-	if ok {
-		f.vfs.SetWriteTime(ino, t.mtime, t.ctime)
+	if err := f.settle(ctx, ino); err != nil {
+		return err
 	}
 	return f.vfs.Commit(ctx, ino)
 }
@@ -211,6 +288,7 @@ func (m *Mount) Close(wait time.Duration) error {
 	case <-m.done:
 	case <-time.After(wait):
 	}
+	m.fs.settleAll(context.Background())
 	return nil
 }
 
@@ -380,10 +458,16 @@ func fill(out *fuse.Attr, a vfs.Attr) {
 	out.Ctime, out.Ctimensec = uint64(a.Ctime.Unix()), uint32(a.Ctime.Nanosecond())
 }
 
+// nameTimeout is how long the kernel keeps a name without asking again:
+// which inode it is, or that there is none. A name changes only by a
+// request that came through the mount, and the kernel then knows. So the
+// time only bounds how long a mistake in that would last.
+const nameTimeout = time.Hour
+
 func (f *FS) entry(out *fuse.EntryOut, a vfs.Attr) {
 	out.NodeId = a.Ino
 	out.Generation = uint64(a.Generation)
-	out.SetEntryTimeout(f.timeout)
+	out.SetEntryTimeout(nameTimeout)
 	out.SetAttrTimeout(f.attrTimeout(a))
 	fill(&out.Attr, a)
 }
@@ -412,6 +496,14 @@ func (f *FS) Lookup(cancel <-chan struct{}, h *fuse.InHeader, name string, out *
 			a, err = f.vfs.LookupParent(ctx, f.cred(h), h.NodeId)
 		default:
 			a, err = f.vfs.Lookup(ctx, f.cred(h), h.NodeId, name)
+			if errors.Is(err, vfs.ErrNotExist) {
+				// No node: the kernel keeps that the name is
+				// not there. A program that looks before it
+				// creates a file asks several times.
+				*out = fuse.EntryOut{}
+				out.SetEntryTimeout(nameTimeout)
+				return nil
+			}
 		}
 		if err == nil {
 			f.entry(out, a)
@@ -497,20 +589,52 @@ func (f *FS) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.AttrO
 	return f.do(cancel, func(ctx context.Context) error {
 		var a vfs.Attr
 		var err error
-		ofWrites := sa.Mtime != nil && timeOfWrites(in.Valid)
-		if ofWrites {
-			f.keepTimes(in.NodeId, sentTimes{*sa.Mtime, sa.Ctime})
-		} else {
-			f.forgetTimes(in.NodeId)
-		}
-		if ofWrites && f.vfs.SetWriteTime(in.NodeId, *sa.Mtime, sa.Ctime) {
+		switch ofWrites := sa.Mtime != nil && timeOfWrites(in.Valid); {
+		case ofWrites && f.vfs.SetWriteTime(in.NodeId, *sa.Mtime, sa.Ctime):
 			// The kernel keeps the time of the writes it has
 			// gathered and sends it before it asks for a sync, and
 			// when it writes them out. It goes to S3 with those
 			// writes, and not in a commit of its own before them.
+			f.keepTimes(in.NodeId, sentTimes{mtime: *sa.Mtime, ctime: sa.Ctime})
 			a, err = f.vfs.GetAttr(ctx, in.NodeId)
-		} else {
-			a, err = f.vfs.SetAttr(ctx, f.cred(&in.InHeader), in.NodeId, sa)
+		case ofWrites && f.openForWriting(in.Valid) && f.keepTimes(in.NodeId, sentTimes{mtime: *sa.Mtime, ctime: sa.Ctime, owed: true}):
+			// The times of writes that are not here: the data
+			// comes after them, or was stored before. They are
+			// stored at the sync or the close that the kernel
+			// sends them for, and are what the file shows until
+			// then.
+			if a, err = f.vfs.GetAttr(ctx, in.NodeId); err != nil {
+				f.forgetTimes(in.NodeId)
+				break
+			}
+			a.Mtime = *sa.Mtime
+			if sa.Ctime != nil {
+				a.Ctime = *sa.Ctime
+			}
+		default:
+			// What was kept is forgotten: the time of the server,
+			// or the one that is set here, is the later one.
+			kept, _ := f.takeTimes(in.NodeId)
+			if ofWrites {
+				f.keepTimes(in.NodeId, sentTimes{mtime: *sa.Mtime, ctime: sa.Ctime})
+			} else if sa.Mtime == nil && !sa.MtimeNow && sa.Size == nil {
+				// Unless they were owed, and this change leaves
+				// the modification time as it is.
+				if err = f.store(ctx, in.NodeId, kept); err != nil {
+					return err
+				}
+			}
+			if onlyTimes(in.Valid) {
+				// The kernel sends the change time of a file
+				// that it has just removed, for every file. A
+				// change of the times waits for a flush of the
+				// file that is under way, which is until S3 has
+				// it: not for a file that is gone.
+				_, err = f.vfs.GetAttr(ctx, in.NodeId)
+			}
+			if err == nil {
+				a, err = f.vfs.SetAttr(ctx, f.cred(&in.InHeader), in.NodeId, sa)
+			}
 		}
 		if err == nil && in.Valid&fuse.FATTR_KILL_SUIDGID != 0 {
 			if err = f.killSetID(ctx, &in.InHeader, in.NodeId); err == nil {
@@ -545,6 +669,16 @@ func (f *FS) SetAttr(cancel <-chan struct{}, in *fuse.SetAttrIn, out *fuse.AttrO
 func timeOfWrites(valid uint32) bool {
 	const beside = fuse.FATTR_CTIME | fuse.FATTR_FH | fuse.FATTR_LOCKOWNER
 	return valid&fuse.FATTR_MTIME != 0 && valid&^(fuse.FATTR_MTIME|beside) == 0
+}
+
+// openForWriting says whether the kernel sent a change of the times for a
+// file that a program has open for writing: it then names an open file with
+// the times that it keeps for its gathered writes. The kernel asks for a
+// sync of that file, or closes it, after such a request or later. Without
+// the write-back cache it keeps no times, and a request in this form is one
+// of a program.
+func (f *FS) openForWriting(valid uint32) bool {
+	return valid&fuse.FATTR_FH != 0 && !f.opts.NoWritebackCache
 }
 
 // onlyTimes says whether a change of attributes changes nothing but times.
@@ -590,30 +724,18 @@ func (f *FS) Mkdir(cancel <-chan struct{}, in *fuse.MkdirIn, name string, out *f
 	})
 }
 
-// remove is unlink and rmdir, which the file system layer has as one.
-func (f *FS) remove(cancel <-chan struct{}, h *fuse.InHeader, name string, dir bool) fuse.Status {
-	return f.do(cancel, func(ctx context.Context) error {
-		a, err := f.vfs.Lookup(ctx, f.cred(h), h.NodeId, name)
-		if err != nil {
-			return err
-		}
-		if isDir := a.Type == vfs.TypeDirectory; isDir != dir {
-			if dir {
-				return vfs.ErrNotDir
-			}
-			return vfs.ErrIsDir
-		}
-		_, err = f.vfs.Remove(ctx, f.cred(h), h.NodeId, name)
-		return err
-	})
-}
-
 func (f *FS) Unlink(cancel <-chan struct{}, h *fuse.InHeader, name string) fuse.Status {
-	return f.failed("unlink", f.remove(cancel, h, name, false), "dir", h.NodeId, "name", name)
+	return f.failed("unlink", f.do(cancel, func(ctx context.Context) error {
+		_, err := f.vfs.Unlink(ctx, f.cred(h), h.NodeId, name)
+		return err
+	}), "dir", h.NodeId, "name", name)
 }
 
 func (f *FS) Rmdir(cancel <-chan struct{}, h *fuse.InHeader, name string) fuse.Status {
-	return f.failed("rmdir", f.remove(cancel, h, name, true), "dir", h.NodeId, "name", name)
+	return f.failed("rmdir", f.do(cancel, func(ctx context.Context) error {
+		_, err := f.vfs.Rmdir(ctx, f.cred(h), h.NodeId, name)
+		return err
+	}), "dir", h.NodeId, "name", name)
 }
 
 // renameNoReplace is RENAME_NOREPLACE of renameat2(2).
@@ -757,6 +879,11 @@ func (f *FS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) fu
 }
 
 func (f *FS) Release(cancel <-chan struct{}, in *fuse.ReleaseIn) {
+	// A file that was mapped is written out after its last close, and
+	// its times come then, with no sync after them.
+	if err := f.settle(context.Background(), in.NodeId); err != nil && f.opts.Logger != nil {
+		f.opts.Logger.Warn("fuse: the times of a file were not stored", "inode", in.NodeId, "error", err)
+	}
 	_ = f.vfs.Release(context.Background(), in.NodeId)
 }
 
