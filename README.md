@@ -55,6 +55,8 @@ $ nfs4s3 --bucket my-bucket --fs-id fs1 serve --fuse-mount /mnt/fs1
 
 In a container it takes the device and the right to mount, and where AppArmor confines containers, a profile that lets them mount: `docker run --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined`. The programs that use the mount run in the same container.
 
+A server that runs as root lets the kernel read ahead a megabyte on the mount instead of 128 KiB, which reads a large file in order faster; without root the mount works as well.
+
 The mount is there until the process ends. Everything else is as with NFS: what waits for S3, `--async`, a standby. Only one process has a file system, so it is NFS or a FUSE mount, not both; see the [design](docs/design.md#fuse) for what differs.
 
 The kernel gathers the writes of programs and sends them later: when the file is synced or closed, or by itself. A file that is renamed while it is open can so have its new name in S3 before the server was sent its data. `--fuse-no-writeback-cache` turns the gathering off: every write is then a request, which the server has when the write returns, and small writes that are not synced cost more: locally they were an eighth as many a second ([ADR 0053](docs/ADR/0053-without-the-write-back-cache.md)).

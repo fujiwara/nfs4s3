@@ -23,6 +23,9 @@ make -s pjdfstest >/dev/null
 # FUSE_ARGS are more flags for the server, such as --fuse-no-writeback-cache.
 # shellcheck disable=SC2086
 fuse_mount pjdfstest ${FUSE_ARGS:-}
+# The server, which is root here, has told the kernel to read ahead as much
+# as a request holds.
+test "$(cat "/sys/class/bdi/$(mountpoint -d /mnt/pjdfstest)/read_ahead_kb")" = 1024
 mkdir /mnt/pjdfstest/pjdfstest
 cd /mnt/pjdfstest/pjdfstest
 

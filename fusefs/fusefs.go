@@ -262,6 +262,11 @@ func New(fs *vfs.FS, dir string, opts Options) (*Mount, error) {
 		_ = server.Unmount()
 		return nil, err
 	}
+	if err := setReadAhead(bdiDir, dir, readAheadKiB); err != nil && opts.Logger != nil {
+		// Only root may. The mount works without it; a file that is
+		// read in order is read in more requests.
+		opts.Logger.Info("the kernel reads ahead on the mount as far as it does by default", "error", err)
+	}
 	return m, nil
 }
 
