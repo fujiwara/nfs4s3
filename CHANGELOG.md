@@ -1,5 +1,27 @@
 # Changelog
 
+## [v0.0.3](https://github.com/fujiwara/nfs4s3/compare/v0.0.2...v0.0.3) - 2026-12-26
+
+- Make the packages public and serve on stores that the caller opens by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/71
+- Add an example on other stores: Pebble and a local directory by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/72
+- Make the front end of the server an interface by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/74
+- NFS: let the caller say what each connection gets by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/79
+- Test Samba on a FUSE mount in the Linux virtual machine by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/80
+- Flush a file before a rename puts it in the place of another by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/81
+- Rename without replacing on a FUSE mount by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/82
+- Store the times that the kernel shows on a FUSE mount by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/83
+- An option to mount through FUSE without the write-back cache by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/85
+- Keep the access control list of Samba on a FUSE mount by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/86
+- Soak, container and direct I/O tests of a FUSE mount by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/87
+- Fewer requests and waits for a small file on a FUSE mount by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/89
+- A write does not wait for the commit of a flush of its file by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/88
+- Answer a call that arrives alone in the reader of its connection by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/90
+- Set the read-ahead of a FUSE mount to a megabyte by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/91
+- Add snapshots, and their restore and pruning in a copy of the bucket by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/92
+- Check the TLA+ models where they change, in a job per large module by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/95
+- Serve a snapshot read-only beside the file system by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/94
+- Add quotas of the file system, users and groups by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/96
+
 ## [v0.0.2](https://github.com/fujiwara/nfs4s3/compare/v0.0.1...v0.0.2) - 2026-12-25
 
 - Do not build for Windows by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/69
