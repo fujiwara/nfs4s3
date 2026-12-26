@@ -3,8 +3,10 @@ package sqlitestore
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/fujiwara/nfs4s3/metastore"
 	"github.com/fujiwara/nfs4s3/objstore"
@@ -189,5 +191,70 @@ func TestHeadReplacedAfterFailedWrite(t *testing.T) {
 			}
 			mustCommit(t, rival, "rival")
 		})
+	}
+}
+
+// A start does not fail because the first upload of the replica failed,
+// whether the file arrived (the reply was lost) or not.
+func TestOpenWithFailedFirstSync(t *testing.T) {
+	lost := fmt.Errorf("%w", objstore.ErrLostReply)
+	refused := errors.New("connection reset")
+	for _, existing := range []bool{false, true} {
+		for _, c := range []struct {
+			name  string
+			fails []error
+		}{
+			{"reply lost", []error{lost}},
+			{"not written", []error{refused}},
+			{"not written twice, then the reply lost", []error{refused, refused, lost}},
+		} {
+			name := c.name
+			if existing {
+				name += ", existing store"
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := t.Context()
+				mem := objstore.NewMemory()
+				// The directory of the writer that starts: what is put
+				// there first is its first sync, a snapshot of a new
+				// store or what a restore left to upload.
+				dir := fmt.Sprintf("/gen/%016x/ltx/", 1)
+				if existing {
+					mustCommit(t, openStore(t, mem), "before")
+					dir = fmt.Sprintf("/gen/%016x/ltx/", 2)
+				}
+				store := objstore.NewInject(mem)
+				var writes atomic.Int64
+				store.SetHook(func(op objstore.Op, key string) error {
+					if op != objstore.OpPut || !strings.Contains(key, dir) {
+						return nil
+					}
+					if n := int(writes.Add(1)); n <= len(c.fails) {
+						return c.fails[n-1]
+					}
+					return nil
+				})
+				s := openStore(t, store, func(o *Options) { o.RetryInterval = time.Millisecond })
+				// After a reply that was lost the file is there, and
+				// is not put again.
+				if n := int(writes.Load()); n < len(c.fails) {
+					t.Fatalf("%d uploads into the directory of the writer at the start: not all %d failures were met", n, len(c.fails))
+				}
+				store.SetHook(nil)
+				// The store is the writer, and the next one finds
+				// what it wrote.
+				mustCommit(t, s, "after")
+				next := openStore(t, mem)
+				keys := []string{"after"}
+				if existing {
+					keys = append(keys, "before")
+				}
+				for _, key := range keys {
+					if v, err := next.Get(ctx, []byte(key)); err != nil || v == nil {
+						t.Errorf("the next writer reads %q as %q, %v", key, v, err)
+					}
+				}
+			})
+		}
 	}
 }

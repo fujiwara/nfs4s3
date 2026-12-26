@@ -508,7 +508,7 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 		return nil, err
 	}
 	s.rq = &prepared{db: s.rdb}
-	if err := s.replicate(ctx); err != nil {
+	if err := s.replicateAtOpen(ctx); err != nil {
 		return nil, err
 	}
 	if h, s.headETag, err = publishHead(ctx, s.objectStore, s.headKey, h, chain, etag); err != nil {
@@ -820,6 +820,36 @@ func (s *Store) replicate(ctx context.Context) error {
 		return fmt.Errorf("sqlitestore: sync: %w", err)
 	}
 	return nil
+}
+
+// openSyncAttempts bounds how often the first sync of a start is tried.
+const openSyncAttempts = 5
+
+// replicateAtOpen is the first sync of a writer, into its own directory. As
+// the other writes of a start, it does not make the start fail because the
+// object store failed once: a file of the replica is created under a
+// condition, which the client of the object store does not send again when
+// its outcome is unknown. Trying again finds a file that did arrive, as a
+// commit does. Unlike a commit, a start gives up after a few attempts: it
+// has promised nothing yet.
+func (s *Store) replicateAtOpen(ctx context.Context) error {
+	wait := s.retry
+	var err error
+	for attempt := range openSyncAttempts {
+		if attempt > 0 {
+			s.logger.Warn("failed to sync at the start, retrying", "error", err, "wait", wait)
+			select {
+			case <-ctx.Done():
+				return err
+			case <-time.After(wait):
+			}
+			wait = min(2*wait, maxRetryInterval)
+		}
+		if err = s.replicate(ctx); err == nil || errors.Is(err, metastore.ErrFenced) {
+			return err
+		}
+	}
+	return err
 }
 
 // sync replicates the local commits. It returns before the level 0 files

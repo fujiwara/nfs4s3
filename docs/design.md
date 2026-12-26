@@ -624,7 +624,7 @@ On `SIGTERM` or `SIGINT` the server reads no more requests, finishes those in pr
 | --- | --- | --- |
 | The process is killed or crashes | Unstable writes that no `COMMIT` covered; opens and locks in memory | The write verifier changes and clients send their writes again. Opens and locks are reclaimed in the grace period. Repeated requests are answered from stored results |
 | The machine is lost | The same; the local disk held only copies | Start on another machine and point the clients' address to it |
-| S3 fails for a moment | Nothing | The S3 client retries; what still fails is retried by the commit, or answered with `NFS4ERR_DELAY` |
+| S3 fails for a moment | Nothing | The S3 client retries; what still fails is retried by the commit, or answered with `NFS4ERR_DELAY`. A start tries its writes a few times before it gives up |
 | S3 is away for long | Nothing | Changes of metadata wait, and with them whatever needs their locks. Writes fill the buffer and are then told to wait. `/healthz` reports it |
 | A second server starts | Nothing | It takes over. The first one fails at its next upload, or at its next look at the head, and exits |
 | A stop between the upload of a segment and its commit | Nothing | The segment, or the part of it that was not committed, is garbage |
