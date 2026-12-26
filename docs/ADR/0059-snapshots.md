@@ -75,9 +75,12 @@ Locally, with the metadata in SQLite and the objects in memory, so without the t
 
 A writer that committed one small write after the other made 184 commits a second alone and 142 while the snapshot of a million keys was made. The keys of the larger one were made up, about 130 bytes each with values that do not compress; a file is about three keys.
 
+With a mount through FUSE in a container, a file that was written and synced, a snapshot, changes, and a restore gave the file as it was (`make test-fuse-container`).
+
 ## Not verified
 
 - On a real S3, and with replication between buckets. The copy of the tests is made by copying the objects.
+- With an NFS client. The restore was tried with a FUSE mount only; what a client that stays mounted across a restore sees was not looked at.
 - A view that is held for minutes while clients write: the metadata store keeps what the view needs until it is closed, and what that costs with Litestream was measured for a second only.
 - A file system with tens of millions of files. The metadata is written whole each time, and the holds are a key per segment and snapshot.
 - Pruning when the clocks of the servers that made the segments and the snapshots differ by more than the margin.

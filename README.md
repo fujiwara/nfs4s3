@@ -419,7 +419,7 @@ $ make test-linux-client CLIENT=alma-9  # the same with another distribution
 $ make test-linux-export  # mount parts of one file system behind TLS, by client certificate, from the Linux VM
 $ make test-fuse-samba    # share a FUSE mount with Samba in the Linux VM and use the share with smbclient
 $ make test-fuse-soak     # work on a FUSE mount in the Linux VM for SOAK_SECONDS while the server is killed again and again
-$ make test-fuse-container # mount through FUSE inside a container; needs docker only
+$ make test-fuse-container # mount through FUSE inside a container, with a snapshot and its restore; needs docker only
 $ make test-freebsd-client  # the same from a FreeBSD VM
 $ make test-macos-client  # the same on a Mac, with its own client
 $ make test-pjdfstest     # run pjdfstest (POSIX semantics) on a mount in the Linux VM
