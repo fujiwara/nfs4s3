@@ -185,7 +185,7 @@ $ cp -a /mnt/snapshot/project/report.txt /mnt/fs/project/
 - `--fuse-mount DIR` mounts the snapshot on this host instead, as for the file system.
 - It changes nothing in the bucket, and needs no `--takeover`: it is not the server of the file system. Every change by a client fails as on a read-only file system.
 - The first start loads the metadata of the snapshot into `--dir`, under `snapshots/<id>/`: about seven seconds and 110 MB for a million keys, where a file is about three keys. A later start uses what is there. Remove that directory when the snapshot is no longer served.
-- The snapshot keeps the data. Do not delete it while it is served: the garbage collection then deletes the data, and reads fail.
+- The snapshot keeps the data. Do not delete it while it is served: the garbage collection then deletes the data, and reading a file that only the snapshot had fails with an I/O error.
 - To clients it is another file system than the one it is a snapshot of.
 
 #### A backup in another bucket

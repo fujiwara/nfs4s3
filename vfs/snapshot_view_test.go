@@ -240,3 +240,54 @@ func TestSnapshotViewInterrupted(t *testing.T) {
 	}
 	wantContent(t, contentOf(t, view, "a"), pattern(30_000, 1))
 }
+
+// A snapshot that is deleted while a view of it is open takes the segments
+// away once the garbage collection has run: the names and the attributes
+// are still there, and reading the data fails.
+func TestSnapshotViewOfADeletedSnapshot(t *testing.T) {
+	env := newEnv(t)
+	ctx := t.Context()
+	env.file("gone", pattern(30_000, 1))
+	env.file("kept", pattern(30_000, 2))
+	snap := env.snapshot("")
+	env.remove("gone")
+
+	meta := memstore.Open(memstore.NewDisk())
+	vopts := ViewOptions{FSID: env.opts.FSID, TempDir: t.TempDir()}
+	if _, err := LoadSnapshotView(ctx, meta, env.objs, snap.ID, vopts); err != nil {
+		t.Fatal(err)
+	}
+	view, err := Open(ctx, meta, env.objs, env.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer view.Close(ctx)
+	wantContent(t, contentOf(t, view, "gone"), pattern(30_000, 1))
+
+	if err := env.fs.DeleteSnapshot(ctx, snap.ID); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		env.gc(eager)
+	}
+	attr, err := view.Lookup(ctx, root, RootIno, "gone")
+	if err != nil || attr.Size != 30_000 {
+		t.Fatalf("the name and the size of the file whose data is gone: %+v, %v", attr, err)
+	}
+	_, err = readFile(ctx, view, attr.Ino)
+	t.Logf("reading the file whose segment is gone: %v", err)
+	if err == nil {
+		t.Error("the data of a deleted segment was read")
+	}
+	// What the file system still has is still read.
+	wantContent(t, contentOf(t, view, "kept"), pattern(30_000, 2))
+
+	// Loaded already, it is served again without a look at the snapshot.
+	if stats, err := LoadSnapshotView(ctx, meta, env.objs, snap.ID, vopts); err != nil || stats.Loaded {
+		t.Errorf("the view of the deleted snapshot again: %+v, %v", stats, err)
+	}
+	// Loaded anew, it is not there.
+	if _, err := LoadSnapshotView(ctx, memstore.Open(memstore.NewDisk()), env.objs, snap.ID, vopts); !errors.Is(err, ErrNoSnapshot) {
+		t.Errorf("a new view of the deleted snapshot: %v", err)
+	}
+}

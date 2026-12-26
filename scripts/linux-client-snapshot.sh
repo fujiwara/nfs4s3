@@ -28,7 +28,7 @@ mount_port() {
     mount -t nfs4 -o "vers=$NFS_VERS,port=$1,hard,timeo=600,actimeo=0,lookupcache=none" 127.0.0.1:/ "$2"
 }
 
-guest_server snap --listen 127.0.0.1:2050 --admin-listen 127.0.0.1:9090 --no-root-squash
+guest_server snap --listen 127.0.0.1:2050 --admin-listen 127.0.0.1:9090 --no-root-squash --gc-grace 0s
 listening 2050 "$guest_server_pid"
 mount_port 2050 /mnt/fs
 
@@ -101,7 +101,39 @@ listening 2051 "$view_pid" || { cat /root/server-view.log; exit 1; }
 check_both
 test "$(grep -c "loaded the metadata of the snapshot" /root/server-view.log)" = 1
 
-umount /mnt/snap /mnt/fs
+umount /mnt/snap
+kill "$view_pid"
+wait "$view_pid"
+
+# A snapshot that is deleted while it is mounted: once the garbage
+# collection has run, what only the snapshot had is still listed, reading it
+# fails, and the rest of the mount goes on.
+head -c 2000000 /dev/urandom >/root/doomed
+cp /root/doomed /mnt/fs/doomed
+sync -f /mnt/fs
+doomed=$(/root/nfs4s3 snapshot create --admin 127.0.0.1:9090 --name doomed)
+rm /mnt/fs/doomed
+sync -f /mnt/fs
+"${guest_server_common[@]}" serve --snapshot "$doomed" --listen 127.0.0.1:2052 --no-root-squash >/root/server-doomed.log 2>&1 &
+view_pid=$!
+listening 2052 "$view_pid" || { cat /root/server-doomed.log; exit 1; }
+mount_port 2052 /mnt/doomed
+/root/nfs4s3 snapshot delete --admin 127.0.0.1:9090 "$doomed"
+for _ in 1 2 3; do
+    curl -fsS -X POST http://127.0.0.1:9090/gc
+done
+test "$(stat -c %s /mnt/doomed/doomed)" = 2000000
+if timeout 120 cat /mnt/doomed/doomed >/dev/null 2>/tmp/read.err; then
+    echo "the data of a deleted snapshot was read" >&2
+    exit 1
+fi
+cat /tmp/read.err
+grep -q "Input/output error" /tmp/read.err
+cmp /root/big /mnt/doomed/big
+test "$(cat /mnt/doomed/state)" = after
+kill -0 "$view_pid"
+grep "operation failed.*object not found" /root/server-doomed.log | tail -n 1
+umount /mnt/doomed /mnt/fs
 kill "$view_pid"
 wait "$view_pid"
 guest_server_stop

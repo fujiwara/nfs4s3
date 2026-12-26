@@ -379,7 +379,13 @@ func (f *FS) do(cancel <-chan struct{}, op func(ctx context.Context) error) fuse
 			f.opts.OnFenced()
 		}
 		if !errors.Is(err, vfs.ErrBusy) && !errors.Is(err, vfs.ErrUnavailable) {
-			return status(err)
+			st := status(err)
+			// An error that has no errno of its own: the program
+			// gets EIO, and the log says what it was.
+			if st == fuse.EIO && f.opts.Logger != nil && !errors.Is(err, metastore.ErrFenced) {
+				f.opts.Logger.Error("fuse: operation failed", "error", err)
+			}
+			return st
 		}
 		select {
 		case <-cancel:

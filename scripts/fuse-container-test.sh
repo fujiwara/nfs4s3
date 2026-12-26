@@ -96,7 +96,7 @@ wait $pid
 
 # A snapshot has what programs wrote and synced before it, and the file
 # system is put back to it.
-$SERVE --admin-listen 127.0.0.1:9090 >>/tmp/server.log 2>&1 &
+$SERVE --admin-listen 127.0.0.1:9090 --gc-grace 0s >>/tmp/server.log 2>&1 &
 pid=$!
 for _ in $(seq 300); do
     grep -q " /mnt/fs fuse" /proc/mounts && break
@@ -149,6 +149,41 @@ test "$(cat /mnt/snap/state)" = before
 kill $snap_pid
 wait $snap_pid
 test "$(grep -c "loaded the metadata of the snapshot" /tmp/snapshot.log)" = 1
+
+# A snapshot that is deleted while it is mounted: once the garbage
+# collection has run, what only the snapshot had is still listed, reading it
+# fails, and the rest of the mount goes on.
+head -c 2000000 /dev/urandom >/tmp/doomed
+cp /tmp/doomed /mnt/fs/doomed
+sync -f /mnt/fs
+doomed=$(nfs4s3 snapshot create --admin 127.0.0.1:9090 --name doomed)
+rm /mnt/fs/doomed
+sync -f /mnt/fs
+mkdir -p /mnt/doomed
+$CLI serve --snapshot "$doomed" --fuse-mount /mnt/doomed >/tmp/doomed.log 2>&1 &
+snap_pid=$!
+for _ in $(seq 300); do
+    grep -q " /mnt/doomed fuse" /proc/mounts && break
+    kill -0 $snap_pid || { cat /tmp/doomed.log; exit 1; }
+    sleep 0.1
+done
+nfs4s3 snapshot delete --admin 127.0.0.1:9090 "$doomed"
+for _ in 1 2 3; do
+    exec 3<>/dev/tcp/127.0.0.1/9090
+    printf "POST /gc HTTP/1.0\r\n\r\n" >&3
+    cat <&3
+    exec 3<&-
+done
+test "$(stat -c %s /mnt/doomed/doomed)" = 2000000
+if timeout 60 cat /mnt/doomed/doomed >/dev/null 2>/tmp/read.err; then exit 1; fi
+cat /tmp/read.err
+grep -q "Input/output error" /tmp/read.err
+cmp /tmp/big /mnt/doomed/big
+test "$(cat /mnt/doomed/state)" = after
+kill -0 $snap_pid
+grep "operation failed.*object not found" /tmp/doomed.log | tail -n 1
+kill $snap_pid
+wait $snap_pid
 
 # Not while the server has the file system.
 if $CLI snapshot restore --replace "$snapshot"; then exit 1; fi

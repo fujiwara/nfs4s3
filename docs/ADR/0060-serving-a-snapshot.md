@@ -55,11 +55,13 @@ Locally, a snapshot of a million keys (89 bytes each, values that do not compres
 
 In a Linux virtual machine (Ubuntu 24.04, kernel 6.8), one NFS client with the file system and the snapshot mounted, in both orders: the snapshot had the files as they were while the file system was changed, every change of it failed as on a read-only file system, a file was copied back, and the server of the snapshot was started again under the mount (`make test-linux-snapshot`). The same with FUSE mounts in a container (`make test-fuse-container`).
 
+A snapshot that is deleted while it is mounted, in the same two tests, after the garbage collection has deleted its segments: the mount stays and lists the files with their sizes, reading a file whose data only the snapshot had fails with `EIO` through NFS and through FUSE, without hanging, files whose data the file system still has are read, and the server goes on and logs the object that is missing.
+
 The client kept the two apart also when the view had the identity of the file system: the test passed with that too. The identity of its own is a precaution, not something this client was seen to need.
 
 ## Not verified
 
-- A snapshot that is deleted while it is served: that reads fail, and how, was not looked at.
+- A snapshot that is deleted while it is served, when the client or the server has the data in a cache: the reads that were tried were of a file that had not been read before.
 - Clients other than that of Linux with both mounted.
 - A view of a large file system: how long the load takes with tens of millions of files, and the local file it leaves.
 - On a real S3.

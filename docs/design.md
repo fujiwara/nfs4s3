@@ -574,7 +574,7 @@ A snapshot is served, read-only, beside the file system, without a restore ([ADR
 - **It changes nothing in the object store.** A view refuses every change, collects no garbage, and makes and deletes no snapshots. The store says that it is a view, and the file system on it is one whatever it is asked for.
 - **The load.** Once: a store that is the view of the snapshot already is served as it is. A store whose load did not finish is not opened and is loaded again. A store that holds a file system or the view of another snapshot is refused.
 - **Its identity** is its own, made when it is loaded: a client that mounts the file system and the view has two file systems, and the file handles of one are nothing to the other.
-- **What keeps it.** The holds of the snapshot keep the segments. A snapshot that is deleted while it is served takes them away from the view.
+- **What keeps it.** The holds of the snapshot keep the segments. A snapshot that is deleted while it is served takes them away from the view: its names and attributes stay, and reading data that is gone fails.
 
 ### A copy of the bucket
 
