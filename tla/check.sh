@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Model-checks every specification in this directory with TLC.
 #
-#   tla/check.sh            every configuration
-#   tla/check.sh Replay     those of one module
+#   tla/check.sh                    every configuration
+#   tla/check.sh Replay Gc          those of the modules named
+#   tla/check.sh --except Replay Gc those of all other modules
+#
+# Each line of the output ends with the seconds the configuration took.
 #
 # <Module>.cfg must hold. <Module>.fails.cfg is a configuration of something
 # known to be wrong, which TLC must find violated: it shows the property
@@ -32,27 +35,58 @@ fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+except=
+if [[ ${1:-} == --except ]]; then
+    except=1
+    shift
+fi
+for arg in "$@"; do
+    if [[ ! -f $arg.tla ]]; then
+        echo "no module $arg" >&2
+        exit 2
+    fi
+done
+# chosen MODULE reports whether the configurations of the module are to run.
+chosen() {
+    local named= arg
+    for arg in "${@:2}"; do
+        [[ $arg == "$1" ]] && named=1
+    done
+    if [[ $# -eq 1 ]]; then
+        return 0
+    elif [[ -n $except ]]; then
+        [[ -z $named ]]
+    else
+        [[ -n $named ]]
+    fi
+}
+
 failed=0
-for cfg in "${1:-}"*.cfg; do
+ran=0
+for cfg in *.cfg; do
     module=${cfg%%.*}
+    chosen "$module" "$@" || continue
+    ran=$((ran + 1))
     name=${cfg%.cfg}
+    began=$SECONDS
     log=$work/$name.log
     code=0
     # -deadlock: clients that made all their calls have no
     # next step, which is not an error
     java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -deadlock -workers auto \
         -metadir "$work/$name" -config "$cfg" "$module.tla" >"$log" 2>&1 || code=$?
+    took="$((SECONDS - began)) s"
     states=$(sed -n 's/^\([0-9]*\) states generated, \([0-9]*\) distinct states found.*/\2 states/p' "$log" | tail -1)
     if [[ $cfg == *.fails.cfg ]]; then
         # 12 and 13 are TLC's exit codes for a violated invariant and a
         # violated temporal property
         if [[ $code -eq 12 || $code -eq 13 ]] && grep -q 'is violated' "$log"; then
-            echo "ok    $name: $(grep -m1 'is violated' "$log" | sed 's/^Error: //')"
+            echo "ok    $name: $(grep -m1 'is violated' "$log" | sed 's/^Error: //') $took"
             continue
         fi
         echo "FAIL  $name: expected a violation, TLC exited $code"
     elif [[ $code -eq 0 ]] && grep -q 'No error has been found' "$log"; then
-        echo "ok    $name: $states"
+        echo "ok    $name: $states, $took"
         continue
     else
         echo "FAIL  $name: TLC exited $code"
@@ -60,4 +94,8 @@ for cfg in "${1:-}"*.cfg; do
     failed=1
     cat "$log"
 done
+if [[ $ran -eq 0 ]]; then
+    echo "no configuration to check" >&2
+    exit 2
+fi
 exit $failed

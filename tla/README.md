@@ -3,9 +3,12 @@
 Parts of nfs4s3 whose correctness depends on the order of steps across a restart, written in [TLA+](https://lamport.azurewebsites.net/tla/tla.html) with what they are meant to guarantee stated as properties. [TLC](https://github.com/tlaplus/tlaplus) checks each property over every behavior of its model: every order of the steps of the clients and the server, and the server going away at every step.
 
 ```console
-$ make test-tla           # every configuration
-$ tla/check.sh Replay     # those of one module
+$ make test-tla                    # every configuration
+$ tla/check.sh Replay Gc           # those of the modules named
+$ tla/check.sh --except Replay Gc  # those of all other modules
 ```
+
+Each line of the output ends with the seconds the configuration took. All of them take nine minutes on four cores, three quarters of that for seven configurations of `Takeover`, `Snapshot` and `Gc`. CI checks them in a pull request that changes this directory, on `main`, and weekly with the long test, with a job for each of those three modules and one for the rest (`.github/workflows/tla.yml`): a module that grows to minutes gets a job of its own there.
 
 `check.sh` fetches the pinned TLC release once and holds it to its checksum; it needs Java 11 or later (`mise.toml`).
 
