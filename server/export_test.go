@@ -213,7 +213,7 @@ func serveExport(t *testing.T, ctx context.Context, modify func(*server.Options)
 	t.Setenv("OTEL_SDK_DISABLED", "true")
 	disk, objects := memstore.NewDisk(), objstore.NewMemory()
 	meta := memstore.Open(disk)
-	if err := vfs.Mkfs(ctx, meta, vfs.MkfsOptions{Mode: 0o1777}); err != nil {
+	if err := vfs.Mkfs(ctx, meta, vfs.MkfsOptions{Mode: 0o1777, Quota: true}); err != nil {
 		t.Fatal(err)
 	}
 	fs, err := vfs.Open(ctx, meta, objects, vfs.Options{FSID: "own", FlushInterval: -1, GCInterval: -1})

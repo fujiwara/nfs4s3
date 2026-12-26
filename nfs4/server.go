@@ -825,6 +825,8 @@ func (c *compound) status(err error) uint32 {
 		return ErrFbig
 	case errors.Is(err, vfs.ErrNoSpace):
 		return ErrNospc
+	case errors.Is(err, vfs.ErrQuota):
+		return ErrDquot
 	case errors.Is(err, vfs.ErrCrossDevice):
 		return ErrXdev
 	case errors.Is(err, vfs.ErrReadOnly):

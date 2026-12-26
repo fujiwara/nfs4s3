@@ -10,7 +10,7 @@
 //	admin     the whole file system, as whoever the client says it is
 //	a         /tenants/a as the root, as the user 2001
 //	a-ro      the same root, read-only
-//	b         /tenants/b as the root, as the user 2002
+//	b         /tenants/b as the root, as the user 2002, who may have 8 MiB
 //	stranger  a certificate of the authority that gets nothing
 package main
 
@@ -158,6 +158,7 @@ func (cli *CLI) run(ctx context.Context) error {
 	opts.CacheDisk = 0
 	// The client admin is root where it is.
 	opts.NoRootSquash = true
+	opts.Limiter = tenantLimits{}
 	opts.Frontend = server.NFS{
 		Listen: func() (net.Listener, error) {
 			return tls.Listen("tcp", cli.Listen, &tls.Config{
@@ -194,7 +195,7 @@ func (cli *CLI) run(ctx context.Context) error {
 	return server.Serve(ctx, opts, func(ctx context.Context, env *server.Env) (*server.Stores, error) {
 		disk, objects := memstore.NewDisk(), objstore.NewMemory()
 		meta := memstore.Open(disk)
-		if err := vfs.Mkfs(ctx, meta, vfs.MkfsOptions{Mode: 0o755}); err != nil {
+		if err := vfs.Mkfs(ctx, meta, vfs.MkfsOptions{Mode: 0o755, Quota: true}); err != nil {
 			return nil, err
 		}
 		fs, err := vfs.Open(ctx, meta, objects, vfs.Options{FSID: opts.FSID, DisableRootSquash: true, FlushInterval: -1, GCInterval: -1})
@@ -215,4 +216,15 @@ func (cli *CLI) run(ctx context.Context) error {
 		}
 		return &server.Stores{Meta: memstore.Open(disk), Objects: objects}, nil
 	})
+}
+
+// tenantLimits are the quotas of the tenants, which this server has from
+// nowhere but here: the user of the tenant b may have 8 MiB.
+type tenantLimits struct{}
+
+func (tenantLimits) Limits(_ context.Context, s vfs.Subject) (vfs.Limits, error) {
+	if s == (vfs.Subject{Kind: vfs.SubjectUser, ID: 2002}) {
+		return vfs.Limits{Bytes: 8 << 20}, nil
+	}
+	return vfs.Limits{}, nil
 }

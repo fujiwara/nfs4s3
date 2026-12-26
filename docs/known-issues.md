@@ -15,7 +15,7 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 - **With `--async all`, an `fsync` can still take a second or two** under random writes to a large file; before [ADR 0026](ADR/0026-read-path-and-flush-cost.md) it was ten. Where the rest comes from is not known.
 - **The read-ahead of many sequential readers does not fit the memory cache**: 32 MiB per stream, so more than 8 streams with the default of 256 MiB push each other's blocks out.
 - **Fragmented files are not rewritten.** A file of many small extents stays so until its segments become sparse enough to be repacked, and repacking keeps the extents as they are. The GC reports the largest number of extents of a file.
-- **`--capacity` and what `df` shows limit nothing.** A write is not refused because the reported space is used up; a store that is full fails the upload, which the client sees as an I/O error or waits out. The use that is reported is from the last run of the garbage collection (`--gc-interval`, 10 minutes), nothing before the first run after a start, and counts data that waits to be collected.
+- **`--capacity` limits nothing, and without [quotas](#quotas) nothing does.** A write is not refused because the reported space is used up; a store that is full fails the upload, which the client sees as an I/O error or waits out. In a file system that does not count, the use that `df` shows is from the last run of the garbage collection (`--gc-interval`, 10 minutes), nothing before the first run after a start, and counts data that waits to be collected.
 - **`ALLOCATE` reserves nothing.** `fallocate` makes a file longer and returns; a later write can still fail, though not for lack of space. A program that preallocates to be sure of the space is not sure of it. The range takes space only when it is written, which xfstests generic/568 reports as a failure; it is the one expected failure with NFSv4.2.
 - **A range written with zeros is data.** `SEEK` and the space a file uses go by what was written, not by what it contains, and there is no operation that turns zeros into a hole other than `DEALLOCATE` (`WRITE_SAME` and zero-range are not supported).
 - **The space a file uses can be too high until its buffered writes are stored**: an overwrite that is still buffered is counted in addition to what it will replace.
@@ -125,6 +125,26 @@ Things that are not fixed yet, and limits of the [design](design.md). Remove an 
 - **A metadata store other than the one on SQLite has snapshots only if it can show itself as it is at one moment.** The example on Pebble cannot.
 - **A snapshot is restored by a version that knows its format.** The metadata of a snapshot is the keys as they were, with the number of their format, and a version with another format refuses it: nothing converts one. A snapshot that is kept for long is restored with the version that made it.
 - **Not tried on a real S3**, and not with the replication of S3: the copy of the tests is made by copying objects.
+
+## Quotas
+
+- **A quota is of what the files hold, not of what the bucket holds** ([ADR 0061](ADR/0061-quotas.md)). Data that was overwritten or removed stays in the bucket until the garbage collection deletes it, an hour and more with the defaults, and what a snapshot needs stays as long as the snapshot. A file system that is held to 100 GiB can have more than that in S3.
+- **The subjects are the file system, users and groups.** There is no quota of a directory. A tenant is limited when it is one user to the server, as the clients of an export with credentials are.
+- **No soft limits and no time of grace**, no limit on operations in a time or on connections, and none on extended attributes, of which a file has up to 1024 of 64 KiB in the metadata.
+- **A client does not see its quota with `quota`**: the server does not speak the protocol that the command asks with (rquota), and NFSv4 has no attribute that clients show. `df` shows the limits to the clients of an export with credentials and on a FUSE mount, and otherwise those of the file system.
+- **A write above the quota fails late for the program.** A client keeps writes in its cache and sends them later: the program is told at `fsync` or `close`, as on every file system over a network, and what it wrote into the cache before is lost. With `dd conv=fsync` the error was that of `fsync`, over NFS and on a FUSE mount.
+- **Root is held to the limits too**, of the file system and of the user 0 if that has one.
+- **A limit can be passed in three ways.** One that is lowered below what is used leaves what is there. A write is charged by the inode as it was read when the write came, without the lock of the file: a truncation or a hole that is made in the same moment is not seen by it. And writes that are buffered for a file when its owner is changed are stored for the new owner without a check.
+- **Bytes that clones share count for each file**, as in `du`.
+- **A file with holes costs a scan of extents for each write below its end**, when its owners have a limit of bytes. Files without holes, and file systems without limits, do not pay it. Not measured.
+- **Writers of one owner share a lock when they ask for more.** A file that is written reserves up to a megabyte ahead; beyond that each asks under one lock, which reads the counts of the subjects that have limits. Measured with one writer only, locally, and not with the jobs of the benchmark or on EC2.
+- **A limiter of a command of its own is asked under that lock**, for each subject of a change that makes something larger. It has to answer from memory.
+- **Limits that are set at the admin endpoint do nothing when the command has a limiter of its own.** They are stored, and listed.
+- **The limits are in the memory of the server**, a record for each subject that has some, and are read at a start. Every owner has two counters in the metadata. Many thousands of subjects were not tried.
+- **Making a file system count needs the server stopped** (`quota init`), and reads every inode. So does putting counts right that `fsck` reports; nothing is known that makes them wrong.
+- **A snapshot that is restored brings back the limits of its moment.** One from before the file system counted leaves a file system that does not count, and that nothing limits, until `quota init` is run again.
+- **A metadata store has to add to counters** whether or not a file system counts: a store of one's own that was written before has to get that.
+- **Only the client of Linux has run into a quota** (Ubuntu 24.04, NFSv4.1, and a FUSE mount in a container).
 
 ## Object store
 

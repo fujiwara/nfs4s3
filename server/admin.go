@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
+	"strconv"
 	"sync"
 	"time"
 
@@ -20,6 +21,32 @@ type snapshotter interface {
 	CreateSnapshot(ctx context.Context, name string) (vfs.Snapshot, error)
 	Snapshots(ctx context.Context) ([]vfs.Snapshot, error)
 	DeleteSnapshot(ctx context.Context, id segment.ID) error
+}
+
+// quotaKeeper has the quotas of a file system.
+type quotaKeeper interface {
+	Quotas(ctx context.Context) ([]vfs.Quota, error)
+	QuotaOf(ctx context.Context, s vfs.Subject) (vfs.Quota, error)
+	SetLimits(ctx context.Context, s vfs.Subject, l vfs.Limits) error
+}
+
+// QuotaInfo is what a subject uses and may use, as the admin endpoint
+// describes it. A limit of zero is none.
+type QuotaInfo struct {
+	// Subject is "fs", "user:UID" or "group:GID".
+	Subject        string `json:"subject"`
+	Bytes          int64  `json:"bytes"`
+	Inodes         int64  `json:"inodes"`
+	LimitBytes     uint64 `json:"limit_bytes"`
+	LimitInodes    uint64 `json:"limit_inodes"`
+	LimitSnapshots uint32 `json:"limit_snapshots,omitempty"`
+}
+
+func quotaInfo(q vfs.Quota) QuotaInfo {
+	return QuotaInfo{
+		Subject: q.Subject.Name(), Bytes: q.Usage.Bytes, Inodes: q.Usage.Inodes,
+		LimitBytes: q.Limits.Bytes, LimitInodes: q.Limits.Inodes, LimitSnapshots: q.Limits.Snapshots,
+	}
 }
 
 // SnapshotInfo is a snapshot as the admin endpoint describes it.
@@ -47,6 +74,9 @@ type admin struct {
 	// profiling adds the profiles of the Go runtime below /debug/pprof/.
 	profiling bool
 
+	// quotaMu is held while the limits of a subject are changed.
+	quotaMu sync.Mutex
+
 	mu sync.Mutex
 	// pending returns when the metadata commit in progress began, or
 	// zero. Nil until the server has the file system.
@@ -55,6 +85,8 @@ type admin struct {
 	gc func(ctx context.Context) (vfs.GCStats, error)
 	// snapshots makes and deletes snapshots.
 	snapshots snapshotter
+	// quotas has what is used and the limits.
+	quotas quotaKeeper
 	// waiting says what a server that waits for its stores, as a standby
 	// does, has, and promote tells it to take them. Nil in a server that
 	// did not wait.
@@ -70,10 +102,21 @@ func (a *admin) setWaiting(status func() string, promote func()) {
 }
 
 // setServing tells that the server has the file system.
-func (a *admin) setServing(pending func() time.Time, gc func(ctx context.Context) (vfs.GCStats, error), snapshots snapshotter) {
+func (a *admin) setServing(pending func() time.Time, gc func(ctx context.Context) (vfs.GCStats, error), snapshots snapshotter, quotas quotaKeeper) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.pending, a.gc, a.snapshots = pending, gc, snapshots
+	a.pending, a.gc, a.snapshots, a.quotas = pending, gc, snapshots, quotas
+}
+
+// quotaKeeper returns what has the quotas, or answers that there is no
+// file system.
+func (a *admin) quotaKeeper(w http.ResponseWriter) quotaKeeper {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.quotas == nil {
+		http.Error(w, "a standby has no file system", http.StatusConflict)
+	}
+	return a.quotas
 }
 
 // snapshotter returns what makes snapshots, or answers that there is no
@@ -101,6 +144,9 @@ func (a *admin) handler() http.Handler {
 	mux.HandleFunc("GET /snapshots", a.listSnapshots)
 	mux.HandleFunc("POST /snapshots", a.createSnapshot)
 	mux.HandleFunc("DELETE /snapshots/{id}", a.deleteSnapshot)
+	mux.HandleFunc("GET /quotas", a.listQuotas)
+	mux.HandleFunc("PUT /quotas/{subject}", a.setQuota)
+	mux.HandleFunc("DELETE /quotas/{subject}", a.deleteQuota)
 	if a.profiling {
 		mux.HandleFunc("/debug/pprof/", pprof.Index)
 		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
@@ -170,8 +216,107 @@ func snapshotError(w http.ResponseWriter, err error) {
 	case errors.Is(err, vfs.ErrReadOnly):
 		// The view of a snapshot.
 		code = http.StatusConflict
+	case errors.Is(err, vfs.ErrQuota):
+		// As many snapshots as the file system may have.
+		code = http.StatusConflict
 	}
 	http.Error(w, err.Error(), code)
+}
+
+// quotaError answers with what went wrong with a quota.
+func quotaError(w http.ResponseWriter, err error) {
+	code := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, vfs.ErrInvalid):
+		code = http.StatusBadRequest
+	case errors.Is(err, vfs.ErrNoQuota), errors.Is(err, vfs.ErrReadOnly):
+		// A file system that does not count, or the view of a
+		// snapshot.
+		code = http.StatusConflict
+	}
+	http.Error(w, err.Error(), code)
+}
+
+// listQuotas answers with every subject that uses something or has limits
+// that were set.
+func (a *admin) listQuotas(w http.ResponseWriter, r *http.Request) {
+	k := a.quotaKeeper(w)
+	if k == nil {
+		return
+	}
+	quotas, err := k.Quotas(r.Context())
+	if err != nil {
+		quotaError(w, err)
+		return
+	}
+	infos := make([]QuotaInfo, 0, len(quotas))
+	for _, q := range quotas {
+		infos = append(infos, quotaInfo(q))
+	}
+	writeJSON(w, infos)
+}
+
+// setQuota sets the limits of a subject that the parameters bytes, inodes
+// and snapshots name, and leaves its others. Zero takes a limit away. It
+// answers with the subject as it is then.
+func (a *admin) setQuota(w http.ResponseWriter, r *http.Request) {
+	a.changeQuota(w, r, func(l *vfs.Limits) error {
+		query := r.URL.Query()
+		for name, into := range map[string]func(uint64){
+			"bytes":     func(n uint64) { l.Bytes = n },
+			"inodes":    func(n uint64) { l.Inodes = n },
+			"snapshots": func(n uint64) { l.Snapshots = uint32(n) },
+		} {
+			if !query.Has(name) {
+				continue
+			}
+			bits := 64
+			if name == "snapshots" {
+				bits = 32
+			}
+			n, err := strconv.ParseUint(query.Get(name), 10, bits)
+			if err != nil {
+				return fmt.Errorf("%w: %s is not a number", vfs.ErrInvalid, name)
+			}
+			into(n)
+		}
+		return nil
+	})
+}
+
+// deleteQuota takes the limits of a subject away.
+func (a *admin) deleteQuota(w http.ResponseWriter, r *http.Request) {
+	a.changeQuota(w, r, func(l *vfs.Limits) error {
+		*l = vfs.Limits{}
+		return nil
+	})
+}
+
+func (a *admin) changeQuota(w http.ResponseWriter, r *http.Request, change func(*vfs.Limits) error) {
+	k := a.quotaKeeper(w)
+	if k == nil {
+		return
+	}
+	subject, err := vfs.ParseSubject(r.PathValue("subject"))
+	if err != nil {
+		quotaError(w, err)
+		return
+	}
+	// One change of the limits at a time: each starts from what is set.
+	a.quotaMu.Lock()
+	defer a.quotaMu.Unlock()
+	q, err := k.QuotaOf(r.Context(), subject)
+	if err == nil {
+		err = change(&q.Limits)
+	}
+	if err == nil {
+		err = k.SetLimits(r.Context(), subject, q.Limits)
+	}
+	if err != nil {
+		quotaError(w, err)
+		return
+	}
+	writeJSON(w, quotaInfo(q))
 }
 
 func writeJSON(w http.ResponseWriter, v any) {

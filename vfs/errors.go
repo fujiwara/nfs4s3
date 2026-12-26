@@ -17,6 +17,7 @@ var (
 	ErrTooManyLink = errors.New("vfs: too many links")                 // EMLINK
 	ErrFileTooBig  = errors.New("vfs: file too large")                 // EFBIG
 	ErrNoSpace     = errors.New("vfs: no space left")                  // ENOSPC
+	ErrQuota       = errors.New("vfs: quota exceeded")                 // EDQUOT
 	ErrNoXattr     = errors.New("vfs: no such extended attribute")     // ENODATA
 	ErrXattrTooBig = errors.New("vfs: extended attribute too large")   // E2BIG
 	ErrCrossDevice = errors.New("vfs: not in the same directory tree") // EXDEV

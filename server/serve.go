@@ -288,6 +288,7 @@ func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (
 		GCInterval:        gcInterval,
 		SegmentTargetSize: int64(opts.SegmentSize),
 		Capacity:          uint64(opts.Capacity),
+		Limiter:           opts.Limiter,
 		InlineThreshold:   int(opts.InlineThreshold),
 		InlineLimit:       inlineLimit,
 		GC:                gcOpts,
@@ -334,7 +335,7 @@ func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (
 				return stores.MetaStats().PendingSince
 			},
 			func(ctx context.Context) (vfs.GCStats, error) { return fs.GC(ctx, gcOpts) },
-			fs,
+			fs, fs,
 		)
 	}
 	// Where the file system is, for the log.

@@ -45,6 +45,7 @@ func Run(t *testing.T, newBackend func(t *testing.T) Backend) {
 		{"GetPutDelete", testGetPutDelete},
 		{"BatchIsAtomicAcrossKeys", testBatchAcrossKeys},
 		{"LastMutationWins", testLastMutationWins},
+		{"Counters", testCounters},
 		{"EmptyBatch", testEmptyBatch},
 		{"EmptyAndLargeValues", testValues},
 		{"MultiGet", testMultiGet},
@@ -177,6 +178,80 @@ func testLastMutationWins(t *testing.T, b Backend) {
 	wantValue(t, s, "a", "2")
 	wantMissing(t, s, "b")
 	wantValue(t, s, "c", "new")
+}
+
+// wantCounter checks the counter that a key holds.
+func wantCounter(t *testing.T, s metastore.Store, key string, want int64) {
+	t.Helper()
+	got := get(t, s, key)
+	if n, err := metastore.DecodeCounter(got); err != nil || got == nil || n != want {
+		t.Errorf("counter %q = %d (%x, %v), want %d", key, n, got, err, want)
+	}
+}
+
+func testCounters(t *testing.T, b Backend) {
+	ctx := t.Context()
+	s := open(t, b)
+	// A key that is not there holds zero; what is added in one batch
+	// and in several is summed, with the other mutations in their order.
+	commit(t, s, func(b *metastore.Batch) {
+		b.Add([]byte("n"), 5)
+		b.Add([]byte("n"), -2)
+		b.Add([]byte("zero"), 0)
+		b.Put([]byte("set"), metastore.EncodeCounter(100))
+		b.Add([]byte("set"), 1)
+		b.Add([]byte("gone"), 7)
+		b.Delete([]byte("gone"))
+		b.Put([]byte("other"), []byte("x"))
+	})
+	wantCounter(t, s, "n", 3)
+	wantCounter(t, s, "zero", 0)
+	wantCounter(t, s, "set", 101)
+	wantMissing(t, s, "gone")
+	commit(t, s, func(b *metastore.Batch) {
+		b.Add([]byte("n"), -10)
+		b.Delete([]byte("set"))
+		b.Add([]byte("set"), 4)
+	})
+	wantCounter(t, s, "n", -7)
+	wantCounter(t, s, "set", 4)
+
+	// Adding to what is not a counter fails, and the batch with it.
+	var bad metastore.Batch
+	bad.Put([]byte("with"), []byte("y"))
+	bad.Add([]byte("n"), 1)
+	bad.Add([]byte("other"), 1)
+	if err := s.Commit(ctx, &bad); !errors.Is(err, metastore.ErrNotCounter) {
+		t.Errorf("adding to a value that is not a counter: %v, want ErrNotCounter", err)
+	}
+	wantMissing(t, s, "with")
+	wantCounter(t, s, "n", -7)
+	wantValue(t, s, "other", "x")
+
+	// From many batches at a time, each of which knows only its own part.
+	const writers, each = 8, 25
+	var wg sync.WaitGroup
+	for i := range writers {
+		wg.Go(func() {
+			for range each {
+				var b metastore.Batch
+				b.Add([]byte("shared"), int64(i+1))
+				b.Add([]byte("count"), 1)
+				if err := s.Commit(ctx, &b); err != nil {
+					t.Errorf("Commit: %v", err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+	wantCounter(t, s, "shared", each*writers*(writers+1)/2)
+	wantCounter(t, s, "count", writers*each)
+
+	// And there after the store was opened again.
+	next := open(t, b)
+	wantCounter(t, next, "shared", each*writers*(writers+1)/2)
+	wantCounter(t, next, "n", -7)
 }
 
 func testEmptyBatch(t *testing.T, b Backend) {

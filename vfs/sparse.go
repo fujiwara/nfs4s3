@@ -99,7 +99,7 @@ func (fs *FS) Deallocate(ctx context.Context, cred Cred, ino, offset, length uin
 	n.Size = size
 	fs.touchModified(n)
 	n.Mode = dropSetID(cred, n)
-	putInode(&b, n)
+	fs.putInode(&b, n)
 	return fs.commitLazy(ctx, &b)
 }
 
@@ -160,7 +160,7 @@ func (fs *FS) Allocate(ctx context.Context, cred Cred, ino, offset, length uint6
 		fs.touch(n)
 	}
 	var b metastore.Batch
-	putInode(&b, n)
+	fs.putInode(&b, n)
 	return fs.commitLazy(ctx, &b)
 }
 

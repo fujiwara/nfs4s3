@@ -386,10 +386,26 @@ func (fs *FS) CreateSnapshot(ctx context.Context, name string) (snap Snapshot, e
 	fs.snapMu.Lock()
 	defer fs.snapMu.Unlock()
 	defer func() {
-		if err != nil {
+		if err != nil && !errors.Is(err, ErrQuota) {
 			err = storeError(err)
 		}
 	}()
+	if fs.quota.enabled {
+		// As many snapshots as the file system may have.
+		limits, err := fs.quota.limiter.Limits(ctx, Subject{Kind: SubjectFS})
+		if err != nil {
+			return snap, err
+		}
+		if limits.Snapshots != 0 {
+			snaps, err := fs.Snapshots(ctx)
+			if err != nil {
+				return snap, err
+			}
+			if len(snaps) >= int(limits.Snapshots) {
+				return snap, fmt.Errorf("%w: the file system has %d snapshots, and may have %d", ErrQuota, len(snaps), limits.Snapshots)
+			}
+		}
+	}
 
 	// What the server has buffered belongs to the snapshot.
 	if err := fs.Sync(ctx); err != nil {

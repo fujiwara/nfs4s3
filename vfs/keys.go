@@ -22,6 +22,7 @@ import (
 //	X <ino> <name>               extended attribute
 //	P <snapshot ID>              snapshot
 //	H <snapshot ID> <segment ID> segment that a snapshot needs
+//	Q <what> <subject>           quota: what a subject uses, or its limits
 const (
 	kindInode    = 'I'
 	kindDirent   = 'D'
@@ -34,6 +35,7 @@ const (
 	kindXattr    = 'X'
 	kindSnapshot = 'P'
 	kindHold     = 'H'
+	kindQuota    = 'Q'
 )
 
 var (

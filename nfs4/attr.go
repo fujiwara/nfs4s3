@@ -220,6 +220,13 @@ func needsStatFS(request bitmap) bool {
 	return slices.ContainsFunc([]int{attrFilesAvail, attrFilesFree, attrFilesTotal, attrSpaceAvail, attrSpaceFree, attrSpaceTotal}, request.has)
 }
 
+// statFS returns what the file system has in all and free, for a request
+// that asks. A client whose export says who it is sees what the quotas of
+// that user and group leave.
+func (c *compound) statFS() (vfs.StatFS, error) {
+	return c.fs.StatFSFor(c.ctx, c.export.cred)
+}
+
 // newAttrs is the attributes a client sets with SETATTR, CREATE or OPEN.
 type newAttrs struct {
 	vfs.SetAttr

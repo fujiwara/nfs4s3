@@ -70,6 +70,11 @@ type Options struct {
 	// system in the bucket and is recorded in every segment.
 	FSID string
 
+	// Limiter says what the subjects of the quotas may use. Default:
+	// the limits that were set with SetLimits. It is asked only in a
+	// file system that counts.
+	Limiter Limiter
+
 	// Capacity is the space the file system reports in all. Default
 	// 1 PiB.
 	Capacity uint64
@@ -211,6 +216,9 @@ type MkfsOptions struct {
 	UID  uint32
 	GID  uint32
 	Mode uint32 // default 0755
+	// Quota makes the file system count what is used, so that it can be
+	// limited (quota.go). InitQuota does the same later.
+	Quota bool
 }
 
 // Mkfs creates an empty file system in the metadata store. It fails with
@@ -252,6 +260,12 @@ func Mkfs(ctx context.Context, meta metastore.Store, opts MkfsOptions) error {
 	_, _ = rand.Read(identity)
 	b.Put(keyIdentity, identity)
 	b.Put(inodeKey(RootIno), root.encode())
+	if opts.Quota {
+		b.Put(keyQuota, []byte{1})
+		for _, s := range subjectsOf(root.UID, root.GID) {
+			b.Add(quotaKey(quotaInodes, s), 1)
+		}
+	}
 	return meta.Commit(ctx, &b)
 }
 
@@ -329,6 +343,9 @@ type FS struct {
 
 	// flights tells the GC which segments it must leave alone.
 	flights *flights
+	// quota is what the file system counts and limits (quota.go).
+	quota quota
+
 	// view says that the file system is a view of the snapshot viewID:
 	// it changes nothing.
 	view   bool
@@ -445,6 +462,9 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 			return nil, fmt.Errorf("%w: snapshot of the view", ErrCorrupt)
 		}
 		fs.view, fs.objs = true, readOnlyObjects{objs}
+	}
+	if err := fs.openQuota(ctx); err != nil {
+		return nil, err
 	}
 	fs.packer = newPacker(fs, opts.Uploaders, opts.GroupCommitWindow)
 	// A snapshot that the server before left half made keeps the garbage
@@ -625,8 +645,9 @@ func (fs *FS) getDirent(ctx context.Context, dir uint64, name string) (dirent, b
 	return d, err == nil, err
 }
 
-func putInode(b *metastore.Batch, n *inode) {
+func (fs *FS) putInode(b *metastore.Batch, n *inode) {
 	b.Put(inodeKey(n.Ino), n.encode())
+	fs.count(b, n, false)
 }
 
 // commitLazy commits a change of names or attributes: one that Options.Async
@@ -739,9 +760,63 @@ type StatFS struct {
 // no limit, so the space in all is what the options say, and what is used
 // of it is the data in the segments as the last run of the garbage
 // collection found it: nothing before the first.
+//
+// A file system that counts what is used reports that instead, and its
+// limits, where it has them, as its size.
 func (fs *FS) StatFS(ctx context.Context) (StatFS, error) {
+	return fs.StatFSFor(ctx, nil)
+}
+
+// StatFSFor is StatFS for clients that are all one user and one group, as
+// those of an export with fixed credentials: where the file system counts,
+// the limits of that user and that group are its size too, so that the
+// clients see what they have left.
+func (fs *FS) StatFSFor(ctx context.Context, cred *Cred) (StatFS, error) {
 	const files = 1 << 32
-	return StatFS{BytesTotal: fs.opts.Capacity, BytesFree: fs.bytesFree(), FilesTotal: files, FilesFree: files}, nil
+	st := StatFS{BytesTotal: fs.opts.Capacity, BytesFree: fs.bytesFree(), FilesTotal: files, FilesFree: files}
+	if !fs.quota.enabled {
+		return st, nil
+	}
+	subjects := []Subject{{Kind: SubjectFS}}
+	if cred != nil {
+		subjects = append(subjects, Subject{SubjectUser, cred.UID}, Subject{SubjectGroup, cred.GID})
+	}
+	for i, s := range subjects {
+		limits, err := fs.quota.limiter.Limits(ctx, s)
+		if err != nil {
+			return st, storeError(err)
+		}
+		if i > 0 && limits.Bytes == 0 && limits.Inodes == 0 {
+			continue
+		}
+		used, err := usage(ctx, fs.meta, s)
+		if err != nil {
+			return st, storeError(err)
+		}
+		left := func(limit uint64, used int64) uint64 {
+			return limit - min(limit, uint64(max(used, 0)))
+		}
+		switch {
+		case limits.Bytes != 0:
+			if i == 0 || limits.Bytes < st.BytesTotal {
+				st.BytesTotal = limits.Bytes
+			}
+			st.BytesFree = min(st.BytesFree, left(limits.Bytes, used.Bytes))
+		case i == 0:
+			// Counted now, and not as the garbage collection found
+			// it some time ago.
+			st.BytesFree = left(st.BytesTotal, used.Bytes)
+		}
+		if limits.Inodes != 0 {
+			if i == 0 || limits.Inodes < st.FilesTotal {
+				st.FilesTotal = limits.Inodes
+			}
+			st.FilesFree = min(st.FilesFree, left(limits.Inodes, used.Inodes))
+		}
+	}
+	st.BytesFree = min(st.BytesFree, st.BytesTotal)
+	st.FilesFree = min(st.FilesFree, st.FilesTotal)
+	return st, nil
 }
 
 func (fs *FS) bytesFree() uint64 {

@@ -24,6 +24,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -87,6 +88,10 @@ type Store struct {
 	commits atomic.Uint64
 	// dirty says that a lazy batch waits to be made durable.
 	dirty atomic.Bool
+
+	// addMu is held while a batch that adds to counters reads them and
+	// is applied.
+	addMu sync.Mutex
 
 	pendingMu sync.Mutex
 	pending   map[uint64]time.Time
@@ -429,15 +434,73 @@ func (s *Store) commit(ctx context.Context, batch *metastore.Batch, how *pebble.
 	defer done()
 	b := db.NewBatch()
 	defer b.Close()
+	// What the batch adds to is read first, and nothing may be added to
+	// it in between: batches that add are applied one at a time. They
+	// are made durable after that, together with the others, so that
+	// only the reading and the applying is done alone.
+	adds := slices.ContainsFunc(batch.Ops(), func(op metastore.Op) bool { return op.Add })
+	if adds {
+		s.addMu.Lock()
+		defer func() {
+			if adds {
+				s.addMu.Unlock()
+			}
+		}()
+	}
+	// What the keys of the batch hold as its mutations so far leave them;
+	// nil for one that was deleted.
+	var after map[string][]byte
+	if adds {
+		after = make(map[string][]byte, batch.Len())
+	}
 	for _, op := range batch.Ops() {
+		value := op.Value
+		if op.Add {
+			old, touched := after[string(op.Key)]
+			if !touched {
+				if old, err = get(db, op.Key); err != nil {
+					return err
+				}
+			}
+			if value, err = metastore.AddCounter(old, op.Delta); err != nil {
+				return fmt.Errorf("pebblestore: add to %q: %w", op.Key, err)
+			}
+		}
+		if adds {
+			if op.Delete {
+				after[string(op.Key)] = nil
+			} else {
+				after[string(op.Key)] = value
+			}
+		}
 		if op.Delete {
 			err = b.Delete(op.Key, nil)
 		} else {
-			err = b.Set(op.Key, op.Value, nil)
+			err = b.Set(op.Key, value, nil)
 		}
 		if err != nil {
 			return fmt.Errorf("pebblestore: commit: %w", err)
 		}
+	}
+	if adds && how.Sync {
+		// Applied in its turn, then written to the disk like a lazy
+		// batch that is synced: readers see it meanwhile, as they see
+		// any batch whose commit still waits.
+		start, end := s.begin()
+		defer end()
+		if err := db.Apply(b, pebble.NoSync); err != nil {
+			return fmt.Errorf("pebblestore: commit: %w", err)
+		}
+		s.addMu.Unlock()
+		adds = false
+		if err := db.LogData(nil, pebble.Sync); err != nil {
+			return fmt.Errorf("pebblestore: commit: %w", err)
+		}
+		s.commits.Add(1)
+		if s.opts.OnCommit != nil {
+			s.opts.OnCommit(1, time.Since(start))
+		}
+		return nil
 	}
 	if !how.Sync {
 		// Before the batch can be seen, so that a Sync that follows

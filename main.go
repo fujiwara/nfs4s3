@@ -42,6 +42,7 @@ type CLI struct {
 	Serve    ServeCmd    `cmd:"" help:"Serve the file system over NFSv4.1 and NFSv4.2."`
 	GC       GCCmd       `cmd:"" name:"gc" help:"Run the garbage collection once, without serving. Takes the file system over: a server that serves it stops."`
 	Fsck     FsckCmd     `cmd:"" help:"Check the consistency of the file system. Reads a copy of the metadata as it is in S3, so a running server is not disturbed."`
+	Quota    QuotaCmd    `cmd:"" help:"Count what the file system, the users and the groups use, and limit it."`
 	Snapshot SnapshotCmd `cmd:"" help:"Make, list, delete and restore snapshots of the file system, and prune a copy of the bucket."`
 	Version  VersionCmd  `cmd:"" help:"Show the version."`
 }
@@ -51,6 +52,7 @@ type InitCmd struct {
 	RootUID  uint32 `name:"root-uid" help:"Owner of the root directory." default:"0"`
 	RootGID  uint32 `name:"root-gid" help:"Group of the root directory." default:"0"`
 	RootMode string `help:"Mode of the root directory, in octal." default:"0755"`
+	Quota    bool   `help:"Count what the file system, the users and the groups use, so that it can be limited (quota set). A file system that was made without counts with quota init."`
 }
 
 // ServeCmd serves a file system that is in S3, with its metadata in SQLite.
@@ -123,6 +125,14 @@ func (cli *CLI) run(ctx context.Context, command string) error {
 
 	// These ask the server, and need nothing else.
 	switch command {
+	case "quota init":
+		return cli.quotaInit(ctx, logger)
+	case "quota list":
+		return cli.quotaList(ctx)
+	case "quota set <subject>":
+		return cli.quotaSet(ctx)
+	case "quota delete <subject>":
+		return cli.quotaDelete(ctx)
 	case "snapshot create":
 		return cli.snapshotCreate(ctx)
 	case "snapshot delete <id>":
@@ -357,7 +367,7 @@ func (cli *CLI) init(ctx context.Context, logger *slog.Logger) (err error) {
 	defer func() {
 		err = errors.Join(err, meta.Close(context.WithoutCancel(ctx)))
 	}()
-	if err := vfs.Mkfs(ctx, meta, vfs.MkfsOptions{UID: cli.Init.RootUID, GID: cli.Init.RootGID, Mode: uint32(mode)}); err != nil {
+	if err := vfs.Mkfs(ctx, meta, vfs.MkfsOptions{UID: cli.Init.RootUID, GID: cli.Init.RootGID, Mode: uint32(mode), Quota: cli.Init.Quota}); err != nil {
 		return err
 	}
 	logger.Info("created the file system", "bucket", cli.Bucket, "fs-id", cli.FSID)

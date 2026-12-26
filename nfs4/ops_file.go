@@ -177,7 +177,7 @@ func (c *compound) opGetattr() uint32 {
 	}
 	var statfs vfs.StatFS
 	if needsStatFS(request) {
-		if statfs, err = c.fs.StatFS(c.ctx); err != nil {
+		if statfs, err = c.statFS(); err != nil {
 			return c.status(err)
 		}
 	}
@@ -498,7 +498,7 @@ func (c *compound) opReaddir() uint32 {
 	}
 	var statfs vfs.StatFS
 	if needsStatFS(request) {
-		if statfs, err = c.fs.StatFS(c.ctx); err != nil {
+		if statfs, err = c.statFS(); err != nil {
 			return c.status(err)
 		}
 	}

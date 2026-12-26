@@ -84,6 +84,8 @@ What the layers need from a metadata store:
 - reads that are fast: the file system reads key by key and has no cache of metadata of its own;
 - for [snapshots](#snapshots) only: that it can be read as it is at one moment while it goes on.
 
+The counters are part of the contract whether or not a file system counts.
+
 And from an object store: a write that only succeeds when the object does not exist, reads of a range, a listing by prefix in key order with the time of the last change, a copy inside the store, and an object that can be read once its write has returned. Each interface has a conformance suite.
 
 What belongs to the store on SQLite and not to the layers: the [standby](#standby), the [look for a server that has not stopped](#a-server-that-has-not-stopped-is-left-alone), the copy of the metadata that the consistency check of the command reads, the chain of generations, and the counts of commits for the metrics and the health check. A command on another store has them only if it brings them.
@@ -152,6 +154,7 @@ The metadata store is an ordered key-value store with a small contract ([ADR 000
 
 - reads of one key and scans in the byte order of the keys;
 - a commit of a batch of changes to any keys, which is atomic and returns when the batch is in S3;
+- among the changes of a batch, adding a number to a counter: the sum is right whoever else adds at the same time, and nobody reads the counter to change it ([ADR 0061](ADR/0061-quotas.md));
 - an error that says the store was taken over, after which it stays unusable and the process ends.
 
 Nothing above the store depends on more than this: no transactions with conflict detection, no SQL beyond one table of keys and values.
@@ -175,13 +178,14 @@ Keys are binary: one byte for the kind, then big-endian integers, so that the by
 | `E` | inode, offset in the file | An extent: where the data is in a segment, or the data itself (inline) |
 | `S` | segment ID | Size and creation time of the segment |
 | `S` | segment ID, an ID per commit | Bytes of the segment that one commit freed, or that a clone gave one more reference |
-| `C` | name | Format version, inode counter, identity of the file system, the mark of a restore that has not finished |
+| `C` | name | Format version, inode counter, identity of the file system, the mark of a restore that has not finished, the mark of a file system that counts what is used |
 | `O` | inode | Mark of a file that was removed while open |
 | `L` | hash of the client's owner ID | Record of a client that may reclaim after a restart |
 | `X` | inode, name | Value of an extended attribute. The name of a system attribute follows a byte of zero |
 | `R` | ID of a request | Result of an operation that is not idempotent |
 | `P` | snapshot ID | Record of a snapshot: its name, its time, and whether it is being made, complete or being deleted |
 | `H` | snapshot ID, segment ID | A hold: the snapshot needs the segment |
+| `Q` | what, kind of subject, ID | A [quota](#quotas): the bytes or the inodes that the file system, a user or a group uses, as a counter, or the limits that were set for it |
 
 ### Inodes and directories
 
@@ -378,7 +382,7 @@ The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](
 - `owner` and `owner_group` are numeric strings in both directions.
 - Settable: size, mode, owner, group, access time and modification time. The bits of the file type in a mode, which the client of macOS sends, are dropped ([ADR 0034](ADR/0034-permissions-found-by-xfstests.md)).
 - Operations that change a directory return its change attribute before and after, atomically, so that a client keeps its cache of the directory across its own changes.
-- The space the file system reports in all is an option (`--capacity`, 1 PiB): S3 has no limit, and a compatible store does not tell its own. What is reported as used is the data in the segments as the last run of the garbage collection found it. Neither limits what is written. `ALLOCATE` that would make a file grow by more than is reported as free fails with `NFS4ERR_NOSPC`. The number of files is a fixed value.
+- The space the file system reports in all is an option (`--capacity`, 1 PiB): S3 has no limit, and a compatible store does not tell its own. What is reported as used is the data in the segments as the last run of the garbage collection found it. Neither limits what is written. `ALLOCATE` that would make a file grow by more than is reported as free fails with `NFS4ERR_NOSPC`. The number of files is a fixed value. A file system with [quotas](#quotas) reports what it counts, and its limits.
 - The space a file uses is the bytes its extents hold, so holes take none. The inode keeps the number, and every change of the extents changes it in the same commit. Writes that are still buffered are added, which can count bytes twice until they are stored; never more than the size.
 
 ### Extended attributes
@@ -585,6 +589,20 @@ A backup is a copy of the objects under `<fs-id>/seg/` and `<fs-id>/snap/` in an
 - Nothing is deleted in the copy until it is pruned. Pruning keeps the newest complete snapshots, as many as it is told, and those that may still become complete; it deletes the other snapshots, and the segments that no snapshot that is kept names and that are older than the newest complete snapshot by a margin (24 h). A segment is uploaded before a file refers to it: one that is younger may be named by a snapshot that has not arrived.
 - Pruning refuses where the metadata of a file system is: there the files need segments that no snapshot names.
 
+## Quotas
+
+A file system can count what is used, and hold the file system, a user or a group to a limit ([ADR 0061](ADR/0061-quotas.md)).
+
+- **What is counted.** For the file system as a whole, for each user and for each group, by the owner and the group of the inodes: the bytes that the extents of regular files hold, which is their sizes less their holes, and the number of inodes. A named attribute and its directory are inodes of the owner of the file. Not counted: extended attributes, and what the bucket holds beyond the files, which is data that waits for the garbage collection and data that only a snapshot needs. Bytes that clones share are counted for each file.
+- **Where the counts are.** In the metadata, as counters. The commit that stores or deletes an inode adds what that changes, for the three subjects of the inode, so a count is right whenever the metadata is: after a crash, after a takeover, with `--async`, and in a snapshot.
+- **A file system counts once it is told to**, at its creation or later, by a count of all inodes while no server has it. One that does not count has no counters, and nothing is limited in it.
+- **The limits** are bytes, inodes, and for the file system a number of snapshots. They come from what the server was given to ask. The command `nfs4s3` keeps them in the metadata, where the admin endpoint sets them, and its server has them in memory; a restore brings back those of the snapshot. A command of its own can decide them itself.
+- **What is refused.** A new inode, a write, a copy, a clone and a change of owner that would take a subject above a limit, and a snapshot beyond the number. For a user or a group the error is that of a quota, for the file system that of a file system that is full. Nobody is exempt. What a subject has above a limit that was lowered stays, and it can only shrink.
+- **A write is refused when the server takes it**, not when it is stored, and is charged to the owners of the file. What it will add is bounded by what it newly buffers and by what the file can still take below its end; for a file with holes the extents of the range are read. An overwrite adds nothing.
+- **Changes that run together do not share what is left.** A change reserves in memory what it is about to add, and gives it back when it is committed or given up; buffered writes reserve until they are stored. A check counts what is reserved. A file that is written reserves somewhat ahead, so that its writes do not each read the counts, and what it has not used is taken back when another change needs it: a limit can be used up to the byte.
+- **What clients see.** The size and the free space of the file system are the limit of the file system and what is counted. Clients that are known to be one user see the limits of that user and its group where they are smaller: on a FUSE mount whoever asks, over NFS the clients of a [connection that was given credentials](#what-a-connection-gets). A client that keeps writes in its cache is told at `fsync` or `close` that they were refused.
+- **The consistency check** counts the inodes and compares.
+
 ## Start, stop and failures
 
 ### Start
@@ -665,7 +683,7 @@ The inline threshold decides the size of the metadata database, and with it the 
 
 | Command | |
 | --- | --- |
-| `init` | Creates an empty file system: its identity and its root directory |
+| `init` | Creates an empty file system: its identity and its root directory. `--quota` makes it count what is used |
 | `serve` | Serves the file system over NFS, or mounts it through FUSE. Takes it over from a server that serves it |
 | `fsck` | Checks the consistency of the file system and changes nothing. It reads a copy of the metadata as S3 has it, without becoming the writer, so a running server is not disturbed. `--verify-data` also downloads every segment and verifies its checksums ([ADR 0010](ADR/0010-fsck.md)) |
 | `gc` | Runs the garbage collection until nothing is left to do, without serving and without the grace time. It needs the file system for itself: it fails while a server runs, and with `--takeover` that server stops |
@@ -674,8 +692,10 @@ The inline threshold decides the size of the metadata database, and with it the 
 | `serve --snapshot` | Serves a [snapshot](#serving-a-snapshot) read-only, beside the server of the file system. Its metadata is loaded once into a file of the local directory, in a directory of its own |
 | `snapshot restore` | Makes the file system what a snapshot has. It needs the file system for itself; where there is one already, it must be told to replace it |
 | `snapshot prune` | In a copy of the bucket, deletes the snapshots beyond those to keep and the segments that they alone needed |
+| `quota init` | Counts what the file system, the users and the groups use, after which the file system goes on counting and can be limited. It needs the file system for itself. On one that counts it counts again |
+| `quota set`, `quota delete`, `quota list` | Ask the server that serves the file system, at its admin endpoint, to set or take away the [limits](#quotas) of the file system, a user or a group, or for what they use |
 
-`fsck` also checks that every snapshot has its objects and holds the segments that its manifest names, and that those exist.
+`fsck` also checks that every snapshot has its objects and holds the segments that its manifest names, and that those exist, and that the counts of the quotas are what the inodes add up to.
 
 `fsck` reports as problems the states that cannot arise. What a crash may leave behind (files removed while open, bytes of a segment that nothing accounts for, objects that the metadata does not know) is counted and left to the garbage collection. There is no repair.
 

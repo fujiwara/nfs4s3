@@ -25,6 +25,7 @@ package metastore
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 )
 
@@ -122,15 +123,20 @@ type Lazy interface {
 	Sync(ctx context.Context) error
 }
 
-// Op is a single mutation in a Batch.
+// Op is a single mutation in a Batch: it sets the value of the key, deletes
+// the key, or, with Add, adds Delta to the counter that the key holds.
 type Op struct {
 	Key    []byte
 	Value  []byte
 	Delete bool
+	Add    bool
+	Delta  int64
 }
 
-// Batch is a set of mutations applied atomically by Store.Commit. When a
-// key is mutated more than once, the last mutation wins.
+// Batch is a set of mutations applied atomically by Store.Commit. They are
+// applied in the order they were added: when a key is set or deleted more
+// than once, the last mutation wins, and what is added to a key is added to
+// what the mutations before left there.
 type Batch struct {
 	ops []Op
 }
@@ -146,6 +152,50 @@ func (b *Batch) Put(key, value []byte) {
 // Delete removes a key.
 func (b *Batch) Delete(key []byte) {
 	b.ops = append(b.ops, Op{Key: key, Delete: true})
+}
+
+// Add adds delta to the counter that a key holds, and makes the key one
+// that holds zero before if it is not there. A counter is a value that
+// EncodeCounter made; adding to another value fails the commit with
+// ErrNotCounter, and nothing of the batch is applied.
+//
+// What two batches add to a key is the sum, whichever is applied first:
+// whoever counts need not know the count, nor the order of the commits.
+func (b *Batch) Add(key []byte, delta int64) {
+	b.ops = append(b.ops, Op{Key: key, Add: true, Delta: delta})
+}
+
+// ErrNotCounter is returned by Commit for a batch that adds to a key whose
+// value is not a counter.
+var ErrNotCounter = errors.New("metastore: the value is not a counter")
+
+// EncodeCounter returns the value of a counter.
+func EncodeCounter(n int64) []byte {
+	return binary.BigEndian.AppendUint64(nil, uint64(n))
+}
+
+// DecodeCounter returns the counter that a value holds. No value, as of a
+// key that is not there, is zero.
+func DecodeCounter(value []byte) (int64, error) {
+	switch len(value) {
+	case 0:
+		if value == nil {
+			return 0, nil
+		}
+	case 8:
+		return int64(binary.BigEndian.Uint64(value)), nil
+	}
+	return 0, ErrNotCounter
+}
+
+// AddCounter returns the value of a counter after delta was added to it:
+// what a store puts in the place of value for an Op that adds.
+func AddCounter(value []byte, delta int64) ([]byte, error) {
+	n, err := DecodeCounter(value)
+	if err != nil {
+		return nil, err
+	}
+	return EncodeCounter(n + delta), nil
 }
 
 // Len returns the number of mutations.

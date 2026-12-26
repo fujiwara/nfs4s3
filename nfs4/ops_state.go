@@ -88,7 +88,7 @@ func (c *compound) verify() (same bool, status uint32) {
 	}
 	var statfs vfs.StatFS
 	if needsStatFS(request) {
-		if statfs, err = c.fs.StatFS(c.ctx); err != nil {
+		if statfs, err = c.statFS(); err != nil {
 			return false, c.status(err)
 		}
 	}

@@ -121,6 +121,8 @@ func TestInodeEncoding(t *testing.T) {
 		Atime: 1, Mtime: -2, Ctime: 3_000_000_000_000_000_000, Change: 1<<64 - 1,
 		Parent: 7, Target: "target/of/the/link",
 	}
+	// What an inode that was read counts for in the quotas.
+	n.was = n.charge()
 	got, err := decodeInode(42, n.encode())
 	if err != nil || !reflect.DeepEqual(got, n) {
 		t.Errorf("decodeInode = %+v, %v, want %+v", got, err, n)

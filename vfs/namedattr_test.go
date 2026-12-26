@@ -441,7 +441,7 @@ func TestNamedAttrCheck(t *testing.T) {
 		}
 		fn(n)
 		var b metastore.Batch
-		putInode(&b, n)
+		env.fs.putInode(&b, n)
 		if err := env.meta.Commit(ctx, &b); err != nil {
 			t.Fatal(err)
 		}

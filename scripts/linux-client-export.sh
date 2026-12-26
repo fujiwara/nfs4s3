@@ -66,6 +66,25 @@ fi
 test "$(cat /mnt/admin/tenants/a/mine)" = mine
 test "$(stat -c %u:%g /mnt/admin/tenants/b/theirs)" = 2002:2002
 
+# The user of the tenant b has a quota of 8 MiB, which the server has from
+# a limiter of its own. The tenant sees it as the size of its file system,
+# and is told when it is used up; the others are not held to it.
+test "$(df --output=size -B1 /mnt/b | tail -n 1 | xargs)" = 8388608
+test "$(df --output=size -B1 /mnt/a | tail -n 1 | xargs)" != 8388608
+dd if=/dev/zero of=/mnt/b/fill bs=1M count=6 conv=fsync
+if dd if=/dev/zero of=/mnt/b/over bs=1M count=4 conv=fsync 2>/tmp/quota.err; then
+    echo "a tenant wrote more than its quota" >&2
+    exit 1
+fi
+cat /tmp/quota.err
+grep -q "Disk quota exceeded" /tmp/quota.err
+df -B1 /mnt/b
+rm /mnt/b/over
+dd if=/dev/zero of=/mnt/b/fits bs=1M count=1 conv=fsync
+rm /mnt/b/fill /mnt/b/fits
+dd if=/dev/zero of=/mnt/a/large bs=1M count=12 conv=fsync
+rm /mnt/a/large
+
 # A client with a certificate that the server has no export for: its
 # connection is closed, and the mount fails.
 if timeout 120 mount -t nfs4 -o "vers=$NFS_VERS,port=${ports[stranger]},soft,timeo=50,retrans=1,retry=0" 127.0.0.1:/ /mnt/stranger; then

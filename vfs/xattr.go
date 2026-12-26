@@ -267,7 +267,7 @@ func (fs *FS) commitXattr(ctx context.Context, b *metastore.Batch, n *inode) (Ch
 	cinfo := ChangeInfo{Before: n.Change}
 	fs.touch(n)
 	cinfo.After = n.Change
-	putInode(b, n)
+	fs.putInode(b, n)
 	if err := putOnce(ctx, b, appendChangeInfo(nil, cinfo)); err != nil {
 		return ChangeInfo{}, err
 	}

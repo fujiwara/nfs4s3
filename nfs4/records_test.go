@@ -61,7 +61,7 @@ func heldStores(t *testing.T) (*testStores, *objstore.Inject) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = meta.Close(context.Background()) })
-	if err := vfs.Mkfs(ctx, meta, vfs.MkfsOptions{Mode: 0o1777}); err != nil {
+	if err := vfs.Mkfs(ctx, meta, vfs.MkfsOptions{Mode: 0o1777, Quota: true}); err != nil {
 		t.Fatal(err)
 	}
 	return &testStores{objs: objs, meta: meta}, metaObjs

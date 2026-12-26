@@ -144,10 +144,23 @@ func (s *Local) Commit(ctx context.Context, batch *metastore.Batch) error {
 func applyBatch(ctx context.Context, tx *sql.Tx, batch *metastore.Batch) error {
 	for _, op := range batch.Ops() {
 		var err error
-		if op.Delete {
+		value := op.Value
+		if op.Add {
+			// The transaction is the only writer: what it reads is
+			// what the batches before it left.
+			var old []byte
+			if old, err = get(ctx, tx, op.Key); err == nil {
+				if value, err = metastore.AddCounter(old, op.Delta); err != nil {
+					return fmt.Errorf("sqlitestore: add to %q: %w", op.Key, err)
+				}
+			}
+		}
+		switch {
+		case err != nil:
+		case op.Delete:
 			_, err = tx.ExecContext(ctx, `DELETE FROM kv WHERE key = ?`, op.Key)
-		} else {
-			_, err = tx.ExecContext(ctx, `INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, op.Key, op.Value)
+		default:
+			_, err = tx.ExecContext(ctx, `INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, op.Key, value)
 		}
 		if err != nil {
 			return fmt.Errorf("sqlitestore: apply batch: %w", err)

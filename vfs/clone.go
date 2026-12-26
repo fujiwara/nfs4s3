@@ -133,9 +133,16 @@ func (fs *FS) Clone(ctx context.Context, cred Cred, src, srcOff, dst, dstOff, co
 	}
 	n.addUsed(fs.replaceExtents(&b, dst, old, cutExtents(old, []byteRange{{dstOff, dstEnd}}), added...))
 	n.Size = max(size, dstEnd)
+	// What the range adds to the file may be more than its owners may
+	// use.
+	release, err := fs.takeFor(ctx, n)
+	if err != nil {
+		return err
+	}
+	defer release()
 	fs.touchModified(n)
 	n.Mode = dropSetID(cred, n)
-	putInode(&b, n)
+	fs.putInode(&b, n)
 	// As for a copy: not a commit that was given up on after the flight
 	// has ended.
 	if err := fs.commitLazy(context.WithoutCancel(ctx), &b); err != nil {
