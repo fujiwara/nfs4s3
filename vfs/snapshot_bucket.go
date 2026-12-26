@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/fujiwara/nfs4s3/metastore"
 	"github.com/fujiwara/nfs4s3/objstore"
 	"github.com/fujiwara/nfs4s3/segment"
@@ -267,13 +269,13 @@ func PruneBucket(ctx context.Context, objs objstore.Store, fsid string, opts Pru
 			return stats, err
 		}
 	}
-	slices.SortFunc(dead, func(x, y segment.ID) int { return bytes.Compare(x[:], y[:]) })
+	// Several at a time: each is a request, and there can be many.
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(gcDeleters)
 	for _, id := range dead {
-		if err := objs.Delete(ctx, segment.Key(fsid, id)); err != nil {
-			return stats, err
-		}
+		g.Go(func() error { return objs.Delete(ctx, segment.Key(fsid, id)) })
 	}
-	return stats, nil
+	return stats, g.Wait()
 }
 
 // RestoreOptions are the options of RestoreSnapshot.
