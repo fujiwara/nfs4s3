@@ -273,6 +273,8 @@ func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (
 		Cache:             cache,
 		ReadAhead:         readAhead,
 		Logger:            logger,
+		// The metadata of a snapshot, until it is uploaded.
+		TempDir: opts.Dir,
 	})
 	if errors.Is(err, vfs.ErrNotFormatted) {
 		return fmt.Errorf("%w; create it with the init command", err)
@@ -308,6 +310,7 @@ func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (
 				return stores.MetaStats().PendingSince
 			},
 			func(ctx context.Context) (vfs.GCStats, error) { return fs.GC(ctx, gcOpts) },
+			fs,
 		)
 	}
 	// Where the file system is, for the log.

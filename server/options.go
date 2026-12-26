@@ -21,8 +21,10 @@ type Options struct {
 	// Bucket names what holds the file system, in the logs and as an
 	// attribute of the metrics. It may be empty.
 	Bucket string `kong:"-"`
-	// Dir is a local directory for the cache of data. It is needed with
-	// CacheDisk only.
+	// Dir is a local directory for the cache of data, and for the
+	// metadata of a snapshot while it is made. It is needed with
+	// CacheDisk only; without it snapshots use the directory for
+	// temporary files of the system.
 	Dir string `kong:"-"`
 	// Logger gets the log. Default: slog.Default().
 	Logger *slog.Logger `kong:"-"`
@@ -54,7 +56,7 @@ type Options struct {
 	RepackThreshold float64       `help:"Segments of which less than this share is still in use are rewritten. 0 disables rewriting." default:"0.5" env:"NFS4S3_REPACK_THRESHOLD"`
 	GCMergeBelow    Size          `name:"gc-merge-below" help:"Segments with less data in use than this are copied together into larger ones, so that files written one by one do not take a request to S3 each to read. 0 disables it." default:"1MiB" env:"NFS4S3_GC_MERGE_BELOW"`
 
-	AdminListen     string        `help:"Address for the HTTP endpoint with /healthz, POST /gc and POST /promote. Not served when empty. It has no authentication: keep it off public networks." env:"NFS4S3_ADMIN_LISTEN"`
+	AdminListen     string        `help:"Address for the HTTP endpoint with /healthz, POST /gc, POST /promote and the snapshots (/snapshots). Not served when empty. It has no authentication: keep it off public networks." env:"NFS4S3_ADMIN_LISTEN"`
 	AdminPprof      bool          `name:"admin-pprof" help:"Serve the profiles of the Go runtime on the admin endpoint, below /debug/pprof/: where the memory and the CPU time go." env:"NFS4S3_ADMIN_PPROF"`
 	ShutdownTimeout time.Duration `help:"How long requests in progress get to finish and to be answered when the server is stopped. Their clients would send them again to the next server, which fails for a rename, a remove or a link that was done. 0 closes the connections at once." default:"10s" env:"NFS4S3_SHUTDOWN_TIMEOUT"`
 	HealthStall     time.Duration `help:"How long a change may wait for S3 before /healthz reports the server as unhealthy." default:"30s" env:"NFS4S3_HEALTH_STALL"`

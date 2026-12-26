@@ -56,6 +56,7 @@ func Run(t *testing.T, newBackend func(t *testing.T) Backend) {
 		{"Fencing", testFencing},
 		{"ConcurrentOpen", testConcurrentOpen},
 		{"Closed", testClosed},
+		{"View", testView},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -558,4 +559,60 @@ func BenchmarkCommit(b *testing.B, backend Backend) {
 			}
 		})
 	})
+}
+
+// testView checks that a view of a store that has one is the store of one
+// moment, while the store goes on.
+func testView(t *testing.T, b Backend) {
+	s := open(t, b)
+	viewer, ok := s.(metastore.Viewer)
+	if !ok {
+		t.Skip("the store has no views")
+	}
+	ctx := t.Context()
+	put(t, s, "v/a", "1")
+	put(t, s, "v/b", "2")
+	v, err := viewer.View(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What is committed from here on is not in the view, however many
+	// commits follow.
+	put(t, s, "v/a", "changed")
+	commit(t, s, func(b *metastore.Batch) { b.Delete([]byte("v/b")) })
+	for i := range 200 {
+		put(t, s, fmt.Sprintf("v/c%03d", i), "new")
+	}
+	got, err := v.Scan(ctx, []byte("v/"), nil, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKeys(t, got, []byte("v/a"), []byte("v/b"))
+	if string(got[0].Value) != "1" || string(got[1].Value) != "2" {
+		t.Errorf("the view has %q and %q, want 1 and 2", got[0].Value, got[1].Value)
+	}
+	// It is scanned as the store is.
+	got, err = v.Scan(ctx, []byte("v/"), []byte("v/b"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKeys(t, got, []byte("v/b"))
+	if err := v.Close(); err != nil {
+		t.Fatal(err)
+	}
+	wantValue(t, s, "v/a", "changed")
+	wantMissing(t, s, "v/b")
+	// A view that is taken now has what the store has now.
+	v, err = viewer.View(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	got, err = v.Scan(ctx, []byte("v/"), nil, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 201 {
+		t.Errorf("the second view has %d keys, want 201", len(got))
+	}
 }

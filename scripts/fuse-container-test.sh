@@ -2,8 +2,9 @@
 # The server with a FUSE mount inside a container: it mounts where the
 # container has the device /dev/fuse and the capability to mount, programs
 # of the container use the mount, also those of another user, and the mount
-# goes with the server. Without the capability the server ends with an
-# error.
+# goes with the server. A snapshot is made while the mount is in use, and
+# the file system is put back to it. Without the capability the server ends
+# with an error.
 #
 # Needs docker, and the network for the package of fusermount3.
 #
@@ -44,12 +45,13 @@ container() {
     containers+=("$c")
     docker exec "$c" bash -c 'apt-get update -qq >/dev/null && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq fuse3 >/dev/null'
 }
-serve="nfs4s3 --bucket $s3_bucket --fs-id $s3_fs_id --endpoint http://127.0.0.1:7070 --path-style --dir /var/lib/nfs4s3 --log-format text serve --fuse-mount /mnt/fs"
+cli="nfs4s3 --bucket $s3_bucket --fs-id $s3_fs_id --endpoint http://127.0.0.1:7070 --path-style --dir /var/lib/nfs4s3 --log-format text"
+serve="$cli serve --fuse-mount /mnt/fs"
 
 echo "--- with the device and the capability ---"
 # Where AppArmor confines containers, its profile for them forbids mounting.
 container --device /dev/fuse --cap-add SYS_ADMIN --security-opt apparmor=unconfined
-docker exec --env SERVE="$serve" "$c" bash -euxc '
+docker exec --env SERVE="$serve" --env CLI="$cli" "$c" bash -euxc '
 mkdir -p /mnt/fs
 $SERVE >/tmp/server.log 2>&1 &
 pid=$!
@@ -89,6 +91,43 @@ for _ in $(seq 300); do
 done
 cmp /tmp/big /mnt/fs/big
 test "$(cat /mnt/fs/mine)" = mine
+kill $pid
+wait $pid
+
+# A snapshot has what programs wrote and synced before it, and the file
+# system is put back to it.
+$SERVE --admin-listen 127.0.0.1:9090 >>/tmp/server.log 2>&1 &
+pid=$!
+for _ in $(seq 300); do
+    grep -q " /mnt/fs fuse" /proc/mounts && break
+    kill -0 $pid
+    sleep 0.1
+done
+echo before >/mnt/fs/state
+sync -f /mnt/fs
+snapshot=$(nfs4s3 snapshot create --admin 127.0.0.1:9090 --name container)
+echo after >/mnt/fs/state
+rm /mnt/fs/big
+echo new >/mnt/fs/new
+sync -f /mnt/fs
+$CLI snapshot list | tee /tmp/snapshots
+grep -q "^$snapshot .* complete .* container\$" /tmp/snapshots
+# Not while the server has the file system.
+if $CLI snapshot restore --replace "$snapshot"; then exit 1; fi
+kill $pid
+wait $pid
+$CLI snapshot restore --replace "$snapshot"
+$SERVE >>/tmp/server.log 2>&1 &
+pid=$!
+for _ in $(seq 300); do
+    grep -q " /mnt/fs fuse" /proc/mounts && break
+    kill -0 $pid
+    sleep 0.1
+done
+test "$(cat /mnt/fs/state)" = before
+cmp /tmp/big /mnt/fs/big
+test ! -e /mnt/fs/new
+echo again >/mnt/fs/state
 kill $pid
 wait $pid
 '

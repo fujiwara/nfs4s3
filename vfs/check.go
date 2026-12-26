@@ -3,7 +3,9 @@ package vfs
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -57,6 +59,12 @@ type CheckReport struct {
 	Segments     uint64 // known to the metadata
 	SegmentBytes uint64 // data bytes in them
 	LiveBytes    uint64 // of those, referenced by extents
+	// Snapshots counts the snapshots, HeldSegments the segments that
+	// they need, and UnfinishedSnapshots those that are being made or
+	// deleted, or were when a server went away.
+	Snapshots           uint64
+	HeldSegments        uint64
+	UnfinishedSnapshots uint64
 	// DeadSegments counts the segments nothing refers to, which the GC
 	// deletes.
 	DeadSegments uint64
@@ -85,6 +93,7 @@ func (r *CheckReport) String() string {
 	fmt.Fprintf(&b, "%d segments with %d bytes, %d of them referenced, %d unaccounted; %d segments are dead\n",
 		r.Segments, r.SegmentBytes, r.LiveBytes, r.UnaccountedBytes, r.DeadSegments)
 	fmt.Fprintf(&b, "%d objects with %d bytes are unknown to the metadata\n", r.StrayObjects, r.StrayBytes)
+	fmt.Fprintf(&b, "%d snapshots, which need %d segments; %d snapshots are unfinished\n", r.Snapshots, r.HeldSegments, r.UnfinishedSnapshots)
 	fmt.Fprintf(&b, "%d problems", len(r.Problems))
 	return b.String()
 }
@@ -154,6 +163,7 @@ type segmentUse struct {
 	// one more reference.
 	shared uint64
 	live   uint64 // referenced by extents
+	held   bool   // needed by a snapshot
 	// header is the segment ID that the object must hold: its own, or
 	// for a copy the one it was copied from.
 	header segment.ID
@@ -183,6 +193,13 @@ func Check(ctx context.Context, meta metastore.Store, objs objstore.Store, opts 
 }
 
 func (c *checker) run() error {
+	if v, err := c.meta.Get(c.ctx, keyRestoring); err != nil {
+		return err
+	} else if v != nil {
+		if err := c.problemf("the restore of snapshot %s did not finish", v); err != nil {
+			return err
+		}
+	}
 	v, err := c.meta.Get(c.ctx, keyFormat)
 	if err != nil {
 		return err
@@ -222,7 +239,143 @@ func (c *checker) run() error {
 	if err != nil {
 		return err
 	}
+	if err := c.checkSnapshots(segments); err != nil {
+		return err
+	}
 	return c.checkSegments(segments)
+}
+
+// checkSnapshots checks that every snapshot has its objects, and holds the
+// segments that its manifest names: what the garbage collection goes by is
+// what a restore needs.
+func (c *checker) checkSnapshots(segments map[segment.ID]*segmentUse) error {
+	states := make(map[segment.ID]string)
+	err := c.scan([]byte{kindSnapshot}, func(kv metastore.KV) error {
+		id, rec, err := decodeSnapshotRecord(kv.Key, kv.Value)
+		if err != nil {
+			return c.problemf("%v", err)
+		}
+		states[id] = rec.State
+		if rec.State == snapshotComplete {
+			c.report.Snapshots++
+		} else {
+			c.report.UnfinishedSnapshots++
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	holds := make(map[segment.ID]map[segment.ID]struct{})
+	orphaned := make(map[segment.ID]bool)
+	err = c.scan([]byte{kindHold}, func(kv metastore.KV) error {
+		if len(kv.Key) != 33 {
+			return c.problemf("hold key of %d bytes", len(kv.Key))
+		}
+		var id, seg segment.ID
+		copy(id[:], kv.Key[1:17])
+		copy(seg[:], kv.Key[17:])
+		if _, ok := states[id]; !ok {
+			if orphaned[id] {
+				return nil
+			}
+			orphaned[id] = true
+			return c.problemf("segments are held for snapshot %s, which has no record", id)
+		}
+		if holds[id] == nil {
+			holds[id] = make(map[segment.ID]struct{})
+		}
+		holds[id][seg] = struct{}{}
+		use := segments[seg]
+		if use == nil {
+			use = &segmentUse{header: seg}
+			segments[seg] = use
+		}
+		if !use.held {
+			use.held = true
+			c.report.HeldSegments++
+		}
+		return nil
+	})
+	if err != nil || c.objs == nil {
+		return err
+	}
+	ids := make([]segment.ID, 0, len(states))
+	for id, state := range states {
+		if state == snapshotComplete {
+			ids = append(ids, id)
+		}
+	}
+	slices.SortFunc(ids, func(a, b segment.ID) int { return bytes.Compare(a[:], b[:]) })
+	for _, id := range ids {
+		m, err := readSnapshotManifest(c.ctx, c.objs, c.opts.FSID, id)
+		if errors.Is(err, objstore.ErrNotFound) {
+			err = c.problemf("snapshot %s has no manifest", id)
+		} else if err != nil && c.ctx.Err() == nil {
+			err = c.problemf("%v", err)
+		}
+		if err != nil {
+			return err
+		}
+		if m == nil {
+			continue
+		}
+		missing := 0
+		for _, s := range m.Segments {
+			seg, _ := segment.ParseID(s.ID)
+			if _, ok := holds[id][seg]; !ok {
+				missing++
+			}
+		}
+		if missing > 0 || len(holds[id]) != len(m.Segments) {
+			if err := c.problemf("snapshot %s holds %d segments, its manifest names %d, of which %d are not held", id, len(holds[id]), len(m.Segments), missing); err != nil {
+				return err
+			}
+		}
+		if err := c.checkSnapshotMeta(id, m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkSnapshotMeta compares the object with the metadata of a snapshot
+// with what the manifest says about it.
+func (c *checker) checkSnapshotMeta(id segment.ID, m *SnapshotManifest) error {
+	key := SnapshotMetaKey(c.opts.FSID, id)
+	if !c.opts.VerifyData {
+		info, err := c.objs.Head(c.ctx, key)
+		if errors.Is(err, objstore.ErrNotFound) {
+			return c.problemf("snapshot %s has no metadata: the object %s does not exist", id, key)
+		}
+		if err != nil {
+			return err
+		}
+		if info.Size != m.Meta.Bytes {
+			return c.problemf("the metadata of snapshot %s has %d bytes, its manifest says %d", id, info.Size, m.Meta.Bytes)
+		}
+		return nil
+	}
+	rc, _, err := c.objs.Get(c.ctx, key)
+	if errors.Is(err, objstore.ErrNotFound) {
+		return c.problemf("snapshot %s has no metadata: the object %s does not exist", id, key)
+	}
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	sum := sha256.New()
+	keys, err := readDump(io.TeeReader(rc, sum), func(key, value []byte) error { return nil })
+	if errors.Is(err, ErrCorrupt) {
+		return c.problemf("snapshot %s: %v", id, err)
+	}
+	if err != nil {
+		return err
+	}
+	if keys != m.Meta.Keys || hex.EncodeToString(sum.Sum(nil)) != m.Meta.SHA256 {
+		return c.problemf("the metadata of snapshot %s is not what its manifest says", id)
+	}
+	return nil
 }
 
 // checkXattrs checks that every extended attribute belongs to an inode
@@ -585,6 +738,8 @@ func (c *checker) checkSegments(segments map[segment.ID]*segmentUse) error {
 		if !use.known {
 			if use.live > 0 {
 				err = c.problemf("extents refer to segment %s, which has no record", id)
+			} else if use.held {
+				err = c.problemf("a snapshot needs segment %s, which has no record", id)
 			} else {
 				err = c.problemf("segment %s has free records, but no record of its own", id)
 			}
@@ -605,7 +760,7 @@ func (c *checker) checkSegments(segments map[segment.ID]*segmentUse) error {
 		} else {
 			c.report.UnaccountedBytes += use.total + use.shared - use.live - use.freed
 		}
-		if use.live == 0 {
+		if use.live == 0 && !use.held {
 			// The GC may have deleted the object already.
 			c.report.DeadSegments++
 			continue
@@ -645,7 +800,7 @@ func (c *checker) checkObject(id segment.ID, use *segmentUse) error {
 	if !c.opts.VerifyData {
 		info, err := c.objs.Head(c.ctx, key)
 		if errors.Is(err, objstore.ErrNotFound) {
-			return c.problemf("segment %s is referenced, but its object %s does not exist", id, key)
+			return c.problemf("segment %s is needed, but its object %s does not exist", id, key)
 		}
 		if err != nil {
 			return err
@@ -659,7 +814,7 @@ func (c *checker) checkObject(id segment.ID, use *segmentUse) error {
 	}
 	rc, _, err := c.objs.Get(c.ctx, key)
 	if errors.Is(err, objstore.ErrNotFound) {
-		return c.problemf("segment %s is referenced, but its object %s does not exist", id, key)
+		return c.problemf("segment %s is needed, but its object %s does not exist", id, key)
 	}
 	if err != nil {
 		return err
