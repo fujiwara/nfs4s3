@@ -60,7 +60,7 @@ func crashServer() error {
 	if err != nil {
 		return err
 	}
-	if err := vfs.Mkfs(ctx, meta, vfs.MkfsOptions{Mode: 0o1777}); err != nil && !errors.Is(err, vfs.ErrExist) {
+	if err := vfs.Mkfs(ctx, meta, vfs.MkfsOptions{Mode: 0o1777, Quota: true}); err != nil && !errors.Is(err, vfs.ErrExist) {
 		return err
 	}
 	fs, err := vfs.Open(ctx, meta, objs, vfs.Options{FSID: "crash", FlushInterval: 200 * time.Millisecond})

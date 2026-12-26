@@ -99,9 +99,14 @@ func (fs *FS) createAttrDir(ctx context.Context, cred Cred, ino uint64) (Attr, e
 	}
 	n.AttrDir = dir
 	fs.touch(n)
+	release, err := fs.takeFor(ctx, d)
+	if err != nil {
+		return Attr{}, err
+	}
+	defer release()
 	var b metastore.Batch
-	putInode(&b, d)
-	putInode(&b, n)
+	fs.putInode(&b, d)
+	fs.putInode(&b, n)
 	if err := fs.commitLazy(ctx, &b); err != nil {
 		return Attr{}, err
 	}
@@ -181,6 +186,14 @@ func (fs *FS) removeNamedAttrs(ctx context.Context, b *metastore.Batch, n *inode
 		return nil
 	}
 	b.Delete(inodeKey(n.AttrDir))
+	if fs.quota.enabled {
+		// Counted like any inode, so read for what it counts.
+		dir, err := fs.storedInode(ctx, n.AttrDir)
+		if err != nil {
+			return err
+		}
+		fs.count(b, dir, true)
+	}
 	return fs.scan(ctx, direntPrefix(n.AttrDir), nil, func(kv metastore.KV) (bool, error) {
 		de, err := decodeDirent(kv.Value)
 		if err != nil {
@@ -192,6 +205,7 @@ func (fs *FS) removeNamedAttrs(ctx context.Context, b *metastore.Batch, n *inode
 		}
 		b.Delete(kv.Key)
 		b.Delete(inodeKey(attr.Ino))
+		fs.count(b, attr, true)
 		return true, fs.removeExtents(ctx, b, attr, 0)
 	})
 }

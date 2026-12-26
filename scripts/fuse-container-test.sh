@@ -3,7 +3,8 @@
 # container has the device /dev/fuse and the capability to mount, programs
 # of the container use the mount, also those of another user, and the mount
 # goes with the server. A snapshot is made while the mount is in use, is
-# mounted beside it, read-only, and the file system is put back to it.
+# mounted beside it, read-only, and the file system is put back to it. Then
+# it is told to count what is used, and a user is held to a quota.
 # Without the capability the server ends with an error.
 #
 # Needs docker, and the network for the package of fusermount3.
@@ -203,6 +204,43 @@ test ! -e /mnt/fs/new
 echo again >/mnt/fs/state
 kill $pid
 wait $pid
+
+# Quotas: the file system is told to count what is used, with no server on
+# it, and a user of the container is limited from then on.
+$CLI quota init
+$SERVE --admin-listen 127.0.0.1:9090 >>/tmp/server.log 2>&1 &
+pid=$!
+for _ in $(seq 300); do
+    grep -q " /mnt/fs fuse" /proc/mounts && break
+    kill -0 $pid
+    sleep 0.1
+done
+# The user has one file, of five bytes.
+nfs4s3 quota set --admin 127.0.0.1:9090 user:1000 --bytes 1MiB --inodes 3
+nfs4s3 quota list --admin 127.0.0.1:9090 | tee /tmp/quotas
+grep -q "^user:1000  *5  *1048576  *1  *3 " /tmp/quotas
+setpriv --reuid 1000 --regid 1000 --clear-groups bash -euxc "
+    # What the quota leaves is the size of the file system to the user.
+    test \"\$(stat -f -c \"%b %S %c\" /mnt/fs)\" = \"256 4096 3\"
+    dd if=/dev/zero of=/mnt/fs/q1 bs=100k count=5 conv=fsync
+    if dd if=/dev/zero of=/mnt/fs/q2 bs=100k count=8 conv=fsync 2>/tmp/q.err; then exit 1; fi
+    cat /tmp/q.err
+    grep -q \"Disk quota exceeded\" /tmp/q.err
+    if touch /mnt/fs/q3 2>/tmp/q.err; then exit 1; fi
+    grep -q \"Disk quota exceeded\" /tmp/q.err
+    # What is removed can be written again.
+    rm /mnt/fs/q2
+    dd if=/dev/zero of=/mnt/fs/q3 bs=100k count=4 conv=fsync
+"
+# Others are not limited, and see the file system.
+dd if=/dev/zero of=/mnt/fs/root bs=100k count=20 conv=fsync
+test "$(stat -f -c "%b %S" /mnt/fs)" = "1125899906580480 4096"
+df -h /mnt/fs
+nfs4s3 quota delete --admin 127.0.0.1:9090 user:1000
+setpriv --reuid 1000 --regid 1000 --clear-groups dd if=/dev/zero of=/mnt/fs/q4 bs=100k count=20 conv=fsync
+nfs4s3 quota list --admin 127.0.0.1:9090
+kill $pid
+wait $pid
 '
 
 echo "--- without the capability ---"
@@ -222,4 +260,6 @@ if grep " /mnt/fs " /proc/mounts; then exit 1; fi
 
 "$work/nfs4s3" --bucket "$s3_bucket" --fs-id "$s3_fs_id" "${s3_args[@]}" fsck --verify-data | tee "$work/fsck.log"
 grep -q '^0 problems' "$work/fsck.log"
+# The counts of the quotas are among what was checked.
+grep -q 'subjects of the quotas' "$work/fsck.log"
 echo "FUSE container test passed"

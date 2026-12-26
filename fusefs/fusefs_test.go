@@ -75,7 +75,7 @@ func mountWith(t *testing.T, opts Options) *mounted {
 	ctx := context.Background()
 	e := &mounted{t: t, dir: t.TempDir(), objs: objstore.NewInject(objstore.NewMemory())}
 	e.meta = openMeta(t, e.objs)
-	if err := vfs.Mkfs(ctx, e.meta, vfs.MkfsOptions{Mode: 0o1777}); err != nil {
+	if err := vfs.Mkfs(ctx, e.meta, vfs.MkfsOptions{Mode: 0o1777, Quota: true}); err != nil {
 		t.Fatal(err)
 	}
 	fs, err := vfs.Open(ctx, e.meta, e.objs, vfs.Options{FSID: "fs-test", FlushInterval: -1, GCInterval: -1, DisableRootSquash: true})

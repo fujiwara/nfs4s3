@@ -308,9 +308,16 @@ func (fs *FS) copyOnce(ctx context.Context, cred Cred, src, srcOff, dst, dstOff,
 	}
 	n.addUsed(fs.replaceExtents(&b, dst, old, cutExtents(old, []byteRange{{dstOff, dstEnd}}), added...))
 	n.Size = max(size, dstEnd)
+	// What the range adds to the file may be more than its owners may
+	// use.
+	release, err := fs.takeFor(ctx, n)
+	if err != nil {
+		return 0, err
+	}
+	defer release()
 	fs.touchModified(n)
 	n.Mode = dropSetID(cred, n)
-	putInode(&b, n)
+	fs.putInode(&b, n)
 	// The caller may have given up; a commit that happens after the
 	// flight has ended must not be one that was given up on.
 	if err := fs.commitLazy(context.WithoutCancel(ctx), &b); err != nil {

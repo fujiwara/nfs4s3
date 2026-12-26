@@ -296,9 +296,14 @@ func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n 
 	fs.touchModified(d)
 	cinfo.After = d.Change
 
+	release, err := fs.takeFor(ctx, n)
+	if err != nil {
+		return Attr{}, false, ChangeInfo{}, err
+	}
+	defer release()
 	var b metastore.Batch
-	putInode(&b, n)
-	putInode(&b, d)
+	fs.putInode(&b, n)
+	fs.putInode(&b, d)
 	b.Put(direntKey(dir, name), dirent{Ino: ino, Type: n.Type}.encode())
 	if err := putOnce(ctx, &b, encodeOnceCreate(n, cinfo)); err != nil {
 		return Attr{}, false, ChangeInfo{}, err
@@ -370,8 +375,8 @@ func (fs *FS) Link(ctx context.Context, cred Cred, ino, dir uint64, name string)
 	fs.touchModified(d)
 	cinfo.After = d.Change
 
-	putInode(&b, n)
-	putInode(&b, d)
+	fs.putInode(&b, n)
+	fs.putInode(&b, d)
 	b.Put(direntKey(dir, name), dirent{Ino: ino, Type: n.Type}.encode())
 	if err := putOnce(ctx, &b, appendChangeInfo(nil, cinfo)); err != nil {
 		return ChangeInfo{}, err
@@ -532,7 +537,7 @@ func (fs *FS) remove(ctx context.Context, cred Cred, dir uint64, name string, wh
 	cinfo := ChangeInfo{Before: d.Change}
 	fs.touchModified(d)
 	cinfo.After = d.Change
-	putInode(&b, d)
+	fs.putInode(&b, d)
 	if err := putOnce(ctx, &b, appendChangeInfo(nil, cinfo)); err != nil {
 		return ChangeInfo{}, err
 	}
@@ -559,14 +564,14 @@ func (fs *FS) unlink(ctx context.Context, b *metastore.Batch, d, n *inode) error
 	n.Nlink--
 	if n.Nlink > 0 {
 		fs.touch(n)
-		putInode(b, n)
+		fs.putInode(b, n)
 		return nil
 	}
 	if fs.held(n.Ino) && n.Role == RolePlain {
 		// Someone has the file open: it lives on without a name until
 		// they are done. The mark lets a restart find it.
 		fs.touch(n)
-		putInode(b, n)
+		fs.putInode(b, n)
 		b.Put(orphanKey(n.Ino), []byte{1})
 		return nil
 	}
@@ -576,6 +581,7 @@ func (fs *FS) unlink(ctx context.Context, b *metastore.Batch, d, n *inode) error
 // deleteInode adds the removal of an inode and what it holds to the batch.
 func (fs *FS) deleteInode(ctx context.Context, b *metastore.Batch, n *inode) error {
 	b.Delete(inodeKey(n.Ino))
+	fs.count(b, n, true)
 	if err := fs.removeXattrs(ctx, b, n); err != nil {
 		return err
 	}
@@ -752,17 +758,17 @@ func (fs *FS) rename(ctx context.Context, cred Cred, srcDir uint64, srcName stri
 		dd.Nlink++
 	}
 	fs.touch(n)
-	putInode(&b, n)
+	fs.putInode(&b, n)
 	before := ChangeInfo{Before: sd.Change}
 	fs.touchModified(sd)
 	before.After = sd.Change
-	putInode(&b, sd)
+	fs.putInode(&b, sd)
 	after := before
 	if dd != sd {
 		after = ChangeInfo{Before: dd.Change}
 		fs.touchModified(dd)
 		after.After = dd.Change
-		putInode(&b, dd)
+		fs.putInode(&b, dd)
 	}
 	if err := putOnce(ctx, &b, appendChangeInfo(appendChangeInfo(nil, before), after)); err != nil {
 		return src, dst, err
@@ -860,6 +866,12 @@ func (fs *FS) SetAttr(ctx context.Context, cred Cred, ino uint64, sa SetAttr) (A
 	if sa.GID != nil {
 		n.GID = *sa.GID
 	}
+	// What the file holds goes to the new owner, who may be at a limit.
+	release, err := fs.takeFor(ctx, n)
+	if err != nil {
+		return Attr{}, err
+	}
+	defer release()
 	if chown && n.Type != TypeDirectory {
 		n.Mode = clearSetID(n.Mode)
 	}
@@ -916,7 +928,7 @@ func (fs *FS) SetAttr(ctx context.Context, cred Cred, ino uint64, sa SetAttr) (A
 		n.Ctime = sa.Ctime.UnixNano()
 		fs.setBufferedChangeTime(ino, n.Ctime)
 	}
-	putInode(&b, n)
+	fs.putInode(&b, n)
 	if err := fs.commitLazy(ctx, &b); err != nil {
 		return Attr{}, err
 	}

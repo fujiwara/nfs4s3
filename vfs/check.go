@@ -78,6 +78,11 @@ type CheckReport struct {
 	// its commit leaves as well. The GC deletes them.
 	StrayObjects uint64
 	StrayBytes   uint64
+
+	// Counted says that the file system counts what is used, for the
+	// quotas, and QuotaSubjects of how many subjects it has counts.
+	Counted       bool
+	QuotaSubjects uint64
 }
 
 // OK reports whether no problem was found.
@@ -94,6 +99,9 @@ func (r *CheckReport) String() string {
 		r.Segments, r.SegmentBytes, r.LiveBytes, r.UnaccountedBytes, r.DeadSegments)
 	fmt.Fprintf(&b, "%d objects with %d bytes are unknown to the metadata\n", r.StrayObjects, r.StrayBytes)
 	fmt.Fprintf(&b, "%d snapshots, which need %d segments; %d snapshots are unfinished\n", r.Snapshots, r.HeldSegments, r.UnfinishedSnapshots)
+	if r.Counted {
+		fmt.Fprintf(&b, "what %d subjects of the quotas use is counted\n", r.QuotaSubjects)
+	}
 	fmt.Fprintf(&b, "%d problems", len(r.Problems))
 	return b.String()
 }
@@ -106,6 +114,8 @@ type checker struct {
 	objs   objstore.Store
 	opts   CheckOptions
 	report *CheckReport
+	// counts is what the inodes count for, for the quotas.
+	counts map[Subject]Usage
 }
 
 func (c *checker) problemf(format string, args ...any) error {
@@ -242,7 +252,73 @@ func (c *checker) run() error {
 	if err := c.checkSnapshots(segments); err != nil {
 		return err
 	}
+	if err := c.checkQuota(); err != nil {
+		return err
+	}
 	return c.checkSegments(segments)
+}
+
+// checkQuota checks that the counts of the quotas are what the inodes add
+// up to.
+func (c *checker) checkQuota() error {
+	v, err := c.meta.Get(c.ctx, keyQuota)
+	if err != nil {
+		return err
+	}
+	c.report.Counted = v != nil
+	stored := make(map[Subject]Usage)
+	err = c.scan([]byte{kindQuota}, func(kv metastore.KV) error {
+		what, s, ok := parseQuotaKey(kv.Key)
+		if !ok || s.Kind != SubjectFS && s.Kind != SubjectUser && s.Kind != SubjectGroup || s.Kind == SubjectFS && s.ID != 0 {
+			return c.problemf("key of a quota that names no subject: %x", kv.Key)
+		}
+		u := stored[s]
+		var derr error
+		switch what {
+		case quotaBytes:
+			u.Bytes, derr = metastore.DecodeCounter(kv.Value)
+		case quotaInodes:
+			u.Inodes, derr = metastore.DecodeCounter(kv.Value)
+		case quotaLimits:
+			_, derr = decodeLimits(kv.Value)
+			if derr == nil {
+				return nil
+			}
+		default:
+			return c.problemf("key of a quota of an unknown kind: %x", kv.Key)
+		}
+		if derr != nil {
+			return c.problemf("the quota of %s cannot be decoded", s)
+		}
+		stored[s] = u
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if !c.report.Counted {
+		if len(stored) > 0 {
+			return c.problemf("%d subjects have counts of what they use, in a file system that does not count", len(stored))
+		}
+		return nil
+	}
+	c.report.QuotaSubjects = uint64(len(c.counts))
+	for s, counted := range c.counts {
+		if got := stored[s]; got != counted {
+			if err := c.problemf("%s is counted with %d bytes and %d inodes, and has %d bytes and %d inodes",
+				s, got.Bytes, got.Inodes, counted.Bytes, counted.Inodes); err != nil {
+				return err
+			}
+		}
+	}
+	for s, got := range stored {
+		if _, ok := c.counts[s]; !ok && got != (Usage{}) {
+			if err := c.problemf("%s is counted with %d bytes and %d inodes, and has nothing", s, got.Bytes, got.Inodes); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // checkSnapshots checks that every snapshot has its objects, and holds the
@@ -416,6 +492,7 @@ func (c *checker) checkXattrs(inodes map[uint64]*checkInode) error {
 
 func (c *checker) checkInodes() (map[uint64]*checkInode, error) {
 	inodes := make(map[uint64]*checkInode)
+	c.counts = make(map[Subject]Usage)
 	var maxIno uint64
 	err := c.scan([]byte{kindInode}, func(kv metastore.KV) error {
 		if len(kv.Key) != 9 {
@@ -425,6 +502,13 @@ func (c *checker) checkInodes() (map[uint64]*checkInode, error) {
 		n, err := decodeInode(ino, kv.Value)
 		if err != nil {
 			return c.problemf("inode %d cannot be decoded", ino)
+		}
+		charge := n.charge()
+		for _, s := range subjectsOf(charge.uid, charge.gid) {
+			u := c.counts[s]
+			u.Bytes += int64(charge.bytes)
+			u.Inodes++
+			c.counts[s] = u
 		}
 		inodes[ino] = &checkInode{typ: n.Type, nlink: n.Nlink, size: n.Size, parent: n.Parent, used: n.Used, xattrs: n.Xattrs, role: n.Role, attrDir: n.AttrDir}
 		maxIno = max(maxIno, ino)

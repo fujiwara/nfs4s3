@@ -114,6 +114,7 @@ const (
 	ErrInval                uint32 = 22
 	ErrFbig                 uint32 = 27
 	ErrNospc                uint32 = 28
+	ErrDquot                uint32 = 69
 	ErrMlink                uint32 = 31
 	ErrNametoolong          uint32 = 63
 	ErrNotempty             uint32 = 66

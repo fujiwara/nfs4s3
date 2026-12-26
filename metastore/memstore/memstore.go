@@ -162,19 +162,41 @@ func (s *Store) Commit(ctx context.Context, batch *metastore.Batch) error {
 	if err := s.check(ctx); err != nil {
 		return err
 	}
+	// What the keys of the batch hold after it; nil for one that is
+	// deleted. Worked out first, so that a batch that fails changes
+	// nothing.
+	after := make(map[string][]byte, batch.Len())
 	for _, op := range batch.Ops() {
 		key := string(op.Key)
+		switch {
+		case op.Delete:
+			after[key] = nil
+		case op.Add:
+			value, touched := after[key]
+			if !touched {
+				value = d.data[key]
+			}
+			sum, err := metastore.AddCounter(value, op.Delta)
+			if err != nil {
+				return fmt.Errorf("memstore: add to %q: %w", key, err)
+			}
+			after[key] = sum
+		default:
+			after[key] = clone(op.Value)
+		}
+	}
+	for key, value := range after {
 		i := sort.SearchStrings(d.keys, key)
 		present := i < len(d.keys) && d.keys[i] == key
 		switch {
-		case op.Delete && present:
+		case value == nil && present:
 			d.keys = slices.Delete(d.keys, i, i+1)
 			delete(d.data, key)
-		case !op.Delete:
+		case value != nil:
 			if !present {
 				d.keys = slices.Insert(d.keys, i, key)
 			}
-			d.data[key] = clone(op.Value)
+			d.data[key] = value
 		}
 	}
 	return injected

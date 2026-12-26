@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/fujiwara/nfs4s3/metastore"
@@ -130,6 +131,20 @@ type fileBuf struct {
 	// nobody has to add them up.
 	dirtyBytes, flushingBytes int64
 
+	// For the quotas: whose the file was when the first of the writes
+	// was buffered, and how much dirty and flushing may add to what
+	// the file holds, which is reserved for its owners until the flush
+	// has stored it and it is counted. Never less than they do add:
+	// what a write newly buffers, as far as the file has room for more
+	// below its end, less what the file has there already.
+	counted                 bool
+	uid, gid                uint32
+	dirtyGrow, flushingGrow int64
+	// grant is what is reserved beyond that, for the writes to come.
+	// It is given back when nothing is buffered any more, and taken
+	// back when another change needs it.
+	grant atomic.Int64
+
 	// What the buffered writes do to the attributes of the file once
 	// they are flushed.
 	wtime    int64  // time of the latest write
@@ -232,6 +247,11 @@ func (fs *FS) lockBuffer(ino uint64, create bool) *fileBuf {
 func (fs *FS) unlockBuffer(ino uint64, b *fileBuf) {
 	fs.bufMu.Lock()
 	b.mu.Lock()
+	if len(b.dirty) == 0 && len(b.flushing) == 0 {
+		// The next write finds out again whose the file is.
+		fs.releaseGrant(b)
+		b.counted = false
+	}
 	if len(b.dirty) == 0 && len(b.flushing) == 0 && fs.bufs[ino] == b {
 		delete(fs.bufs, ino)
 	}
@@ -245,6 +265,26 @@ func (fs *FS) unlockBuffer(ino uint64, b *fileBuf) {
 func (fs *FS) setDirty(b *fileBuf, chunks []chunk, bytes int64) {
 	fs.buffered.Add(bytes - b.dirtyBytes)
 	b.dirty, b.dirtyBytes = chunks, bytes
+	if b.dirtyGrow > bytes {
+		// Buffered writes were dropped: they add no more than they
+		// hold.
+		fs.unreserve(b.uid, b.gid, b.dirtyGrow-bytes)
+		b.dirtyGrow = bytes
+	}
+}
+
+// newBytes is how many bytes the chunks would hold more with a write of
+// off to end: what writeChunks returns, without the write.
+func newBytes(chunks []chunk, off, end uint64) int64 {
+	from := sort.Search(len(chunks), func(i int) bool { return chunks[i].end() > off })
+	added := int64(end - off)
+	for _, c := range chunks[from:] {
+		if c.off >= end {
+			break
+		}
+		added -= int64(min(c.end(), end) - max(c.off, off))
+	}
+	return added
 }
 
 // truncateBuffer drops the buffered writes of a file from size on. The
@@ -338,7 +378,12 @@ func (fs *FS) Write(ctx context.Context, cred Cred, ino, offset uint64, data []b
 	if offset > MaxFileSize || uint64(len(data)) > MaxFileSize-offset {
 		return ErrFileTooBig
 	}
-	if err := fs.checkFile(ctx, cred, ino, AccessWrite); err != nil {
+	// Without the lock of the inode, as in checkFile.
+	n, err := fs.getInode(ctx, ino)
+	if err != nil {
+		return err
+	}
+	if err := checkFileInode(cred, n, AccessWrite); err != nil {
 		return err
 	}
 	if fs.opts.Async == AsyncAll {
@@ -366,6 +411,40 @@ func (fs *FS) Write(ctx context.Context, cred Cred, ino, offset uint64, data []b
 	// buffer cannot be forgotten as empty in between.
 	b.mu.Lock()
 	fs.bufMu.Unlock()
+	if fs.quota.enabled {
+		// What the write adds to what the file holds is refused here,
+		// where the client can still be told, and reserved until the
+		// flush has stored it.
+		if !b.counted {
+			b.counted, b.uid, b.gid = true, n.UID, n.GID
+		}
+		// The file holds no more than its length, of which it has
+		// some already and some is reserved.
+		writeEnd := offset + uint64(len(data))
+		end := max(writeEnd, n.Size, chunksEnd(b.dirty), chunksEnd(b.flushing))
+		room := int64(end) - int64(n.Used) - b.dirtyGrow - b.flushingGrow
+		grow := max(min(newBytes(b.dirty, offset, writeEnd), room), 0)
+		if grow > 0 && offset < n.Size && n.Used < n.Size {
+			// A file with holes: the write may be over what the file
+			// has, which only its extents tell. They are read where
+			// the answer matters.
+			limited, err := fs.limitedBytes(ctx, b.uid, b.gid)
+			if err == nil && limited {
+				var stored int64
+				stored, err = fs.storedIn(ctx, ino, offset, min(writeEnd, n.Size))
+				grow = min(grow, int64(len(data))-stored)
+			}
+			if err != nil {
+				b.mu.Unlock()
+				return err
+			}
+		}
+		if err := fs.reserveWrite(ctx, b, grow); err != nil {
+			b.mu.Unlock()
+			return err
+		}
+		b.dirtyGrow += grow
+	}
 	chunks, added := writeChunks(b.dirty, offset, data)
 	fs.setDirty(b, chunks, b.dirtyBytes+added)
 	b.wtime = fs.now()
@@ -640,6 +719,7 @@ func (fs *FS) flushFile(ctx context.Context, ino uint64, wait bool) error {
 	}
 	b.flushing, b.dirty = b.dirty, nil
 	b.flushingBytes, b.dirtyBytes = b.dirtyBytes, 0
+	b.flushingGrow, b.dirtyGrow = b.dirtyGrow, 0
 	chunks := b.flushing
 	pending := pendingAttr{wtime: b.wtime, mtime: b.mtime, ctime: b.ctime, change: b.change, killPriv: b.killPriv}
 	b.mu.Unlock()
@@ -650,6 +730,9 @@ func (fs *FS) flushFile(ctx context.Context, ino uint64, wait bool) error {
 	if done {
 		fs.buffered.Add(-b.flushingBytes)
 		fs.room.signal()
+		// Stored, and counted from now on, or discarded.
+		fs.unreserve(b.uid, b.gid, b.flushingGrow)
+		b.flushingGrow = 0
 		b.flushing, b.flushingBytes = nil, 0
 		if len(b.dirty) == 0 {
 			// Nothing was written meanwhile, so the inode now
@@ -667,6 +750,8 @@ func (fs *FS) flushFile(ctx context.Context, ino uint64, wait bool) error {
 	}
 	// What the two held together is counted as buffered already.
 	b.dirtyBytes += b.flushingBytes
+	b.dirtyGrow += b.flushingGrow
+	b.flushingGrow = 0
 	b.flushing, b.flushingBytes = nil, 0
 	fs.setDirty(b, merged, bytes)
 	return err
@@ -803,7 +888,7 @@ func (fs *FS) commitFlush(ctx, commitCtx context.Context, ino uint64, cuts []byt
 	if pending.killPriv {
 		n.Mode = clearSetID(n.Mode)
 	}
-	putInode(&b, n)
+	fs.putInode(&b, n)
 	if fs.opts.Async == AsyncAll {
 		if err := fs.lazy.CommitLazy(commitCtx, &b); err != nil {
 			return false, false, err

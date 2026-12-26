@@ -344,6 +344,8 @@ func status(err error) fuse.Status {
 		return fuse.Status(syscall.EFBIG)
 	case errors.Is(err, vfs.ErrNoSpace):
 		return fuse.Status(syscall.ENOSPC)
+	case errors.Is(err, vfs.ErrQuota):
+		return fuse.Status(syscall.EDQUOT)
 	case errors.Is(err, vfs.ErrNoXattr):
 		return fuse.ENOATTR
 	case errors.Is(err, vfs.ErrXattrTooBig):
@@ -1141,7 +1143,9 @@ func (f *FS) ReadDirPlus(cancel <-chan struct{}, in *fuse.ReadIn, out *fuse.DirE
 
 func (f *FS) StatFs(cancel <-chan struct{}, h *fuse.InHeader, out *fuse.StatfsOut) fuse.Status {
 	return f.do(cancel, func(ctx context.Context) error {
-		s, err := f.vfs.StatFS(ctx)
+		// The kernel says who asks: they see what their quotas leave.
+		cred := f.cred(h)
+		s, err := f.vfs.StatFSFor(ctx, &cred)
 		if err != nil {
 			return err
 		}

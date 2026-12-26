@@ -44,7 +44,7 @@ func newTestStores(t testing.TB) *testStores {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = meta.Close(context.Background()) })
-	if err := vfs.Mkfs(ctx, meta, vfs.MkfsOptions{Mode: 0o1777}); err != nil {
+	if err := vfs.Mkfs(ctx, meta, vfs.MkfsOptions{Mode: 0o1777, Quota: true}); err != nil {
 		t.Fatal(err)
 	}
 	return &testStores{objs: objs, meta: meta}
@@ -457,11 +457,13 @@ type attrs struct {
 	group     string
 	rawdev    [2]uint32
 	spaceFree uint64
-	atime     time.Time
-	ctime     time.Time
-	mtime     time.Time
-	exclAttrs bitmap
-	namedAttr bool
+	// spaceTotal, filesTotal and filesFree are what the quotas change.
+	spaceTotal, filesTotal, filesFree uint64
+	atime                             time.Time
+	ctime                             time.Time
+	mtime                             time.Time
+	exclAttrs                         bitmap
+	namedAttr                         bool
 }
 
 func decodeTime(d *xdr.Decoder) time.Time {
@@ -528,8 +530,13 @@ func decodeAttrs(t testing.TB, d *xdr.Decoder) attrs {
 			attrCaseInsensitive, attrCasePreserving, attrChownRestricted, attrHomogeneous, attrNoTrunc,
 			attrXattrSupport:
 			v.Bool()
-		case attrFilesAvail, attrFilesFree, attrFilesTotal, attrMaxfilesize, attrSpaceAvail,
-			attrSpaceTotal, attrSpaceUsed, attrMountedOnFileid:
+		case attrSpaceTotal:
+			a.spaceTotal = v.Uint64()
+		case attrFilesTotal:
+			a.filesTotal = v.Uint64()
+		case attrFilesFree:
+			a.filesFree = v.Uint64()
+		case attrFilesAvail, attrMaxfilesize, attrSpaceAvail, attrSpaceUsed, attrMountedOnFileid:
 			v.Uint64()
 		default:
 			t.Fatalf("attribute %d in a reply", n)

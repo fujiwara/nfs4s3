@@ -83,7 +83,9 @@ func newEnvOn(t *testing.T, objs *objstore.Inject, meta metastore.Store, modify 
 	t.Helper()
 	// The root is world-writable and sticky, like /tmp, so that the test
 	// users can work in it.
-	if err := Mkfs(t.Context(), meta, MkfsOptions{Mode: 0o1777}); err != nil {
+	// Every file system of the tests counts what is used, so that the
+	// check at their end finds a count that a change got wrong.
+	if err := Mkfs(t.Context(), meta, MkfsOptions{Mode: 0o1777, Quota: true}); err != nil {
 		t.Fatal(err)
 	}
 	// Root squash, the background flush and the background GC are off
@@ -259,9 +261,10 @@ func (e *testEnv) checkBuffered() {
 	e.t.Helper()
 	e.fs.bufMu.Lock()
 	defer e.fs.bufMu.Unlock()
-	var total int64
+	var total, grow int64
 	for ino, b := range e.fs.bufs {
 		b.mu.Lock()
+		grow += b.dirtyGrow + b.flushingGrow + b.grant.Load()
 		dirty, flushing := chunksBytes(b.dirty), chunksBytes(b.flushing)
 		if b.dirtyBytes != dirty || b.flushingBytes != flushing {
 			e.t.Errorf("inode %d: counted %d and %d buffered bytes, it holds %d and %d", ino, b.dirtyBytes, b.flushingBytes, dirty, flushing)
@@ -271,6 +274,27 @@ func (e *testEnv) checkBuffered() {
 	}
 	if got := e.fs.buffered.Load(); got != total {
 		e.t.Errorf("%d bytes counted as buffered, the files hold %d", got, total)
+	}
+	// What the quotas have reserved is what the buffers are about to add:
+	// a change that is done has given back what it took.
+	e.fs.quota.mu.Lock()
+	defer e.fs.quota.mu.Unlock()
+	for s, r := range e.fs.quota.reserved {
+		if s.Kind != SubjectFS || r.Inodes != 0 {
+			continue
+		}
+		if r.Bytes != grow {
+			e.t.Errorf("%d bytes are reserved in the quotas, the buffers are about to add %d", r.Bytes, grow)
+		}
+		grow = 0
+	}
+	if grow != 0 {
+		e.t.Errorf("nothing is reserved in the quotas, the buffers are about to add %d bytes", grow)
+	}
+	for s, r := range e.fs.quota.reserved {
+		if r.Inodes != 0 {
+			e.t.Errorf("%d inodes are reserved for %s, with no change under way", r.Inodes, s)
+		}
 	}
 }
 

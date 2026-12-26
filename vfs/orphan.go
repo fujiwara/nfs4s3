@@ -71,8 +71,13 @@ func (fs *FS) CreateUnnamed(ctx context.Context, cred Cred, dir uint64, mode uin
 	if !cred.isRoot() && !cred.inGroup(n.GID) {
 		n.Mode &^= ModeSetGID
 	}
+	release, err := fs.takeFor(ctx, n)
+	if err != nil {
+		return Attr{}, err
+	}
+	defer release()
 	var b metastore.Batch
-	putInode(&b, n)
+	fs.putInode(&b, n)
 	// The mark lets a restart find it.
 	b.Put(orphanKey(ino), []byte{1})
 	if err := fs.commitLazy(ctx, &b); err != nil {

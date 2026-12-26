@@ -6,6 +6,8 @@ import (
 	"time"
 
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+
+	"github.com/fujiwara/nfs4s3/vfs"
 )
 
 // Options are the settings of a server that do not depend on what holds
@@ -26,6 +28,10 @@ type Options struct {
 	// CacheDisk only; without it snapshots use the directory for
 	// temporary files of the system.
 	Dir string `kong:"-"`
+	// Limiter says what the subjects of the quotas may use, in a file
+	// system that counts. Default: the limits that were set at the
+	// admin endpoint, which are kept with the metadata.
+	Limiter vfs.Limiter `kong:"-"`
 	// Logger gets the log. Default: slog.Default().
 	Logger *slog.Logger `kong:"-"`
 
@@ -63,7 +69,6 @@ type Options struct {
 	ShutdownTimeout time.Duration `help:"How long requests in progress get to finish and to be answered when the server is stopped. Their clients would send them again to the next server, which fails for a rename, a remove or a link that was done. 0 closes the connections at once." default:"10s" env:"NFS4S3_SHUTDOWN_TIMEOUT"`
 	HealthStall     time.Duration `help:"How long a change may wait for S3 before /healthz reports the server as unhealthy." default:"30s" env:"NFS4S3_HEALTH_STALL"`
 	SegmentSize     Size          `help:"Size at which a segment, the unit of upload of file data, is closed." default:"32MiB" env:"NFS4S3_SEGMENT_SIZE"`
-	Capacity        Size          `help:"The size the file system reports to clients (df). It limits nothing: S3 has no limit to report, and a store with one fails writes on its own. Set it to what the store behind an S3 compatible server holds." default:"1PiB" env:"NFS4S3_CAPACITY"`
 	InlineThreshold Size          `help:"Data up to this size is stored with the metadata instead of in a segment: at the head of a file, and anywhere when the writer waits for S3 (not with --async all)." default:"4KiB" env:"NFS4S3_INLINE_THRESHOLD"`
 	InlineLimit     Size          `help:"How much data of one file may gather with the metadata before it is moved to a segment. 0 never moves it." default:"1MiB" env:"NFS4S3_INLINE_LIMIT"`
 

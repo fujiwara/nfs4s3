@@ -57,7 +57,7 @@ func TestCheck(t *testing.T) {
 			t.Fatal(err)
 		}
 		fn(n)
-		commit(t, f, func(b *metastore.Batch) { putInode(b, n) })
+		commit(t, f, func(b *metastore.Batch) { f.env.fs.putInode(b, n) })
 	}
 	check := func(t *testing.T, f *fixture) *CheckReport {
 		t.Helper()

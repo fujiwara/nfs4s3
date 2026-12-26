@@ -40,6 +40,10 @@ type inode struct {
 	// zero when it has none.
 	AttrDir uint64
 	Target  string // of a symbolic link
+	// was is what the inode counts for in the quotas as the metadata
+	// has it: nothing, for an inode that is not stored yet.
+	was charged
+
 	// Verifier is what the client sent with the exclusive create that
 	// made the file, or nil. It is how a repeated request is told from
 	// one that finds a file in its way, also after a restart.
@@ -115,6 +119,7 @@ func decodeInode(ino uint64, b []byte) (*inode, error) {
 	if len(b) > end {
 		n.Verifier = bytes.Clone(b[end:])
 	}
+	n.was = n.charge()
 	return n, nil
 }
 
