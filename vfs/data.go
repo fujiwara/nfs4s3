@@ -94,6 +94,14 @@ func writeChunks(chunks []chunk, off uint64, data []byte) ([]chunk, int64) {
 	return slices.Replace(chunks, from, to, put[:n]...), added
 }
 
+// overlappingChunks returns the part of sorted chunks that has bytes in
+// [off, end): a part of the slice, not a copy.
+func overlappingChunks(chunks []chunk, off, end uint64) []chunk {
+	from := sort.Search(len(chunks), func(i int) bool { return chunks[i].end() > off })
+	to := from + sort.Search(len(chunks)-from, func(i int) bool { return chunks[from+i].off >= end })
+	return chunks[from:to]
+}
+
 // truncateChunks drops the buffered bytes from size on.
 func truncateChunks(chunks []chunk, size uint64) []chunk {
 	out := chunks[:0:0]
@@ -345,6 +353,9 @@ func (fs *FS) Write(ctx context.Context, cred Cred, ino, offset uint64, data []b
 		return ErrBusy
 	}
 
+	// The copy is made before the locks: the writers of a file wait for
+	// each other there.
+	data = slices.Clone(data)
 	fs.bufMu.Lock()
 	b := fs.bufs[ino]
 	if b == nil {
@@ -355,7 +366,7 @@ func (fs *FS) Write(ctx context.Context, cred Cred, ino, offset uint64, data []b
 	// buffer cannot be forgotten as empty in between.
 	b.mu.Lock()
 	fs.bufMu.Unlock()
-	chunks, added := writeChunks(b.dirty, offset, slices.Clone(data))
+	chunks, added := writeChunks(b.dirty, offset, data)
 	fs.setDirty(b, chunks, b.dirtyBytes+added)
 	b.wtime = fs.now()
 	b.mtime = true
@@ -387,7 +398,12 @@ func (fs *FS) wakeFlush() {
 // or write. The owner always may, as on other NFS servers: a client checks
 // permissions when it opens a file, not on every read and write.
 func (fs *FS) checkFile(ctx context.Context, cred Cred, ino uint64, mask uint32) error {
-	defer fs.rlock(ino)()
+	// Without the lock of the inode: a flush holds it while it commits,
+	// which takes a quarter of a second for a file that was written at
+	// tens of thousands of places, and every write of the file would
+	// wait for it. The inode is read in one piece. One that a change
+	// under way has written already is the one that a check a moment
+	// later would have found; nothing is stored by a check.
 	n, err := fs.getInode(ctx, ino)
 	if err != nil {
 		return err
@@ -433,21 +449,26 @@ attempts:
 	for attempt := 0; ; attempt++ {
 		var (
 			buffered [2][]chunk
-			n        *inode
-			extents  []*extent
+			// bufferedEnd is where the buffered writes end.
+			bufferedEnd uint64
+			n           *inode
+			extents     []*extent
 		)
 		for {
 			// Copy the buffered writes before reading the extents. A
 			// flush that completes in between then leaves the data in
 			// both, not in neither.
 			truncations := fs.truncations.Load()
-			buffered = [2][]chunk{}
+			buffered, bufferedEnd = [2][]chunk{}, 0
 			fs.bufMu.Lock()
 			b := fs.bufs[ino]
 			fs.bufMu.Unlock()
 			if b != nil {
+				// Those that the read touches: a file that is
+				// written at random has tens of thousands.
 				b.mu.Lock()
-				buffered = [2][]chunk{slices.Clone(b.flushing), slices.Clone(b.dirty)}
+				buffered = [2][]chunk{slices.Clone(overlappingChunks(b.flushing, offset, end)), slices.Clone(overlappingChunks(b.dirty, offset, end))}
+				bufferedEnd = max(chunksEnd(b.flushing), chunksEnd(b.dirty))
 				b.mu.Unlock()
 			}
 
@@ -483,7 +504,7 @@ attempts:
 			}
 		}
 
-		fileSize := max(n.Size, chunksEnd(buffered[0]), chunksEnd(buffered[1]))
+		fileSize := max(n.Size, bufferedEnd)
 		if offset >= fileSize {
 			return nil, true, nil
 		}
