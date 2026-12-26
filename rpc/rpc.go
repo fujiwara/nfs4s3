@@ -4,6 +4,7 @@ package rpc
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -103,6 +104,12 @@ type Server struct {
 	// the connections are closed.
 	DrainTimeout time.Duration
 
+	// LoneCallTimeout is how long a call that arrived alone holds up the
+	// reading of its connection at most; it is looked at that often, so
+	// it can be twice as long. 0 is 2 ms. With a negative value every
+	// call has a goroutine of its own from the start.
+	LoneCallTimeout time.Duration
+
 	// OnConnect, if set, is called with a new connection before its
 	// first call is read. With an error the connection is closed. The
 	// connection is also closed, under it, when the server stops.
@@ -115,6 +122,111 @@ type Server struct {
 	Logger *slog.Logger
 
 	nextConn atomic.Uint64
+	watch    watch
+}
+
+// loneCall is the call of a connection that the reader of the connection
+// answers itself.
+type loneCall struct {
+	// turn is odd while such a call is under way and the reading of the
+	// connection has not been taken over. Each call has its own number.
+	turn atomic.Uint64
+	// seen is the turn that the watch found at its last look.
+	seen uint64
+	// read reads the connection on. Set before a turn begins.
+	read func()
+}
+
+// watch finds the lone calls that take long, and lets another goroutine
+// read their connections on.
+//
+// It looks at them on a timer of its own instead of one per call: setting a
+// timer wakes a thread as starting a goroutine does. While no connection
+// has had a lone call for some time it sleeps, and the next call wakes it.
+type watch struct {
+	mu      sync.Mutex
+	calls   map[*loneCall]struct{}
+	running bool
+	// busy says that a lone call began since the watch last looked.
+	busy atomic.Bool
+}
+
+// idleLooks is after how many looks without a lone call the watch sleeps.
+const idleLooks = 500
+
+// begin notes that the reader of a connection answers a call itself, and
+// returns the number of that turn. read is what reads the connection on,
+// and interval how often the watch looks.
+func (w *watch) begin(c *loneCall, read func(), interval time.Duration) uint64 {
+	if c.read == nil {
+		c.read = read
+		w.mu.Lock()
+		if w.calls == nil {
+			w.calls = make(map[*loneCall]struct{})
+		}
+		w.calls[c] = struct{}{}
+		w.mu.Unlock()
+	}
+	turn := c.turn.Add(1)
+	if !w.busy.Swap(true) {
+		w.mu.Lock()
+		if !w.running {
+			w.running = true
+			go w.run(interval)
+		}
+		w.mu.Unlock()
+	}
+	return turn
+}
+
+// end ends the turn. It says whether the caller still reads the connection:
+// not when the watch has given that to another goroutine meanwhile.
+func (w *watch) end(c *loneCall, turn uint64) bool {
+	return c.turn.CompareAndSwap(turn, turn+1)
+}
+
+func (w *watch) forget(c *loneCall) {
+	w.mu.Lock()
+	delete(w.calls, c)
+	w.mu.Unlock()
+}
+
+func (w *watch) run(interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for idle := 0; ; {
+		<-ticker.C
+		if w.busy.Swap(false) {
+			idle = 0
+		} else {
+			idle++
+		}
+		w.mu.Lock()
+		if idle >= idleLooks && !w.busy.Load() {
+			// A call that begins from here on finds busy unset
+			// and waits for the lock.
+			w.running = false
+			w.mu.Unlock()
+			return
+		}
+		for c := range w.calls {
+			turn := c.turn.Load()
+			if turn%2 == 0 {
+				continue
+			}
+			if turn != c.seen {
+				// It began since the last look: it gets until
+				// the next one.
+				c.seen = turn
+				idle = 0
+				continue
+			}
+			if c.turn.CompareAndSwap(turn, turn+1) {
+				go c.read()
+			}
+		}
+		w.mu.Unlock()
+	}
 }
 
 func (s *Server) logger() *slog.Logger {
@@ -215,22 +327,53 @@ func (s *Server) serveConn(ctx context.Context, c net.Conn) {
 			c.Close()
 		}
 	}
-	for {
-		record, err := readRecord(r, maxRecord)
-		if err != nil {
-			if !errors.Is(err, io.EOF) && ctx.Err() == nil {
-				log.Warn("closing connection", "error", err)
-			}
-			break
+	call := func(record []byte) {
+		defer func() { <-slots }()
+		if reply := s.handle(callCtx, id, record); reply != nil {
+			write(reply)
 		}
-		slots <- struct{}{}
-		wg.Go(func() {
-			defer func() { <-slots }()
-			if reply := s.handle(callCtx, id, record); reply != nil {
-				write(reply)
-			}
-		})
 	}
+	// One goroutine at a time reads the connection. read is that
+	// goroutine. It returns when the reading has ended, which closes
+	// ended, or when another goroutine has taken the reading over.
+	ended := make(chan struct{})
+	lone := &loneCall{}
+	var read func()
+	read = func() {
+		for {
+			record, err := readRecord(r, maxRecord)
+			if err != nil {
+				if !errors.Is(err, io.EOF) && ctx.Err() == nil {
+					log.Warn("closing connection", "error", err)
+				}
+				close(ended)
+				return
+			}
+			slots <- struct{}{}
+			if r.Buffered() > 0 || s.LoneCallTimeout < 0 {
+				// More calls have arrived: they run side by side.
+				wg.Go(func() { call(record) })
+				continue
+			}
+			// A call that came alone is answered by the goroutine
+			// that read it: starting another one for it wakes a
+			// thread, which takes longer than the call when it is
+			// answered from memory. When the call takes long, the
+			// watch starts a goroutine that reads on, so that the
+			// calls behind it do not wait for it.
+			wg.Add(1)
+			turn := s.watch.begin(lone, read, cmp.Or(s.LoneCallTimeout, 2*time.Millisecond))
+			call(record)
+			replaced := !s.watch.end(lone, turn)
+			wg.Done()
+			if replaced {
+				return
+			}
+		}
+	}
+	read()
+	<-ended
+	s.watch.forget(lone)
 	if ctx.Err() == nil || s.DrainTimeout <= 0 {
 		// The client is gone, or broke the protocol.
 		c.Close()
