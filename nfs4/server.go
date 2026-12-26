@@ -33,6 +33,9 @@ type Config struct {
 	// to be answered when the server stops. See rpc.Server. 0 closes the
 	// connections at once.
 	DrainTimeout time.Duration
+	// LoneCallTimeout is how long a request that arrived alone holds up
+	// the reading of its connection at most; see rpc.Server.
+	LoneCallTimeout time.Duration
 	// LeaseTime is the lease time announced to clients. Default 90
 	// seconds.
 	LeaseTime time.Duration
@@ -477,15 +480,16 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 		}
 	}()
 	srv := &rpc.Server{
-		Program:       Program,
-		Version:       Version,
-		Handler:       s.Handle,
-		OnConnect:     s.connect,
-		OnDisconnect:  func(conn uint64) { s.exports.Delete(conn) },
-		MaxRecordSize: int(s.maxRequestSize()),
-		MaxConcurrent: int(s.cfg.Slots),
-		DrainTimeout:  s.cfg.DrainTimeout,
-		Logger:        s.log,
+		Program:         Program,
+		Version:         Version,
+		Handler:         s.Handle,
+		OnConnect:       s.connect,
+		OnDisconnect:    func(conn uint64) { s.exports.Delete(conn) },
+		MaxRecordSize:   int(s.maxRequestSize()),
+		MaxConcurrent:   int(s.cfg.Slots),
+		DrainTimeout:    s.cfg.DrainTimeout,
+		LoneCallTimeout: s.cfg.LoneCallTimeout,
+		Logger:          s.log,
 	}
 	return srv.Serve(ctx, l)
 }

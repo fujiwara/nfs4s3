@@ -338,7 +338,7 @@ The protocol is implemented in this repository, from RPC and XDR up ([ADR 0004](
 
 - ONC RPC version 2 over TCP with record marking; program 100003, version 4, procedures `NULL` and `COMPOUND`.
 - `AUTH_SYS` and `AUTH_NONE`. Users are the numeric UID and GID the client sends, so access to the port must be restricted, unless the connection was given [credentials](#what-a-connection-gets).
-- Requests of a connection run in parallel, up to the number of slots of a session.
+- Requests of a connection run in parallel, up to the number of slots of a session. One that arrives with no other behind it is answered before the next is read, which is faster for a client that sends one at a time; when it takes more than a few milliseconds, the next are read meanwhile ([ADR 0057](ADR/0057-a-call-that-arrives-alone.md)).
 - `READ` and `WRITE` are up to 1 MiB.
 
 ### COMPOUND and sessions
