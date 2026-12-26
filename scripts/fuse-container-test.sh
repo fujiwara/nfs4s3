@@ -2,9 +2,9 @@
 # The server with a FUSE mount inside a container: it mounts where the
 # container has the device /dev/fuse and the capability to mount, programs
 # of the container use the mount, also those of another user, and the mount
-# goes with the server. A snapshot is made while the mount is in use, and
-# the file system is put back to it. Without the capability the server ends
-# with an error.
+# goes with the server. A snapshot is made while the mount is in use, is
+# mounted beside it, read-only, and the file system is put back to it.
+# Without the capability the server ends with an error.
 #
 # Needs docker, and the network for the package of fusermount3.
 #
@@ -96,7 +96,7 @@ wait $pid
 
 # A snapshot has what programs wrote and synced before it, and the file
 # system is put back to it.
-$SERVE --admin-listen 127.0.0.1:9090 >>/tmp/server.log 2>&1 &
+$SERVE --admin-listen 127.0.0.1:9090 --gc-grace 0s >>/tmp/server.log 2>&1 &
 pid=$!
 for _ in $(seq 300); do
     grep -q " /mnt/fs fuse" /proc/mounts && break
@@ -112,6 +112,79 @@ echo new >/mnt/fs/new
 sync -f /mnt/fs
 $CLI snapshot list | tee /tmp/snapshots
 grep -q "^$snapshot .* complete .* container\$" /tmp/snapshots
+# The snapshot is mounted beside the file system, which goes on: it has the
+# files as they were, takes no change, and a file is copied back from it.
+mkdir -p /mnt/snap
+$CLI serve --snapshot "$snapshot" --fuse-mount /mnt/snap >/tmp/snapshot.log 2>&1 &
+snap_pid=$!
+for _ in $(seq 300); do
+    grep -q " /mnt/snap fuse" /proc/mounts && break
+    kill -0 $snap_pid || { cat /tmp/snapshot.log; exit 1; }
+    sleep 0.1
+done
+grep " /mnt/snap fuse[^ ]* ro," /proc/mounts
+test "$(cat /mnt/snap/state)" = before
+cmp /tmp/big /mnt/snap/big
+test ! -e /mnt/snap/new
+if echo x >/mnt/snap/state; then exit 1; fi
+if touch /mnt/snap/made; then exit 1; fi
+if rm /mnt/snap/big; then exit 1; fi
+test "$(cat /mnt/fs/state)" = after
+cp /mnt/snap/big /mnt/fs/big
+cmp /tmp/big /mnt/fs/big
+echo more >/mnt/fs/more
+sync -f /mnt/fs
+kill $snap_pid
+wait $snap_pid
+if grep " /mnt/snap " /proc/mounts; then exit 1; fi
+# Served again, from what was loaded.
+$CLI serve --snapshot "$snapshot" --fuse-mount /mnt/snap >>/tmp/snapshot.log 2>&1 &
+snap_pid=$!
+for _ in $(seq 300); do
+    grep -q " /mnt/snap fuse" /proc/mounts && break
+    kill -0 $snap_pid || { cat /tmp/snapshot.log; exit 1; }
+    sleep 0.1
+done
+test "$(cat /mnt/snap/state)" = before
+kill $snap_pid
+wait $snap_pid
+test "$(grep -c "loaded the metadata of the snapshot" /tmp/snapshot.log)" = 1
+
+# A snapshot that is deleted while it is mounted: once the garbage
+# collection has run, what only the snapshot had is still listed, reading it
+# fails, and the rest of the mount goes on.
+head -c 2000000 /dev/urandom >/tmp/doomed
+cp /tmp/doomed /mnt/fs/doomed
+sync -f /mnt/fs
+doomed=$(nfs4s3 snapshot create --admin 127.0.0.1:9090 --name doomed)
+rm /mnt/fs/doomed
+sync -f /mnt/fs
+mkdir -p /mnt/doomed
+$CLI serve --snapshot "$doomed" --fuse-mount /mnt/doomed >/tmp/doomed.log 2>&1 &
+snap_pid=$!
+for _ in $(seq 300); do
+    grep -q " /mnt/doomed fuse" /proc/mounts && break
+    kill -0 $snap_pid || { cat /tmp/doomed.log; exit 1; }
+    sleep 0.1
+done
+nfs4s3 snapshot delete --admin 127.0.0.1:9090 "$doomed"
+for _ in 1 2 3; do
+    exec 3<>/dev/tcp/127.0.0.1/9090
+    printf "POST /gc HTTP/1.0\r\n\r\n" >&3
+    cat <&3
+    exec 3<&-
+done
+test "$(stat -c %s /mnt/doomed/doomed)" = 2000000
+if timeout 60 cat /mnt/doomed/doomed >/dev/null 2>/tmp/read.err; then exit 1; fi
+cat /tmp/read.err
+grep -q "Input/output error" /tmp/read.err
+cmp /tmp/big /mnt/doomed/big
+test "$(cat /mnt/doomed/state)" = after
+kill -0 $snap_pid
+grep "operation failed.*object not found" /tmp/doomed.log | tail -n 1
+kill $snap_pid
+wait $snap_pid
+
 # Not while the server has the file system.
 if $CLI snapshot restore --replace "$snapshot"; then exit 1; fi
 kill $pid

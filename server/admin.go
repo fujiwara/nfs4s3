@@ -146,6 +146,10 @@ func (a *admin) runGC(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	stats, err := gc(r.Context())
+	if errors.Is(err, vfs.ErrReadOnly) {
+		http.Error(w, "the view of a snapshot collects no garbage", http.StatusConflict)
+		return
+	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -163,6 +167,9 @@ func snapshotError(w http.ResponseWriter, err error) {
 		code = http.StatusNotFound
 	case errors.Is(err, vfs.ErrNoSnapshots):
 		code = http.StatusNotImplemented
+	case errors.Is(err, vfs.ErrReadOnly):
+		// The view of a snapshot.
+		code = http.StatusConflict
 	}
 	http.Error(w, err.Error(), code)
 }

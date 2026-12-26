@@ -192,7 +192,7 @@ func (fs *FS) Mknod(ctx context.Context, cred Cred, dir uint64, name string, typ
 
 func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n *inode, exclusive bool) (Attr, bool, ChangeInfo, error) {
 	cred = fs.squash(cred)
-	if cred.ReadOnly {
+	if fs.readOnly(cred) {
 		return Attr{}, false, ChangeInfo{}, ErrReadOnly
 	}
 	if err := validName(name); err != nil {
@@ -312,7 +312,7 @@ func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n 
 // Link adds the entry name in a directory for an existing inode.
 func (fs *FS) Link(ctx context.Context, cred Cred, ino, dir uint64, name string) (ChangeInfo, error) {
 	cred = fs.squash(cred)
-	if cred.ReadOnly {
+	if fs.readOnly(cred) {
 		return ChangeInfo{}, ErrReadOnly
 	}
 	if err := validName(name); err != nil {
@@ -477,7 +477,7 @@ const (
 
 func (fs *FS) remove(ctx context.Context, cred Cred, dir uint64, name string, what int) (ChangeInfo, error) {
 	cred = fs.squash(cred)
-	if cred.ReadOnly {
+	if fs.readOnly(cred) {
 		return ChangeInfo{}, ErrReadOnly
 	}
 	if err := validName(name); err != nil {
@@ -632,7 +632,7 @@ func (fs *FS) RenameNoReplace(ctx context.Context, cred Cred, srcDir uint64, src
 
 func (fs *FS) rename(ctx context.Context, cred Cred, srcDir uint64, srcName string, dstDir uint64, dstName string, noReplace bool) (src, dst ChangeInfo, err error) {
 	cred = fs.squash(cred)
-	if cred.ReadOnly {
+	if fs.readOnly(cred) {
 		return src, dst, ErrReadOnly
 	}
 	if err := validName(srcName); err != nil {
@@ -794,7 +794,7 @@ func (fs *FS) isInside(ctx context.Context, dir, ancestor uint64) (bool, error) 
 // SetAttr changes attributes of an inode and returns the new attributes.
 func (fs *FS) SetAttr(ctx context.Context, cred Cred, ino uint64, sa SetAttr) (Attr, error) {
 	cred = fs.squash(cred)
-	if cred.ReadOnly {
+	if fs.readOnly(cred) {
 		return Attr{}, ErrReadOnly
 	}
 	if sa.Size != nil && *sa.Size > MaxFileSize {

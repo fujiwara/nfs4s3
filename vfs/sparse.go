@@ -46,7 +46,7 @@ func (fs *FS) ReadSparse(ctx context.Context, cred Cred, ino, offset uint64, siz
 // reads as zeros and refers to no data any more. The size of the file stays.
 func (fs *FS) Deallocate(ctx context.Context, cred Cred, ino, offset, length uint64) error {
 	cred = fs.squash(cred)
-	if cred.ReadOnly {
+	if fs.readOnly(cred) {
 		return ErrReadOnly
 	}
 	if length == 0 {
@@ -107,7 +107,7 @@ func (fs *FS) Deallocate(ctx context.Context, cred Cred, ino, offset, length uin
 // reserved: the object store has no limit to reserve against.
 func (fs *FS) Allocate(ctx context.Context, cred Cred, ino, offset, length uint64) error {
 	cred = fs.squash(cred)
-	if cred.ReadOnly {
+	if fs.readOnly(cred) {
 		return ErrReadOnly
 	}
 	if length == 0 {

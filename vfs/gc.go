@@ -242,6 +242,11 @@ func (s *gcSegment) ratio() float64 {
 //
 // It can run while the file system is in use. Runs do not overlap.
 func (fs *FS) GC(ctx context.Context, opts GCOptions) (GCStats, error) {
+	if fs.view {
+		// It would take the segments that the file system got since
+		// the snapshot for strays.
+		return GCStats{}, ErrReadOnly
+	}
 	fs.gcMu.Lock()
 	defer fs.gcMu.Unlock()
 	stats, err := fs.gc(ctx, opts)

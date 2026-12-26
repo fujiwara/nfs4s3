@@ -566,6 +566,16 @@ A restore makes the metadata store hold what a snapshot has. It needs the file s
 - The identity of the file system and the key of its file handles are those of the snapshot. Clients have to mount again: the server knows none of them.
 - The file system keeps every snapshot whose objects are all in the bucket, with its holds, also those made after the one it was put back to. A segment that only such a snapshot needs gets a record. What was written after the last snapshot is garbage.
 
+### Serving a snapshot
+
+A snapshot is served, read-only, beside the file system, without a restore ([ADR 0060](ADR/0060-serving-a-snapshot.md)): a view.
+
+- **What it is.** The metadata of the snapshot, loaded into a metadata store of its own, and the segments where they are. The store belongs to the view alone and to no file system: it need not be durable, and it ends no writer. Nothing of the view is in the bucket, and the server of the file system goes on.
+- **It changes nothing in the object store.** A view refuses every change, collects no garbage, and makes and deletes no snapshots. The store says that it is a view, and the file system on it is one whatever it is asked for.
+- **The load.** Once: a store that is the view of the snapshot already is served as it is. A store whose load did not finish is not opened and is loaded again. A store that holds a file system or the view of another snapshot is refused.
+- **Its identity** is its own, made when it is loaded: a client that mounts the file system and the view has two file systems, and the file handles of one are nothing to the other.
+- **What keeps it.** The holds of the snapshot keep the segments. A snapshot that is deleted while it is served takes them away from the view: its names and attributes stay, and reading data that is gone fails.
+
 ### A copy of the bucket
 
 A backup is a copy of the objects under `<fs-id>/seg/` and `<fs-id>/snap/` in another bucket, made by the replication of S3 or by any tool, without the deletions. The metadata replica is not copied: the snapshots have the metadata.
@@ -661,6 +671,7 @@ The inline threshold decides the size of the metadata database, and with it the 
 | `gc` | Runs the garbage collection until nothing is left to do, without serving and without the grace time. It needs the file system for itself: it fails while a server runs, and with `--takeover` that server stops |
 | `snapshot create`, `snapshot delete` | Ask the server that serves the file system, at its admin endpoint, to make or to delete a [snapshot](#snapshots) |
 | `snapshot list` | Lists the snapshots that the bucket has objects of, and whether they are complete. Reads the objects alone |
+| `serve --snapshot` | Serves a [snapshot](#serving-a-snapshot) read-only, beside the server of the file system. Its metadata is loaded once into a file of the local directory, in a directory of its own |
 | `snapshot restore` | Makes the file system what a snapshot has. It needs the file system for itself; where there is one already, it must be told to replace it |
 | `snapshot prune` | In a copy of the bucket, deletes the snapshots beyond those to keep and the segments that they alone needed |
 

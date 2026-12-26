@@ -373,6 +373,9 @@ const holdBatch = 4096
 //
 // The file system goes on meanwhile. One snapshot is made at a time.
 func (fs *FS) CreateSnapshot(ctx context.Context, name string) (snap Snapshot, err error) {
+	if fs.view {
+		return snap, ErrReadOnly
+	}
 	viewer, ok := fs.meta.(metastore.Viewer)
 	if !ok {
 		return snap, ErrNoSnapshots
@@ -641,6 +644,9 @@ func (fs *FS) Snapshots(ctx context.Context) ([]Snapshot, error) {
 // DeleteSnapshot deletes a snapshot. The segments that only it needed go
 // with the next runs of the garbage collection.
 func (fs *FS) DeleteSnapshot(ctx context.Context, id segment.ID) error {
+	if fs.view {
+		return ErrReadOnly
+	}
 	fs.snapMu.Lock()
 	defer fs.snapMu.Unlock()
 	v, err := fs.meta.Get(ctx, snapshotKey(id))

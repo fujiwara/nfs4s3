@@ -329,6 +329,11 @@ type FS struct {
 
 	// flights tells the GC which segments it must leave alone.
 	flights *flights
+	// view says that the file system is a view of the snapshot viewID:
+	// it changes nothing.
+	view   bool
+	viewID segment.ID
+
 	// snapMu is held while a snapshot is made or deleted.
 	snapMu sync.Mutex
 	// snapshotStep, if set, is told how far the making or the deleting
@@ -431,15 +436,27 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 		syncer:       syncer,
 		flights:      newFlights(),
 	}
+	// The view of a snapshot has the objects of a file system that is
+	// not its own, and must leave them alone.
+	if v, err := meta.Get(ctx, keyView); err != nil {
+		return nil, err
+	} else if v != nil {
+		if fs.viewID, err = segment.ParseID(string(v)); err != nil {
+			return nil, fmt.Errorf("%w: snapshot of the view", ErrCorrupt)
+		}
+		fs.view, fs.objs = true, readOnlyObjects{objs}
+	}
 	fs.packer = newPacker(fs, opts.Uploaders, opts.GroupCommitWindow)
 	// A snapshot that the server before left half made keeps the garbage
 	// collection from deleting. A run of it tries again.
-	if err := fs.cleanSnapshots(ctx); err != nil && !errors.Is(err, metastore.ErrReadOnly) {
-		opts.Logger.Warn("could not take away an unfinished snapshot", "error", err)
+	if !fs.view {
+		if err := fs.cleanSnapshots(ctx); err != nil && !errors.Is(err, metastore.ErrReadOnly) {
+			opts.Logger.Warn("could not take away an unfinished snapshot", "error", err)
+		}
 	}
 	fs.bg, fs.stop = context.WithCancel(context.Background())
 	fs.wg.Go(func() { fs.flushLoop(fs.bg) })
-	if opts.GCInterval > 0 {
+	if opts.GCInterval > 0 && !fs.view {
 		fs.wg.Go(func() { fs.gcLoop(fs.bg) })
 	}
 	return fs, nil

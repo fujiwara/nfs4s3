@@ -235,6 +235,12 @@ func New(fs *vfs.FS, dir string, opts Options) (*Mount, error) {
 	if opts.NoWritebackCache {
 		caps &^= fuse.CAP_WRITEBACK_CACHE
 	}
+	options := []string{"default_permissions"}
+	if _, view := fs.View(); view {
+		// The view of a snapshot changes nothing: the kernel says so
+		// before it asks.
+		options = append(options, "ro")
+	}
 	server, err := fuse.NewServer(f, dir, &fuse.MountOptions{
 		// Others than the one who mounts: only root may allow them,
 		// unless /etc/fuse.conf says otherwise.
@@ -244,7 +250,7 @@ func New(fs *vfs.FS, dir string, opts Options) (*Mount, error) {
 		MaxWrite:   1 << 20,
 		// The kernel checks the mode bits, the owner and the sticky bit
 		// before it asks.
-		Options:           []string{"default_permissions"},
+		Options:           options,
 		ExtraCapabilities: caps,
 		Debug:             opts.Debug,
 	})
@@ -373,7 +379,13 @@ func (f *FS) do(cancel <-chan struct{}, op func(ctx context.Context) error) fuse
 			f.opts.OnFenced()
 		}
 		if !errors.Is(err, vfs.ErrBusy) && !errors.Is(err, vfs.ErrUnavailable) {
-			return status(err)
+			st := status(err)
+			// An error that has no errno of its own: the program
+			// gets EIO, and the log says what it was.
+			if st == fuse.EIO && f.opts.Logger != nil && !errors.Is(err, metastore.ErrFenced) {
+				f.opts.Logger.Error("fuse: operation failed", "error", err)
+			}
+			return st
 		}
 		select {
 		case <-cancel:

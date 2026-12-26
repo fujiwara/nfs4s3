@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -318,6 +319,13 @@ const (
 // A restore that is interrupted leaves a file system that cannot be opened
 // (ErrRestoring) until it is restored again.
 func RestoreSnapshot(ctx context.Context, meta metastore.Store, objs objstore.Store, id segment.ID, opts RestoreOptions) (RestoreStats, error) {
+	return restoreSnapshot(ctx, meta, objs, id, opts, false)
+}
+
+// restoreSnapshot restores a snapshot, or loads a view of it: the metadata
+// alone, in a store of its own, with another identity (LoadSnapshotView).
+// For a view that the store has already it returns no keys.
+func restoreSnapshot(ctx context.Context, meta metastore.Store, objs objstore.Store, id segment.ID, opts RestoreOptions, view bool) (RestoreStats, error) {
 	var stats RestoreStats
 	if opts.FSID == "" {
 		return stats, errors.New("vfs: file system ID is required")
@@ -330,7 +338,27 @@ func RestoreSnapshot(ctx context.Context, meta metastore.Store, objs objstore.St
 	if err != nil {
 		return stats, err
 	}
-	if format != nil && restoring == nil && !opts.Replace {
+	marker := []byte(id.String())
+	if view {
+		marker = viewRestoring(id)
+		held, err := meta.Get(ctx, keyView)
+		if err != nil {
+			return stats, err
+		}
+		switch {
+		case restoring != nil && !bytes.HasPrefix(restoring, []byte("view ")):
+			// Not a store of a view: loading would destroy what a
+			// restore can still make whole.
+			return stats, fmt.Errorf("%w: the metadata store is that of a file system, and not one for a view", ErrExist)
+		case restoring != nil:
+		case string(held) == id.String():
+			return stats, nil
+		case held != nil:
+			return stats, fmt.Errorf("%w: the metadata store is the view of snapshot %s", ErrExist, held)
+		case format != nil:
+			return stats, fmt.Errorf("%w: the metadata store is that of a file system, and not one for a view", ErrExist)
+		}
+	} else if format != nil && restoring == nil && !opts.Replace {
 		return stats, fmt.Errorf("%w: the metadata store already holds a file system", ErrExist)
 	}
 
@@ -401,7 +429,7 @@ func RestoreSnapshot(ctx context.Context, meta metastore.Store, objs objstore.St
 
 	// From here on the store holds no file system until the end.
 	var batch metastore.Batch
-	batch.Put(keyRestoring, []byte(id.String()))
+	batch.Put(keyRestoring, marker)
 	if err := meta.Commit(ctx, &batch); err != nil {
 		return stats, err
 	}
@@ -437,6 +465,13 @@ func RestoreSnapshot(ctx context.Context, meta metastore.Store, objs objstore.St
 		return err
 	}
 	put := func(key, value []byte) error {
+		if view && bytes.Equal(key, keyIdentity) {
+			// The view is another file system to its clients, with
+			// file handles of its own: one client can have both.
+			value = make([]byte, identitySize)
+			// crypto/rand.Read never fails.
+			_, _ = rand.Read(value)
+		}
 		batch.Put(key, value)
 		size += len(key) + len(value)
 		return flush(false)
@@ -455,8 +490,13 @@ func RestoreSnapshot(ctx context.Context, meta metastore.Store, objs objstore.St
 	// snapshot needs is one the restored metadata does not know: it
 	// gets a record, or the garbage collection would take its object
 	// for a stray.
+	if view {
+		if err := put(keyView, []byte(id.String())); err != nil {
+			return stats, err
+		}
+	}
 	for _, s := range b.snapshots {
-		if !s.Complete() {
+		if view || !s.Complete() {
 			continue
 		}
 		stats.Snapshots++
