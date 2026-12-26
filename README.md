@@ -114,7 +114,7 @@ $ nfs4s3 --bucket my-bucket --fs-id fs1 serve --export-root /projects/a --export
 
 - Clients reach nothing above `--export-root`, whatever file handle they send, and are the user of `--export-uid` and `--export-gid`, whatever they send.
 - Every connection gets the same, and anyone who reaches the port connects: this limits what a client can do, not who is one. A command of its own can decide [for each connection](#nfs-behind-tls-and-a-part-of-the-file-system-for-each-client), behind TLS.
-- The directory must exist when the server starts. Only one server has a file system, also when it is read-only.
+- The directory must exist when the server starts. Only one server has a file system, also when it is read-only; a [snapshot](#getting-files-back-from-a-snapshot) is served beside it.
 - Clients mount again after the server is started with other values of these: they are other clients then, and with another root their file handles are of no use. UID 0 is mapped to 65534 unless `--no-root-squash` is given.
 
 `--dir` names a local directory for the working copy of the metadata and for the cache of file data (default: a directory in the user's cache directory). Its content is replaced at every start, so it needs no backup.
@@ -171,6 +171,22 @@ $ nfs4s3 --bucket my-bucket --fs-id fs1 snapshot restore --replace 0193f8a1c2d45
 ```
 
 It replaces the metadata and copies no data. What was written after the snapshot is gone, except for what later snapshots have: those stay, and can be restored in turn. Clients have to mount again. If the restore is interrupted, the file system cannot be served until it is run again.
+
+#### Getting files back from a snapshot
+
+A snapshot is served by a server of its own, read-only, while the server of the file system goes on. Mount both and copy what you need:
+
+```console
+$ nfs4s3 --bucket my-bucket --fs-id fs1 serve --snapshot 0193f8a1c2d45e6f8a9b0c1d2e3f4a5b --listen 0.0.0.0:2050
+$ mount -t nfs4 -o vers=4.1,port=2050,ro server:/ /mnt/snapshot
+$ cp -a /mnt/snapshot/project/report.txt /mnt/fs/project/
+```
+
+- `--fuse-mount DIR` mounts the snapshot on this host instead, as for the file system.
+- It changes nothing in the bucket, and needs no `--takeover`: it is not the server of the file system. Every change by a client fails as on a read-only file system.
+- The first start loads the metadata of the snapshot into `--dir`, under `snapshots/<id>/`: about seven seconds and 110 MB for a million keys, where a file is about three keys. A later start uses what is there. Remove that directory when the snapshot is no longer served.
+- The snapshot keeps the data. Do not delete it while it is served: the garbage collection then deletes the data, and reads fail.
+- To clients it is another file system than the one it is a snapshot of.
 
 #### A backup in another bucket
 
@@ -290,6 +306,7 @@ $ curl -X POST http://127.0.0.1:9090/promote    # or: kill -USR1 <pid>
 | `--export-root` | | Serve this directory of the file system as the root; clients reach nothing above it. NFS only |
 | `--export-uid`, `--export-gid` | | Act as this user for every request, whatever the client sends. NFS only |
 | `--read-only` | off | Refuse every change by clients. NFS only |
+| `--snapshot` | | Serve the file system as this [snapshot](#getting-files-back-from-a-snapshot) has it, read-only, beside the server of the file system |
 | `--takeover` | off | Take the file system over although its server has not stopped, which stops it if it still runs. Needed after a server was killed and is started on another node. Also for `gc` and `init` |
 | `--node-id` | the name of the host | A name for where the server runs, such as a UUID kept on the host. After a kill, a start with the same name needs no `--takeover`. Set it where the name of the host changes or is shared, as in containers |
 | `--async` | `none` | Which changes are acknowledged before they are in S3; see [Acknowledging before S3 has it](#acknowledging-before-s3-has-it) |
@@ -366,6 +383,7 @@ err := server.Serve(ctx, opts, func(ctx context.Context, env *server.Env) (*serv
 - Neither `server` nor the packages of the two interfaces import an implementation of a store: such a command is built without the AWS SDK, SQLite and Litestream.
 - The file system is created with `vfs.Mkfs`, checked with `vfs.Check` and collected with `(*vfs.FS).GC`.
 - [Snapshots](#snapshots-and-backup) need a metadata store that implements `metastore.Viewer`: one that can be read as it is at one moment while it goes on. The admin endpoint makes them; `vfs.BucketSnapshots`, `vfs.RestoreSnapshot` and `vfs.PruneBucket` are what the commands of `nfs4s3` call.
+- A snapshot is served with `Snapshot` of `server.Options` set (`--snapshot`). The function that opens the stores then returns, as the metadata store, one for the view alone: empty, or left by an earlier start. Any `metastore.Store` will do; it need not be durable, nor end a writer, nor implement `metastore.Viewer`. `sqlitestore.OpenLocal` is the one of `nfs4s3`.
 - The standby, `--takeover` and the look for a server that has not stopped, and `fsck` on a copy of the metadata are parts of the store on SQLite. Such a command does not have them.
 
 [examples/pebble-localdir](examples/pebble-localdir) is such a command: a file system on the local disk, with the metadata in Pebble and the data in files of a directory. It is a module of its own.
@@ -418,9 +436,10 @@ $ make test-linux-client  # mount the server from a Linux VM and run git on it
 $ make test-pynfs         # run the pynfs NFSv4.1 protocol tests against the server
 $ make test-linux-client CLIENT=alma-9  # the same with another distribution
 $ make test-linux-export  # mount parts of one file system behind TLS, by client certificate, from the Linux VM
+$ make test-linux-snapshot  # serve a snapshot beside the file system and mount both from the Linux VM
 $ make test-fuse-samba    # share a FUSE mount with Samba in the Linux VM and use the share with smbclient
 $ make test-fuse-soak     # work on a FUSE mount in the Linux VM for SOAK_SECONDS while the server is killed again and again
-$ make test-fuse-container # mount through FUSE inside a container, with a snapshot and its restore; needs docker only
+$ make test-fuse-container # mount through FUSE inside a container, with a snapshot, its mount and its restore; needs docker only
 $ make test-freebsd-client  # the same from a FreeBSD VM
 $ make test-macos-client  # the same on a Mac, with its own client
 $ make test-pjdfstest     # run pjdfstest (POSIX semantics) on a mount in the Linux VM

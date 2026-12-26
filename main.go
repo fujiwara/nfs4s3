@@ -19,6 +19,7 @@ import (
 	"github.com/fujiwara/nfs4s3/metastore/sqlitestore"
 	"github.com/fujiwara/nfs4s3/objstore"
 	"github.com/fujiwara/nfs4s3/objstore/s3store"
+	"github.com/fujiwara/nfs4s3/segment"
 	"github.com/fujiwara/nfs4s3/server"
 	"github.com/fujiwara/nfs4s3/vfs"
 )
@@ -470,6 +471,9 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) error {
 		return err
 	}
 	opts.Dir = dir
+	if opts.Snapshot != "" {
+		return cli.serveSnapshot(ctx, opts)
+	}
 	return server.Serve(ctx, opts, func(ctx context.Context, env *server.Env) (*server.Stores, error) {
 		objs, storeOpts, err := cli.storeOptions(ctx, env)
 		if err != nil {
@@ -488,5 +492,44 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) error {
 			Objects:   objs,
 			MetaStats: func() server.MetaStats { return server.MetaStats(meta.Stats()) },
 		}, nil
+	})
+}
+
+// serveSnapshot serves a snapshot of the file system in the bucket: its
+// metadata in a file of the local directory, which is loaded once and kept,
+// and the segments where they are. It is not the server of the file system,
+// and does not look for one.
+func (cli *CLI) serveSnapshot(ctx context.Context, opts server.Options) error {
+	id, err := segment.ParseID(opts.Snapshot)
+	if err != nil {
+		return fmt.Errorf("--snapshot %q: not the ID of a snapshot", opts.Snapshot)
+	}
+	if cli.Serve.Standby || cli.Takeover {
+		return errors.New("--standby and --takeover are for the server of the file system: a snapshot is served beside it")
+	}
+	// A directory of its own, for the metadata and for the cache on
+	// disk: the server of the file system may run on this host with the
+	// same --dir.
+	opts.Dir = filepath.Join(opts.Dir, "snapshots", id.String())
+	if err := os.MkdirAll(opts.Dir, 0o700); err != nil {
+		return err
+	}
+	return server.Serve(ctx, opts, func(ctx context.Context, env *server.Env) (*server.Stores, error) {
+		s3, err := cli.openObjects(ctx, env.ObserveAttempt)
+		if err != nil {
+			return nil, err
+		}
+		var objs objstore.Store = s3
+		if env.ObserveRequest != nil {
+			objs = objstore.NewObserved(s3, env.ObserveRequest)
+		}
+		meta, err := sqlitestore.OpenLocal(ctx, filepath.Join(opts.Dir, "meta"))
+		if errors.Is(err, sqlitestore.ErrInUse) {
+			return nil, fmt.Errorf("snapshot %s is served by another process with this --dir: %w", id, err)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &server.Stores{Meta: meta, Objects: objs}, nil
 	})
 }

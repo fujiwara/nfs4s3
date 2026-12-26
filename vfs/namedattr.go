@@ -30,7 +30,7 @@ const MaxNamedAttrs = 1024
 // change the attributes; otherwise the result is ErrNotExist.
 func (fs *FS) OpenAttr(ctx context.Context, cred Cred, ino uint64, create bool) (Attr, error) {
 	cred = fs.squash(cred)
-	if create && cred.ReadOnly {
+	if create && fs.readOnly(cred) {
 		return Attr{}, ErrReadOnly
 	}
 	dir, err := func() (uint64, error) {

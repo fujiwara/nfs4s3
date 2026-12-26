@@ -190,7 +190,7 @@ func (fs *FS) SetXattr(ctx context.Context, cred Cred, ino uint64, name string, 
 
 func (fs *FS) setXattr(ctx context.Context, cred Cred, ino uint64, name string, value []byte, mode XattrMode) (ChangeInfo, error) {
 	cred = fs.squash(cred)
-	if cred.ReadOnly {
+	if fs.readOnly(cred) {
 		return ChangeInfo{}, ErrReadOnly
 	}
 	if len(value) > MaxXattrValue {
@@ -236,7 +236,7 @@ func (fs *FS) RemoveXattr(ctx context.Context, cred Cred, ino uint64, name strin
 
 func (fs *FS) removeXattr(ctx context.Context, cred Cred, ino uint64, name string) (ChangeInfo, error) {
 	cred = fs.squash(cred)
-	if cred.ReadOnly {
+	if fs.readOnly(cred) {
 		return ChangeInfo{}, ErrReadOnly
 	}
 	if cinfo, done, err := fs.onceChange(ctx); err != nil || done {

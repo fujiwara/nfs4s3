@@ -20,6 +20,7 @@ import (
 	"github.com/fujiwara/nfs4s3/blockcache"
 	"github.com/fujiwara/nfs4s3/metastore"
 	"github.com/fujiwara/nfs4s3/objstore"
+	"github.com/fujiwara/nfs4s3/segment"
 	"github.com/fujiwara/nfs4s3/vfs"
 )
 
@@ -121,6 +122,15 @@ func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (
 		return err
 	}
 	async := map[string]vfs.Async{"namespace": vfs.AsyncNamespace, "all": vfs.AsyncAll}[opts.Async]
+	var snapshot segment.ID
+	if opts.Snapshot != "" {
+		if snapshot, err = segment.ParseID(opts.Snapshot); err != nil {
+			return fmt.Errorf("--snapshot %q: not the ID of a snapshot", opts.Snapshot)
+		}
+		if async != vfs.AsyncNone {
+			return errors.New("--async is for a file system that is written: a snapshot is not")
+		}
+	}
 	if async != vfs.AsyncNone {
 		if opts.AsyncInterval <= 0 {
 			return errors.New("--async-interval must be positive")
@@ -217,6 +227,20 @@ func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (
 	defer func() {
 		err = errors.Join(err, meta.Close(shutdown))
 	}()
+	if opts.Snapshot != "" {
+		// The metadata store is one for the view, which the file
+		// system then is: one that holds a file system is refused.
+		start := time.Now()
+		stats, err := vfs.LoadSnapshotView(ctx, meta, objs, snapshot, vfs.ViewOptions{FSID: opts.FSID, TempDir: opts.Dir})
+		if err != nil {
+			return fmt.Errorf("snapshot %s: %w", snapshot, err)
+		}
+		if stats.Loaded {
+			logger.Info("loaded the metadata of the snapshot", "snapshot", snapshot.String(),
+				"keys", stats.Keys, "segments", stats.Segments, "seconds", time.Since(start).Seconds())
+		}
+		logger.Info("serving a snapshot: read-only, and nothing in the object store is changed", "snapshot", snapshot.String())
+	}
 	flush := opts.FlushInterval
 	if flush <= 0 {
 		flush = -1

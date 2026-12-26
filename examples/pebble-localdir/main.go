@@ -132,6 +132,10 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) error {
 	opts := cli.Serve.Options
 	opts.FSID, opts.Bucket, opts.Logger = cli.FSID, cli.Dir, logger
 	opts.Dir = cli.Dir // the cache of data goes below cache/
+	if opts.Snapshot != "" {
+		// The store cannot show itself at one moment, so there are none.
+		return errors.New("--snapshot: a file system of this command has no snapshots")
+	}
 	// With --async the metadata store acknowledges before the disk has
 	// the change, for as long as the flag says.
 	var lazy time.Duration

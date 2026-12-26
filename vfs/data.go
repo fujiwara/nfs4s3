@@ -329,7 +329,7 @@ func (b *broadcast) signal() {
 // returns.
 func (fs *FS) Write(ctx context.Context, cred Cred, ino, offset uint64, data []byte, sync bool) error {
 	cred = fs.squash(cred)
-	if cred.ReadOnly {
+	if fs.readOnly(cred) {
 		return ErrReadOnly
 	}
 	if len(data) == 0 {

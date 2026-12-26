@@ -108,6 +108,10 @@ jobs:
             id: linux-export
             target: test-linux-export
             timeout: 30
+          - name: Snapshot beside the file system (Linux client)
+            id: linux-snapshot
+            target: test-linux-snapshot
+            timeout: 30
           - name: Connectathon
             id: cthon
             target: test-cthon

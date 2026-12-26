@@ -176,6 +176,9 @@ type Server struct {
 	log   *slog.Logger
 	state *stateTable
 
+	// view says that the file system is the view of a snapshot, which
+	// refuses every change.
+	view bool
 	// writeVerifier changes with every start of the server, which tells
 	// clients that unstable writes they did not commit may be lost.
 	writeVerifier verifier
@@ -265,6 +268,8 @@ func NewServer(fs *vfs.FS, cfg Config) *Server {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	// The view of a snapshot changes nothing, whoever asks.
+	_, view := fs.View()
 	s := &Server{
 		fs:        fs,
 		cfg:       cfg,
@@ -273,6 +278,7 @@ func NewServer(fs *vfs.FS, cfg Config) *Server {
 		recorded:  make(map[string]bool),
 		recovered: make(chan struct{}),
 		owner:     fmt.Sprintf("nfs4s3-%016x", fs.ID()),
+		view:      view,
 		whole:     &export{root: vfs.RootIno, handles: fs.Handles()},
 	}
 	// crypto/rand.Read never fails.
@@ -602,7 +608,7 @@ func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.Acce
 	default:
 		c.cred = vfs.Cred{UID: nobody, GID: nobody}
 	}
-	c.cred.ReadOnly = c.export.readOnly
+	c.cred.ReadOnly = c.export.readOnly || s.view
 	e := c.e
 	e.Uint32(OK)
 	e.Opaque(tag)

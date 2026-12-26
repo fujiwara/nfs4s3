@@ -41,6 +41,8 @@ type Options struct {
 	ExportGID  *uint32 `name:"export-gid" help:"Act as this GID for every request, whatever the client sends. Needs --export-uid. NFS only." placeholder:"GID" env:"NFS4S3_EXPORT_GID"`
 	ReadOnly   bool    `name:"read-only" help:"Refuse every change by clients. NFS only." env:"NFS4S3_READ_ONLY"`
 
+	Snapshot string `help:"Serve the file system as this snapshot has it, read-only, instead of the file system. The server of the file system goes on, and nothing in the bucket is changed. The metadata of the snapshot is loaded once, into a store that the command keeps on this host." placeholder:"ID" env:"NFS4S3_SNAPSHOT"`
+
 	Async         string        `help:"Which changes are acknowledged before they are in S3, where a crash loses the latest of them. namespace: creating, removing, renaming and changing attributes, which reach S3 within --async-interval; fsync still waits for S3. all: also writes and fsync, which reach S3 within --flush-interval." enum:"none,namespace,all" default:"none" env:"NFS4S3_ASYNC"`
 	AsyncInterval time.Duration `help:"With --async, how long a change of the namespace may wait for its upload." default:"1s" env:"NFS4S3_ASYNC_INTERVAL"`
 

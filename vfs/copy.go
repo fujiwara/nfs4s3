@@ -40,7 +40,7 @@ const (
 // may or may not be in it.
 func (fs *FS) Copy(ctx context.Context, cred Cred, src, srcOff, dst, dstOff, count uint64) (uint64, error) {
 	cred = fs.squash(cred)
-	if cred.ReadOnly {
+	if fs.readOnly(cred) {
 		return 0, ErrReadOnly
 	}
 	for _, check := range []struct {

@@ -457,7 +457,7 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 			s.closeDBs()
 		}
 	}()
-	if s.wdb, err = openSQL(dbPath, false); err != nil {
+	if s.wdb, err = openSQL(dbPath, false, replicated); err != nil {
 		return nil, err
 	}
 	s.wdb.SetMaxOpenConns(1)
@@ -504,7 +504,7 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 	}
 	s.lsOpen = true
 
-	if s.rdb, err = openSQL(dbPath, true); err != nil {
+	if s.rdb, err = openSQL(dbPath, true, replicated); err != nil {
 		return nil, err
 	}
 	s.rq = &prepared{db: s.rdb}
@@ -779,14 +779,17 @@ INSERT INTO writer (id, generation) VALUES (1, ?1)
 ON CONFLICT (id) DO UPDATE SET generation = ?1
 `
 
-func openSQL(dbPath string, readOnly bool) (*sql.DB, error) {
+// replicated is how the file of a store with a replica is written: the local
+// files are a cache of the replica, which every start throws away, and
+// nothing reads them after a crash. So a commit need not reach the disk,
+// only Litestream, which reads the files.
+const replicated = "off"
+
+func openSQL(dbPath string, readOnly bool, synchronous string) (*sql.DB, error) {
 	q := url.Values{}
 	q.Add("_pragma", "busy_timeout(5000)")
 	q.Add("_pragma", "journal_mode(wal)")
-	// The local files are a cache of the replica, which every start
-	// throws away: nothing reads them after a crash. So a commit need
-	// not reach the disk, only Litestream, which reads the files.
-	q.Add("_pragma", "synchronous(off)")
+	q.Add("_pragma", "synchronous("+synchronous+")")
 	if readOnly {
 		q.Add("_pragma", "query_only(1)")
 	} else {
@@ -1437,15 +1440,8 @@ func (s *Store) apply(requests []*commitRequest) error {
 		if req.batch == nil {
 			continue
 		}
-		for _, op := range req.batch.Ops() {
-			if op.Delete {
-				_, err = tx.ExecContext(ctx, `DELETE FROM kv WHERE key = ?`, op.Key)
-			} else {
-				_, err = tx.ExecContext(ctx, `INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value`, op.Key, op.Value)
-			}
-			if err != nil {
-				return fmt.Errorf("sqlitestore: apply batch: %w", err)
-			}
+		if err := applyBatch(ctx, tx, req.batch); err != nil {
+			return err
 		}
 	}
 	if err := tx.Commit(); err != nil {

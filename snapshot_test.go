@@ -5,15 +5,21 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/fujiwara/nfs4s3/internal/testutil/s3test"
+	"github.com/fujiwara/nfs4s3/metastore/sqlitestore"
 	"github.com/fujiwara/nfs4s3/objstore"
 	"github.com/fujiwara/nfs4s3/segment"
+	"github.com/fujiwara/nfs4s3/server"
 	"github.com/fujiwara/nfs4s3/vfs"
 )
 
@@ -299,4 +305,219 @@ func TestAdminURL(t *testing.T) {
 	if _, err := adminURL("nowhere", "/snapshots"); err == nil {
 		t.Error("an address without a port was accepted")
 	}
+}
+
+// captureFrontend is a front end that hands the file system to the test.
+type captureFrontend struct{ fs chan *vfs.FS }
+
+func (c captureFrontend) Serve(ctx context.Context, fs *vfs.FS, _ *server.Env) error {
+	c.fs <- fs
+	<-ctx.Done()
+	return nil
+}
+
+// messages is a log handler that keeps the messages.
+type messages struct {
+	slog.Handler
+	mu   sync.Mutex
+	seen []string
+}
+
+func (m *messages) Enabled(context.Context, slog.Level) bool { return true }
+
+func (m *messages) Handle(_ context.Context, r slog.Record) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.seen = append(m.seen, r.Message)
+	return nil
+}
+
+func (m *messages) count(msg string) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, s := range m.seen {
+		if s == msg {
+			n++
+		}
+	}
+	return n
+}
+
+// TestServeSnapshot serves a snapshot beside the server of the file system:
+// it has the files as they were, refuses changes, and leaves the bucket as
+// it is.
+func TestServeSnapshot(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	ctx := t.Context()
+	cli := newAdminCLI(t, "fs-view")
+	var out bytes.Buffer
+	cli.Snapshot.out = &out
+	first := bytes.Repeat([]byte("first "), 20_000)
+	second := bytes.Repeat([]byte("second "), 20_000)
+	withFS(t, cli, func(fs *vfs.FS) { writeFile(t, fs, "a", first) })
+
+	// The server of the file system, which makes the snapshot and then
+	// goes on.
+	live := func() (admin string, stop func()) {
+		t.Helper()
+		serveCtx, cancel := context.WithCancel(ctx)
+		adminAddr := make(chan net.Addr, 1)
+		serving := cli
+		serving.Serve.AdminListen = "127.0.0.1:0"
+		serving.Serve.OnAdminListen = func(a net.Addr) { adminAddr <- a }
+		_, wait := startServe(t, serveCtx, serving)
+		return (<-adminAddr).String(), func() {
+			t.Helper()
+			cancel()
+			if err := wait(); err != nil {
+				t.Fatalf("the server of the file system: %v", err)
+			}
+		}
+	}
+	admin, stop := live()
+	cli.Snapshot.Create = SnapshotCreateCmd{AdminFlag: AdminFlag{Admin: admin}}
+	if err := cli.snapshotCreate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	id := strings.TrimSpace(out.String())
+	stop()
+	withFS(t, cli, func(fs *vfs.FS) {
+		writeFile(t, fs, "a", second)
+		writeFile(t, fs, "b", second)
+	})
+	_, stop = live()
+
+	objs, err := cli.openObjects(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The objects of the data and of the snapshots, with their sizes.
+	objects := func() []string {
+		t.Helper()
+		var keys []string
+		for _, prefix := range []string{cli.FSID + "/seg/", cli.FSID + "/snap/"} {
+			for info, err := range objs.List(ctx, prefix) {
+				if err != nil {
+					t.Fatal(err)
+				}
+				keys = append(keys, fmt.Sprintf("%s %d", info.Key, info.Size))
+			}
+		}
+		return keys
+	}
+	before := objects()
+
+	// view serves the snapshot until its stop is called, which returns
+	// what serving returned.
+	log := &messages{Handler: slog.DiscardHandler}
+	view := func(change func(*CLI)) (*vfs.FS, string, func() error) {
+		t.Helper()
+		serveCtx, cancel := context.WithCancel(ctx)
+		front := captureFrontend{fs: make(chan *vfs.FS, 1)}
+		adminAddr := make(chan net.Addr, 1)
+		serving := cli
+		serving.Serve.Snapshot = id
+		serving.Serve.Frontend = front
+		serving.Serve.CacheMemory, serving.Serve.CacheDisk = 16<<20, 16<<20
+		serving.Serve.AdminListen = "127.0.0.1:0"
+		serving.Serve.OnAdminListen = func(a net.Addr) { adminAddr <- a }
+		if change != nil {
+			change(&serving)
+		}
+		done := make(chan error, 1)
+		go func() { done <- serving.serve(serveCtx, slog.New(log)) }()
+		stop := func() error {
+			cancel()
+			return <-done
+		}
+		select {
+		case fs := <-front.fs:
+			return fs, (<-adminAddr).String(), stop
+		case err := <-done:
+			cancel()
+			return nil, "", func() error { return err }
+		}
+	}
+	const loaded = "loaded the metadata of the snapshot"
+	fs, viewAdmin, stopView := view(nil)
+	if fs == nil {
+		t.Fatalf("serving the snapshot: %v", stopView())
+	}
+	if got, ok := fs.View(); !ok || got.String() != id {
+		t.Errorf("View: %s, %t", got, ok)
+	}
+	if got := readFile(t, fs, "a"); !bytes.Equal(got, first) {
+		t.Errorf("a in the snapshot: %d bytes, starting with %q", len(got), got[:min(len(got), 12)])
+	}
+	if got := readFile(t, fs, "b"); got != nil {
+		t.Errorf("b, which was made after the snapshot, is in it: %d bytes", len(got))
+	}
+	if _, _, _, err := fs.Create(ctx, vfs.Cred{}, vfs.RootIno, "new", 0o644, false); !errors.Is(err, vfs.ErrReadOnly) {
+		t.Errorf("Create in the snapshot: %v", err)
+	}
+	for _, path := range []string{"/gc", "/snapshots"} {
+		if _, err := askAdmin(ctx, "POST", viewAdmin, path, nil); err == nil || !strings.Contains(err.Error(), "409") {
+			t.Errorf("POST %s to the server of the snapshot: %v", path, err)
+		}
+	}
+	if n := log.count(loaded); n != 1 {
+		t.Errorf("the metadata was loaded %d times", n)
+	}
+	// One server of a snapshot with a local directory.
+	if fs, _, stop := view(nil); fs != nil {
+		_ = stop()
+		t.Error("a second server of the snapshot with the same directory started")
+	} else if err := stop(); !errors.Is(err, sqlitestore.ErrInUse) {
+		t.Errorf("a second server of the snapshot with the same directory: %v", err)
+	}
+	if err := stopView(); err != nil {
+		t.Fatalf("the server of the snapshot: %v", err)
+	}
+
+	// What was loaded is kept, also by the server of the file system,
+	// which starts with the same local directory and empties its own.
+	stop()
+	_, stop = live()
+	fs, _, stopView = view(nil)
+	if fs == nil {
+		t.Fatalf("serving the snapshot again: %v", stopView())
+	}
+	if got := readFile(t, fs, "a"); !bytes.Equal(got, first) {
+		t.Errorf("a in the snapshot, served again: %d bytes", len(got))
+	}
+	if n := log.count(loaded); n != 1 {
+		t.Errorf("the metadata was loaded %d times", n)
+	}
+	if err := stopView(); err != nil {
+		t.Fatalf("the server of the snapshot: %v", err)
+	}
+
+	for what, change := range map[string]func(*CLI){
+		"--takeover": func(c *CLI) { c.Takeover = true },
+		"--standby":  func(c *CLI) { c.Serve.Standby = true },
+		"--async":    func(c *CLI) { c.Serve.Async, c.Serve.AsyncInterval = "all", time.Second },
+		"a snapshot that is not there": func(c *CLI) {
+			c.Serve.Snapshot = segment.NewID().String()
+		},
+		"not an ID": func(c *CLI) { c.Serve.Snapshot = "yesterday" },
+	} {
+		if fs, _, stop := view(change); fs != nil {
+			_ = stop()
+			t.Errorf("a snapshot was served with %s", what)
+		} else if err := stop(); err == nil {
+			t.Errorf("serving a snapshot with %s: no error", what)
+		}
+	}
+
+	// The bucket is as it was, and the file system went on.
+	if after := objects(); !slices.Equal(before, after) {
+		t.Errorf("the objects changed:\nbefore %q\nafter  %q", before, after)
+	}
+	stop()
+	withFS(t, cli, func(fs *vfs.FS) {
+		if got := readFile(t, fs, "a"); !bytes.Equal(got, second) {
+			t.Errorf("a in the file system: %d bytes", len(got))
+		}
+	})
 }

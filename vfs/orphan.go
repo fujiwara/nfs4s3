@@ -41,7 +41,7 @@ func (fs *FS) Hold(ctx context.Context, ino uint64) error {
 // process stops is deleted by ReclaimOrphans.
 func (fs *FS) CreateUnnamed(ctx context.Context, cred Cred, dir uint64, mode uint32) (Attr, error) {
 	cred = fs.squash(cred)
-	if cred.ReadOnly {
+	if fs.readOnly(cred) {
 		return Attr{}, ErrReadOnly
 	}
 	// Reserve the number before taking the lock: it may need a commit.

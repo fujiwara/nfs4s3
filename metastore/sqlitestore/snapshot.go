@@ -58,7 +58,7 @@ func OpenSnapshot(ctx context.Context, opts Options) (_ *Snapshot, err error) {
 	if err := restore(ctx, opts.Logger, headClient(opts.ObjectStore, opts.Prefix, h, opts.Logger), dbPath); err != nil {
 		return nil, err
 	}
-	db, err := openSQL(dbPath, true)
+	db, err := openSQL(dbPath, true, replicated)
 	if err != nil {
 		return nil, err
 	}
