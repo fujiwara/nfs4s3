@@ -50,7 +50,7 @@ Locally, S3 behind a proxy that answers after 50 ms, files of 4 KiB written by `
 
 - Where changes wait, a file that is created, written and closed is two commits; a test counts them.
 - Tests send the requests as the kernel does: the times before the data, with no data, before a change of the mode, a truncation and a write past the page cache, and at the end of the mount. Each fails without the part it is for.
-- `pjdfstest` passes on a mount with the change.
+- `pjdfstest` passes on a mount with the change, and the `xfstests` that passed before do.
 
 ## Not verified
 
