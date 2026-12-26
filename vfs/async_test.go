@@ -60,8 +60,14 @@ func (e *asyncEnv) takeover() {
 	e.fs.stop()
 	e.fs.wg.Wait()
 	e.fs.packer.close()
+	old := e.meta
 	e.meta = openLazyMeta(e.t, e.objs, e.interval)
 	e.open()
+	// The store of the server that is gone was taken over, and nothing
+	// that it still has can reach the object store. It is closed here
+	// and not at the end of the test: a test of thousands of crashes
+	// would have more files open than a process may.
+	_ = old.Close(context.Background())
 }
 
 func (e *asyncEnv) exists(dir uint64, name string) bool {
@@ -460,6 +466,7 @@ func TestAsyncCrashes(t *testing.T) {
 					size := rng.IntN(len(content[ino]) + 1)
 					env.truncate(alice, ino, uint64(size))
 					content[ino] = content[ino][:size:size]
+					rewritten(ino)
 					env.commit(ino)
 					durable[ino] = content[ino]
 				}
