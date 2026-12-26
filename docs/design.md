@@ -265,7 +265,7 @@ The write verifier is random at every start. A client that sees it change sends 
 
 ### Writes
 
-1. A write goes into a buffer per file. Buffered writes are visible at once: reads lay the buffer over the extents, and attributes show the buffered size and times. A flush changes nothing a client can observe.
+1. A write goes into a buffer per file. Buffered writes are visible at once: reads lay the buffer over the extents, and attributes show the buffered size and times. A flush changes nothing a client can observe, and a write does not wait for one: it goes into the buffer while the commit of a flush of its file is stored ([ADR 0056](ADR/0056-a-write-does-not-wait-for-the-inode.md)).
 2. A flush is started by a `COMMIT`, a synchronous write, the background flush (`--flush-interval`, 5 s), or a buffer above half of its limit.
 3. The flush hands its data to a packer, which fills segments with the records of whatever files are waiting and uploads them, four at a time. Data that is stored inline goes into the extent instead.
 4. After the upload, the flush replaces the extents and updates the inode in one commit, under the lock of the inode.
