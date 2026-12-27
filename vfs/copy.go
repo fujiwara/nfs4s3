@@ -39,7 +39,17 @@ const (
 // range of dst changes in one commit, but writes to src in the meantime
 // may or may not be in it.
 func (fs *FS) Copy(ctx context.Context, cred Cred, src, srcOff, dst, dstOff, count uint64) (uint64, error) {
+	done, err := fs.copyRange(ctx, cred, src, srcOff, dst, dstOff, count)
+	// What was copied was read and written, for the rates of the caller.
+	fs.paid(ctx, fs.squash(cred), int(done), int(done))
+	return done, err
+}
+
+func (fs *FS) copyRange(ctx context.Context, cred Cred, src, srcOff, dst, dstOff, count uint64) (uint64, error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, 0, 0); err != nil {
+		return 0, err
+	}
 	if fs.readOnly(cred) {
 		return 0, ErrReadOnly
 	}

@@ -238,6 +238,18 @@ test "$(stat -f -c "%b %S" /mnt/fs)" = "1125899906580480 4096"
 df -h /mnt/fs
 nfs4s3 quota delete --admin 127.0.0.1:9090 user:1000
 setpriv --reuid 1000 --regid 1000 --clear-groups dd if=/dev/zero of=/mnt/fs/q4 bs=100k count=20 conv=fsync
+# How fast the user may go: 20 operations in a second, and a second of them
+# to begin with. 60 names that the kernel has not asked for before are 60
+# operations at least, so they take two seconds, and are not refused.
+nfs4s3 quota set --admin 127.0.0.1:9090 user:1000 --ops-rate 20
+nfs4s3 quota list --admin 127.0.0.1:9090 | tee /tmp/quotas
+grep -q "^user:1000 .* 20\$" /tmp/quotas
+began=$(date +%s%N)
+setpriv --reuid 1000 --regid 1000 --clear-groups bash -euc "for i in \$(seq 60); do test ! -e /mnt/fs/none\$i; done"
+took=$(( ($(date +%s%N) - began) / 1000000 ))
+echo "60 lookups at 20 operations in a second took $took ms"
+test "$took" -ge 1500
+nfs4s3 quota set --admin 127.0.0.1:9090 user:1000 --ops-rate 0
 nfs4s3 quota list --admin 127.0.0.1:9090
 kill $pid
 wait $pid

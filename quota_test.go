@@ -71,12 +71,17 @@ func TestQuotaCommands(t *testing.T) {
 		return cli.quotaSet(ctx)
 	}
 	size, inodes, snapshots, zero := server.Size(1<<20), uint64(5), uint32(1), uint64(0)
+	rate, ops := server.Size(512<<10), uint64(100_000)
 	for _, err := range []error{
 		set("fs", QuotaSetCmd{Inodes: &inodes, Snapshots: &snapshots}),
 		set("user:1000", QuotaSetCmd{Bytes: &size, Inodes: &inodes}),
 		// A limit that is not named stays, and zero takes one away.
 		set("user:1000", QuotaSetCmd{Inodes: &zero}),
 		set("group:50", QuotaSetCmd{Inodes: &inodes}),
+		// How fast they may go.
+		set("fs", QuotaSetCmd{OpsRate: &ops}),
+		set("user:1000", QuotaSetCmd{ReadRate: &size, WriteRate: &rate, OpsRate: &ops}),
+		set("user:1000", QuotaSetCmd{OpsRate: &zero}),
 	} {
 		if err != nil {
 			t.Fatal(err)
@@ -86,12 +91,12 @@ func TestQuotaCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := strings.Join([]string{
-		"SUBJECT    BYTES   LIMIT    INODES  LIMIT  SNAPSHOTS LIMIT",
-		"fs         120000  -        2       5      1",
-		"group:0    120000  -        2       -      -",
-		"group:50   0       -        0       5      -",
-		"user:0     120000  -        2       -      -",
-		"user:1000  0       1048576  0       -      -",
+		"SUBJECT    BYTES   LIMIT    INODES  LIMIT  SNAPSHOTS LIMIT  READ/S   WRITE/S  OPS/S",
+		"fs         120000  -        2       5      1                -        -        100000",
+		"group:0    120000  -        2       -      -                -        -        -",
+		"group:50   0       -        0       5      -                -        -        -",
+		"user:0     120000  -        2       -      -                -        -        -",
+		"user:1000  0       1048576  0       -      -                1048576  524288   -",
 		"",
 	}, "\n")
 	if got := output(); got != want {
@@ -107,7 +112,7 @@ func TestQuotaCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := output()
-	if strings.Contains(got, "group:50") || !strings.Contains(got, `{"subject":"user:1000","bytes":0,"inodes":0,"limit_bytes":1048576,"limit_inodes":0}`) {
+	if strings.Contains(got, "group:50") || !strings.Contains(got, `{"subject":"user:1000","bytes":0,"inodes":0,"limit_bytes":1048576,"limit_inodes":0,"read_rate":1048576,"write_rate":524288}`) {
 		t.Errorf("quota list --json printed\n%s", got)
 	}
 

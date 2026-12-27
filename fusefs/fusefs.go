@@ -372,7 +372,9 @@ func status(err error) fuse.Status {
 // close that fails with EINTR is an error to it.
 func (f *FS) do(cancel <-chan struct{}, op func(ctx context.Context) error) fuse.Status {
 	f.requests.Add(1)
-	ctx := context.Background()
+	// A request that waits because its user goes too fast is given up
+	// when the kernel says so: its process got a signal.
+	ctx := vfs.WithInterrupt(context.Background(), cancel)
 	for {
 		// Taken before the attempt: room made during it is not missed.
 		room := f.vfs.BufferRoom()
@@ -410,6 +412,14 @@ func (f *FS) failed(op string, st fuse.Status, args ...any) fuse.Status {
 // only the owner of what is created.
 func (f *FS) cred(h *fuse.InHeader) vfs.Cred {
 	return vfs.Cred{UID: h.Uid, GID: h.Gid, Checked: true}
+}
+
+// caller says who a request of an open file comes from, for the limits of
+// how fast a user may go: the file system is asked with the rights of the
+// opener. A write that the kernel had in its cache comes from the kernel,
+// which is the user 0.
+func (f *FS) caller(ctx context.Context, h *fuse.InHeader) context.Context {
+	return vfs.WithCaller(ctx, h.Uid, h.Gid)
 }
 
 // killSetID clears the set-ID bits of a file that someone without the
@@ -912,7 +922,7 @@ func (f *FS) Read(cancel <-chan struct{}, in *fuse.ReadIn, buf []byte) (res fuse
 	}
 	st = f.do(cancel, func(ctx context.Context) error {
 		// The file is open: whether its opener may read was checked then.
-		data, _, err := f.vfs.Read(ctx, vfs.Cred{}, in.NodeId, in.Offset, int(in.Size))
+		data, _, err := f.vfs.Read(f.caller(ctx, &in.InHeader), vfs.Cred{}, in.NodeId, in.Offset, int(in.Size))
 		res = fuse.ReadResultData(data)
 		return err
 	})
@@ -927,7 +937,7 @@ func (f *FS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (n uin
 		if in.WriteFlags&fuse.WRITE_CACHE == 0 {
 			f.forgetTimes(in.NodeId)
 		}
-		if err := f.vfs.Write(ctx, vfs.Cred{}, in.NodeId, in.Offset, data, false); err != nil {
+		if err := f.vfs.Write(f.caller(ctx, &in.InHeader), vfs.Cred{}, in.NodeId, in.Offset, data, false); err != nil {
 			return err
 		}
 		if in.WriteFlags&fuse.WRITE_KILL_SUIDGID != 0 {
@@ -1003,7 +1013,7 @@ func (f *FS) Lseek(cancel <-chan struct{}, in *fuse.LseekIn, out *fuse.LseekOut)
 		return fuse.EINVAL
 	}
 	return f.do(cancel, func(ctx context.Context) error {
-		pos, _, err := f.vfs.Seek(ctx, vfs.Cred{}, in.NodeId, in.Offset, in.Whence == seekHole)
+		pos, _, err := f.vfs.Seek(f.caller(ctx, &in.InHeader), vfs.Cred{}, in.NodeId, in.Offset, in.Whence == seekHole)
 		out.Offset = pos
 		return err
 	})
@@ -1013,7 +1023,7 @@ func (f *FS) CopyFileRange(cancel <-chan struct{}, in *fuse.CopyFileRangeIn) (n 
 	st = f.do(cancel, func(ctx context.Context) error {
 		// One answer has 32 bits for what was copied.
 		count := min(in.Len, 1<<30)
-		done, err := f.vfs.Copy(ctx, vfs.Cred{}, in.NodeId, in.OffIn, in.NodeIdOut, in.OffOut, count)
+		done, err := f.vfs.Copy(f.caller(ctx, &in.InHeader), vfs.Cred{}, in.NodeId, in.OffIn, in.NodeIdOut, in.OffOut, count)
 		n = uint32(done)
 		if err == nil {
 			err = f.changedBy(ctx, &in.InHeader, in.NodeIdOut)

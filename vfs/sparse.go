@@ -39,6 +39,7 @@ func punchChunks(chunks []chunk, from, to uint64) []chunk {
 func (fs *FS) ReadSparse(ctx context.Context, cred Cred, ino, offset uint64, size int) ([]byte, []Range, bool, error) {
 	var covered []Range
 	data, eof, err := fs.read(ctx, cred, ino, offset, size, &covered)
+	fs.paid(ctx, fs.squash(cred), len(data), 0)
 	return data, covered, eof, err
 }
 
@@ -46,6 +47,9 @@ func (fs *FS) ReadSparse(ctx context.Context, cred Cred, ino, offset uint64, siz
 // reads as zeros and refers to no data any more. The size of the file stays.
 func (fs *FS) Deallocate(ctx context.Context, cred Cred, ino, offset, length uint64) error {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return err
+	}
 	if fs.readOnly(cred) {
 		return ErrReadOnly
 	}
@@ -107,6 +111,9 @@ func (fs *FS) Deallocate(ctx context.Context, cred Cred, ino, offset, length uin
 // reserved: the object store has no limit to reserve against.
 func (fs *FS) Allocate(ctx context.Context, cred Cred, ino, offset, length uint64) error {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return err
+	}
 	if fs.readOnly(cred) {
 		return ErrReadOnly
 	}
@@ -192,6 +199,9 @@ const seekWindow = 64 << 20
 // when offset is at or beyond the end, or when no data follows it.
 func (fs *FS) Seek(ctx context.Context, cred Cred, ino, offset uint64, hole bool) (uint64, bool, error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return 0, false, err
+	}
 	for {
 		// The buffered writes first, then the extents, as in Read.
 		truncations := fs.truncations.Load()

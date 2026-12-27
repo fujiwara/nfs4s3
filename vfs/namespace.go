@@ -30,6 +30,9 @@ func (fs *FS) GetAttr(ctx context.Context, ino uint64) (Attr, error) {
 // inode.
 func (fs *FS) Access(ctx context.Context, cred Cred, ino uint64, mask uint32) (uint32, error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return 0, err
+	}
 	defer fs.rlock(ino)()
 	n, err := fs.getInode(ctx, ino)
 	if err != nil {
@@ -41,6 +44,9 @@ func (fs *FS) Access(ctx context.Context, cred Cred, ino uint64, mask uint32) (u
 // Lookup returns the attributes of the entry name in a directory.
 func (fs *FS) Lookup(ctx context.Context, cred Cred, dir uint64, name string) (Attr, error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return Attr{}, err
+	}
 	if err := validName(name); err != nil {
 		return Attr{}, err
 	}
@@ -79,6 +85,9 @@ func (fs *FS) lookup(ctx context.Context, cred Cred, dir uint64, name string) (u
 // parent of the root is the root.
 func (fs *FS) LookupParent(ctx context.Context, cred Cred, dir uint64) (Attr, error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return Attr{}, err
+	}
 	parent, err := func() (uint64, error) {
 		defer fs.rlock(dir)()
 		d, err := fs.getDir(ctx, dir)
@@ -192,6 +201,9 @@ func (fs *FS) Mknod(ctx context.Context, cred Cred, dir uint64, name string, typ
 
 func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n *inode, exclusive bool) (Attr, bool, ChangeInfo, error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return Attr{}, false, ChangeInfo{}, err
+	}
 	if fs.readOnly(cred) {
 		return Attr{}, false, ChangeInfo{}, ErrReadOnly
 	}
@@ -317,6 +329,9 @@ func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n 
 // Link adds the entry name in a directory for an existing inode.
 func (fs *FS) Link(ctx context.Context, cred Cred, ino, dir uint64, name string) (ChangeInfo, error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return ChangeInfo{}, err
+	}
 	if fs.readOnly(cred) {
 		return ChangeInfo{}, ErrReadOnly
 	}
@@ -482,6 +497,9 @@ const (
 
 func (fs *FS) remove(ctx context.Context, cred Cred, dir uint64, name string, what int) (ChangeInfo, error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return ChangeInfo{}, err
+	}
 	if fs.readOnly(cred) {
 		return ChangeInfo{}, ErrReadOnly
 	}
@@ -638,6 +656,9 @@ func (fs *FS) RenameNoReplace(ctx context.Context, cred Cred, srcDir uint64, src
 
 func (fs *FS) rename(ctx context.Context, cred Cred, srcDir uint64, srcName string, dstDir uint64, dstName string, noReplace bool) (src, dst ChangeInfo, err error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return ChangeInfo{}, ChangeInfo{}, err
+	}
 	if fs.readOnly(cred) {
 		return src, dst, ErrReadOnly
 	}
@@ -800,6 +821,9 @@ func (fs *FS) isInside(ctx context.Context, dir, ancestor uint64) (bool, error) 
 // SetAttr changes attributes of an inode and returns the new attributes.
 func (fs *FS) SetAttr(ctx context.Context, cred Cred, ino uint64, sa SetAttr) (Attr, error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return Attr{}, err
+	}
 	if fs.readOnly(cred) {
 		return Attr{}, ErrReadOnly
 	}
@@ -950,6 +974,9 @@ func clearSetID(mode uint32) uint32 {
 // the listing is complete. "." and ".." are not listed.
 func (fs *FS) ReadDir(ctx context.Context, cred Cred, dir uint64, cookie uint64, limit int) ([]DirEntry, bool, error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return nil, false, err
+	}
 	if limit <= 0 {
 		return nil, false, ErrInvalid
 	}

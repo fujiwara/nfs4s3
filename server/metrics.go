@@ -249,6 +249,8 @@ func (m *metrics) watch(fs *vfs.FS, metaStats func() MetaStats, cache *blockcach
 	}
 	gauge("nfs4s3.write_buffer.size", "Written data that is not persisted yet.", "By", func(s *state) int64 { return int64(s.fs.BufferedBytes) })
 	gauge("nfs4s3.write_buffer.limit", "The most written data that may wait to be persisted.", "By", func(s *state) int64 { return int64(s.fs.BufferLimit) })
+	counter("nfs4s3.rate.waits", "Operations that waited because their caller went faster than its limits allow.", "{operation}", func(s *state) uint64 { return s.fs.RateWaits })
+	counter("nfs4s3.rate.waited", "How long operations waited because their callers went faster than their limits allow.", "ms", func(s *state) uint64 { return uint64(s.fs.RateWaited.Milliseconds()) })
 	counter("nfs4s3.write.refused", "Writes that clients were told to repeat because the write buffer was full.", "{write}", func(s *state) uint64 { return s.fs.RefusedWrites })
 
 	if cache != nil {

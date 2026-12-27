@@ -217,7 +217,7 @@ With the replication of S3:
 
 ### Quotas
 
-The file system, a user or a group can be held to a number of bytes and of files. The file system has to count what is used first, which it does from its creation with `init --quota`, or from a count of what is there, with the server stopped:
+The file system, a user or a group can be held to a number of bytes and of files, and to a rate of bytes and of operations in a second. The file system has to count what is used first, which it does from its creation with `init --quota`, or from a count of what is there, with the server stopped:
 
 ```console
 $ nfs4s3 --bucket my-bucket --fs-id fs1 quota init
@@ -230,11 +230,12 @@ The limits are set at the server that serves the file system, through its admin 
 $ nfs4s3 quota set --admin 127.0.0.1:9090 fs --bytes 500GiB --snapshots 14
 $ nfs4s3 quota set --admin 127.0.0.1:9090 user:1000 --bytes 10GiB --inodes 100000
 $ nfs4s3 quota set --admin 127.0.0.1:9090 group:50 --bytes 100GiB
+$ nfs4s3 quota set --admin 127.0.0.1:9090 user:1000 --write-rate 20MiB --ops-rate 500
 $ nfs4s3 quota list --admin 127.0.0.1:9090
-SUBJECT    BYTES     LIMIT         INODES  LIMIT   SNAPSHOTS LIMIT
-fs         48211968  536870912000  1203    -       14
-group:50   1048576   107374182400  12      -       -
-user:1000  40960000  10737418240   310     100000  -
+SUBJECT    BYTES     LIMIT         INODES  LIMIT   SNAPSHOTS LIMIT  READ/S  WRITE/S   OPS/S
+fs         48211968  536870912000  1203    -       14               -       -         -
+group:50   1048576   107374182400  12      -       -                -       -         -
+user:1000  40960000  10737418240   310     100000  -                -       20971520  500
 $ nfs4s3 quota delete --admin 127.0.0.1:9090 group:50
 ```
 
@@ -243,8 +244,9 @@ $ nfs4s3 quota delete --admin 127.0.0.1:9090 group:50
 - A write, a new file, a copy or a change of owner that would take a user or a group above a limit fails with `EDQUOT` (`Disk quota exceeded`), and above the limit of the file system with `ENOSPC`. Root is not exempt. A program whose writes are in the cache of its client is told at `fsync` or `close`.
 - `df` shows the limit of the file system as its size, and what is counted as used. Without such a limit the size is 4 EiB, which is no size: S3 has none to report. On a FUSE mount each user sees their own limits where they are smaller, and so do the clients of a server that makes them one user (`--export-uid` and `--export-gid`).
 - What is counted is what the files hold, not what the bucket holds: data that was overwritten or removed is in the bucket until the [garbage collection](#garbage-collection) has deleted it, and what a [snapshot](#snapshots-and-backup) keeps stays with it.
+- `--read-rate`, `--write-rate` and `--ops-rate` say how fast they may go: bytes read and written in a second, and operations in a second, which are all requests and not only reads and writes. These count for who asks, not for who owns the file. Who goes faster waits and is not refused; a second of a rate can be used at once. `quota set user:1000 --write-rate 20MiB --ops-rate 500` holds a user, or a tenant whose export makes it that user, and `fs` everybody together. On a FUSE mount the kernel sends cached writes as the user 0, so the write rate of a user holds only with `--fuse-no-writeback-cache`.
 - A restore of a snapshot brings back the limits and the counts of its moment. `fsck` checks the counts; `quota init` counts again.
-- The admin endpoint answers the same requests itself: `GET /quotas`, `PUT /quotas/user:1000?bytes=...&inodes=...` and `DELETE /quotas/user:1000`.
+- The admin endpoint answers the same requests itself: `GET /quotas`, `PUT /quotas/user:1000?bytes=...&inodes=...&write-rate=...` and `DELETE /quotas/user:1000`.
 
 ### Monitoring
 
@@ -259,7 +261,7 @@ With `--admin-listen 127.0.0.1:9090`, `serve` answers HTTP on that address:
 | `GET /snapshots` | Lists the snapshots of the file system, as JSON |
 | `DELETE /snapshots/<id>` | Deletes a snapshot |
 | `GET /quotas` | Lists what the file system, the users and the groups use, with their [limits](#quotas), as JSON |
-| `PUT /quotas/<subject>?bytes=...&inodes=...&snapshots=...` | Sets the limits that are named, of `fs`, `user:<uid>` or `group:<gid>` |
+| `PUT /quotas/<subject>?bytes=...&inodes=...&snapshots=...&read-rate=...&write-rate=...&ops-rate=...` | Sets the limits that are named, of `fs`, `user:<uid>` or `group:<gid>` |
 | `DELETE /quotas/<subject>` | Takes the limits of a subject away |
 
 A standby answers `/healthz` with `200` and `standby generation=... restored=... txid=...`.
@@ -296,6 +298,7 @@ The metrics, all prefixed `nfs4s3.`:
 | `meta.commits`, `meta.batches`, `meta.commit.duration`, `meta.sync_retries` | Uploads of metadata. Batches per commit is how many changes share one upload |
 | `meta.commit.pending` | How long the change in progress has been waiting for S3, in seconds. While it grows, nothing can change the file system |
 | `write_buffer.size`, `write_buffer.limit`, `write.refused` | Written data not uploaded yet, and writes that clients had to repeat because the buffer was full |
+| `rate.waits`, `rate.waited` | Requests that waited because their user, group or the file system went faster than its [limit](#quotas) allows, and for how many milliseconds together |
 | `cache.blocks{source}` | Blocks read from the cache in memory, from the cache on disk, and from S3 |
 | `gc.runs`, `gc.failures`, `gc.last_run`, `gc.deleted.segments`, `gc.deleted.size`, `gc.deleted.strays`, `gc.repacked.segments`, `gc.repacked.size`, `gc.merged.segments`, `gc.merged.size` | What the garbage collection did |
 | `standby.generation`, `standby.restored`, `standby.txid` | Of a [standby](#a-standby): the generation of the metadata it follows, whether it has a copy of it, and the last transaction it applied |
@@ -417,7 +420,7 @@ err := server.Serve(ctx, opts, func(ctx context.Context, env *server.Env) (*serv
 - The file system is created with `vfs.Mkfs`, checked with `vfs.Check` and collected with `(*vfs.FS).GC`.
 - [Snapshots](#snapshots-and-backup) need a metadata store that implements `metastore.Viewer`: one that can be read as it is at one moment while it goes on. The admin endpoint makes them; `vfs.BucketSnapshots`, `vfs.RestoreSnapshot` and `vfs.PruneBucket` are what the commands of `nfs4s3` call.
 - A snapshot is served with `Snapshot` of `server.Options` set (`--snapshot`). The function that opens the stores then returns, as the metadata store, one for the view alone: empty, or left by an earlier start. Any `metastore.Store` will do; it need not be durable, nor end a writer, nor implement `metastore.Viewer`. `sqlitestore.OpenLocal` is the one of `nfs4s3`.
-- [Quotas](#quotas) need a file system that counts (`Quota` of `vfs.MkfsOptions`, or `vfs.InitQuota`). The limits are those that the admin endpoint sets, or with `Limiter` of `server.Options` what the command decides itself: a `vfs.Limiter` is asked what the file system, a user or a group may have. A metadata store adds to counters in a batch (`metastore.Batch.Add`), which the conformance suite checks.
+- [Quotas](#quotas) need a file system that counts (`Quota` of `vfs.MkfsOptions`, or `vfs.InitQuota`). The limits are those that the admin endpoint sets, or with `Limiter` of `server.Options` what the command decides itself: a `vfs.Limiter` is asked what the file system, a user or a group may have, and how fast they may go, which it can say for a file system that does not count too. A front end that asks with other credentials than those of who asks says who that is with `vfs.WithCaller`. A metadata store adds to counters in a batch (`metastore.Batch.Add`), which the conformance suite checks.
 - The standby, `--takeover` and the look for a server that has not stopped, and `fsck` on a copy of the metadata are parts of the store on SQLite. Such a command does not have them.
 
 [examples/pebble-localdir](examples/pebble-localdir) is such a command: a file system on the local disk, with the metadata in Pebble and the data in files of a directory. It is a module of its own.
@@ -473,7 +476,7 @@ $ make test-linux-export  # mount parts of one file system behind TLS, by client
 $ make test-linux-snapshot  # serve a snapshot beside the file system and mount both from the Linux VM
 $ make test-fuse-samba    # share a FUSE mount with Samba in the Linux VM and use the share with smbclient
 $ make test-fuse-soak     # work on a FUSE mount in the Linux VM for SOAK_SECONDS while the server is killed again and again
-$ make test-fuse-container # mount through FUSE inside a container, with a snapshot, its mount and its restore, and a quota; needs docker only
+$ make test-fuse-container # mount through FUSE inside a container, with a snapshot, its mount and its restore, a quota and a rate; needs docker only
 $ make test-freebsd-client  # the same from a FreeBSD VM
 $ make test-macos-client  # the same on a Mac, with its own client
 $ make test-pjdfstest     # run pjdfstest (POSIX semantics) on a mount in the Linux VM

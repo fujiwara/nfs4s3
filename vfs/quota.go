@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/fujiwara/nfs4s3/metastore"
 )
@@ -92,6 +93,12 @@ type Limits struct {
 	// Snapshots is how many snapshots the file system may have. It is
 	// for SubjectFS only.
 	Snapshots uint32
+
+	// How fast the subject may go, in a second: bytes read, bytes
+	// written, and operations. They count for who asks and not for who
+	// owns the file: the file system, the user and the group of the
+	// credentials. One who goes faster waits.
+	ReadRate, WriteRate, OpsRate uint64
 }
 
 // Usage is what a subject uses.
@@ -135,18 +142,31 @@ func parseQuotaKey(key []byte) (what byte, s Subject, ok bool) {
 func (l Limits) encode() []byte {
 	b := binary.BigEndian.AppendUint64(nil, l.Bytes)
 	b = binary.BigEndian.AppendUint64(b, l.Inodes)
-	return binary.BigEndian.AppendUint32(b, l.Snapshots)
+	b = binary.BigEndian.AppendUint32(b, l.Snapshots)
+	if !l.HasRates() {
+		return b
+	}
+	b = binary.BigEndian.AppendUint64(b, l.ReadRate)
+	b = binary.BigEndian.AppendUint64(b, l.WriteRate)
+	return binary.BigEndian.AppendUint64(b, l.OpsRate)
 }
 
+// decodeLimits reads limits, which have their rates only if they have one.
 func decodeLimits(b []byte) (Limits, error) {
-	if len(b) != 20 {
+	if len(b) != 20 && len(b) != 44 {
 		return Limits{}, fmt.Errorf("%w: limits of a quota", ErrCorrupt)
 	}
-	return Limits{
+	l := Limits{
 		Bytes:     binary.BigEndian.Uint64(b),
 		Inodes:    binary.BigEndian.Uint64(b[8:]),
 		Snapshots: binary.BigEndian.Uint32(b[16:]),
-	}, nil
+	}
+	if len(b) == 44 {
+		l.ReadRate = binary.BigEndian.Uint64(b[20:])
+		l.WriteRate = binary.BigEndian.Uint64(b[28:])
+		l.OpsRate = binary.BigEndian.Uint64(b[36:])
+	}
+	return l, nil
 }
 
 // charged is what an inode counts for, and for whom, as the metadata has
@@ -191,6 +211,9 @@ type quota struct {
 type storedLimiter struct {
 	mu     sync.RWMutex
 	limits map[Subject]Limits
+	// rated is how many subjects have a rate among their limits: with
+	// none, an operation has nothing to ask.
+	rated atomic.Int64
 }
 
 func (l *storedLimiter) Limits(_ context.Context, s Subject) (Limits, error) {
@@ -202,6 +225,12 @@ func (l *storedLimiter) Limits(_ context.Context, s Subject) (Limits, error) {
 func (l *storedLimiter) set(s Subject, limits Limits) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.limits[s].HasRates() {
+		l.rated.Add(-1)
+	}
+	if limits.HasRates() {
+		l.rated.Add(1)
+	}
 	if limits == (Limits{}) {
 		delete(l.limits, s)
 	} else {
@@ -218,6 +247,10 @@ func (fs *FS) openQuota(ctx context.Context) error {
 	fs.quota.enabled = v != nil
 	fs.quota.reserved = make(map[Subject]Usage)
 	fs.quota.granted = make(map[*fileBuf][2]uint32)
+	fs.pacer.buckets = make(map[rateKey]*rateBucket)
+	if fs.pacer.sleep == nil {
+		fs.pacer.sleep = sleepFor
+	}
 	fs.quota.stored = &storedLimiter{limits: make(map[Subject]Limits)}
 	fs.quota.limiter = fs.opts.Limiter
 	if fs.quota.limiter == nil {
@@ -705,6 +738,7 @@ func (fs *FS) SetLimits(ctx context.Context, s Subject, l Limits) error {
 		return storeError(err)
 	}
 	fs.quota.stored.set(s, l)
+	fs.pacer.forget(s, l)
 	return nil
 }
 
