@@ -132,6 +132,8 @@ $top = Join-Path $Path "windows-check.$PID"
 $tmp = Join-Path ([IO.Path]::GetTempPath()) "nfs4s3-check.$PID"
 New-Item -ItemType Directory -Path $top | Out-Null
 New-Item -ItemType Directory -Path $tmp | Out-Null
+# Where the programs are that the checks ran.
+$ran = Join-Path $top 'programs'
 
 try {
     Check 'the size of the file system' {
@@ -504,11 +506,15 @@ try {
         Set-Content -LiteralPath $script -Value '@echo hello from the share' -Encoding ASCII
         $said = & cmd.exe /c $script
         Assert ($LASTEXITCODE -eq 0 -and "$said".Trim() -eq 'hello from the share') "the script said: $said"
-        $program = Join-Path $top 'whoami.exe'
+        Remove-Item -LiteralPath $script
+        # The program stays until the end: Windows keeps a program that ran
+        # open for minutes after it ended, and a file that is removed while
+        # it is open has its name, and cannot be read, until it is closed.
+        New-Item -ItemType Directory -Path $ran | Out-Null
+        $program = Join-Path $ran 'whoami.exe'
         Copy-Item -LiteralPath (Join-Path $env:SystemRoot 'System32\whoami.exe') -Destination $program
         $said = & $program
         Assert ($LASTEXITCODE -eq 0 -and "$said".Trim() -ne '') "the program ended with $LASTEXITCODE"
-        Remove-Item -LiteralPath $script, $program
     }
 
     Check 'git' {
@@ -566,8 +572,15 @@ try {
     }
 
     Check 'everything is removed' {
-        Remove-Item -LiteralPath $top -Recurse -Force
-        Assert (-not (Test-Path -LiteralPath $top)) 'the directory of the checks is still there'
+        Remove-Item -LiteralPath $top -Recurse -Force -ErrorAction SilentlyContinue
+        if (-not (Test-Path -LiteralPath $top)) { return }
+        # A program that ran goes when Windows closes it. Anything else
+        # should be gone.
+        $left = @(Get-ChildItem -LiteralPath $top -Recurse -Force | Where-Object { -not $_.PSIsContainer } | ForEach-Object { $_.FullName })
+        $others = @($left | Where-Object { -not $_.StartsWith($ran) })
+        Assert ($others.Count -eq 0) "what could not be removed: $others"
+        Assert ($left.Count -gt 0) 'the directories of the checks could not be removed'
+        Info "Windows still has open, and the share still has: $left"
     }
 } finally {
     Set-Location ([IO.Path]::GetTempPath())
