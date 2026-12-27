@@ -14,6 +14,12 @@
 # a share for guests by default. Whoever reaches the port and has the
 # password is root on the file system of the test.
 #
+# Windows keeps its connection to a share that is gone, with the password of
+# then, and refuses another with a new password to a server of the same name
+# (system error 1219), though "net use" lists nothing. A share that is
+# started again takes the client under another name of this host (its
+# address, its name), or has the password of before (SMB_PASSWORD).
+#
 # Needs docker, and the network for the packages of Samba and fusermount3.
 #
 # Environment:
