@@ -69,6 +69,14 @@ esac
 # One server serves a file system, so it is mounted in one place.
 if grep -q "^\$name [^ ]* fuse.nfs4s3 " /proc/mounts; then
     echo "\$name is mounted already" >&2
+    # The tests mount what df does not list. Why it did not, if it is here:
+    # what df says now, with its errors, and the last lines of the server.
+    {
+        date
+        grep "^\$name " /proc/mounts
+        df -T -P -k 2>&1 | grep -e "\$name" -e "^df:"
+        tail -n 5 "/root/server-\$name.log"
+    } >>/root/mounted-already.log 2>&1
     exit 1
 fi
 # The server of the mount before this one may still be on its way out.
@@ -142,6 +150,19 @@ for t in $(cat /root/failed.txt); do
     echo "--- $t ---"
     tail -n 25 "results/$t.out.bad" 2>/dev/null | cut -c 1-200 || true
     tail -n 25 "results/$t.full" 2>/dev/null | cut -c 1-200 || true
+    tail -n 25 "results/$t.mountfail" 2>/dev/null | cut -c 1-200 || true
+done
+if [ -s /root/mounted-already.log ]; then
+    echo "--- mounts of what was mounted already ---"
+    tail -n 60 /root/mounted-already.log | cut -c 1-300
+fi
+for name in xfstest xfsscratch; do
+    # Every start of a server on a file system that has a snapshot of its
+    # metadata warns that it took it.
+    if grep -E 'level=(WARN|ERROR)' "/root/server-$name.log" | grep -v 'snapshot baseline adopted' >/root/problems.log; then
+        echo "--- warnings and errors of the server of $name ---"
+        tail -n 20 /root/problems.log | cut -c 1-300
+    fi
 done
 if ! grep -q '^Ran: ' /root/check.log; then
     echo "the tests did not run to the end"
