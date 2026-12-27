@@ -288,6 +288,11 @@ type Stats struct {
 	// RefusedWrites counts the writes that were refused because the
 	// buffer was full.
 	RefusedWrites uint64
+	// RateWaits counts the operations that waited because their caller
+	// went faster than its limits allow, and RateWaited is how long
+	// they waited together.
+	RateWaits  uint64
+	RateWaited time.Duration
 
 	GCRuns, GCFailures uint64
 	// GCLastRun is when the last run completed, or zero.
@@ -307,6 +312,8 @@ func (fs *FS) Stats() Stats {
 		BufferedBytes:    fs.buffered.Load(),
 		BufferLimit:      fs.opts.BufferLimit,
 		RefusedWrites:    fs.refusedWrites.Load(),
+		RateWaits:        fs.pacer.waits.Load(),
+		RateWaited:       time.Duration(fs.pacer.waited.Load()),
 		GCRuns:           fs.gcTotals.runs.Load(),
 		GCFailures:       fs.gcTotals.failures.Load(),
 		DeletedSegments:  fs.gcTotals.deletedSegments.Load(),

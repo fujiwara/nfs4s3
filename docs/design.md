@@ -591,7 +591,7 @@ A backup is a copy of the objects under `<fs-id>/seg/` and `<fs-id>/snap/` in an
 
 ## Quotas
 
-A file system can count what is used, and hold the file system, a user or a group to a limit ([ADR 0061](ADR/0061-quotas.md)).
+A file system can count what is used, and hold the file system, a user or a group to a limit ([ADR 0061](ADR/0061-quotas.md)), and to a rate.
 
 - **What is counted.** For the file system as a whole, for each user and for each group, by the owner and the group of the inodes: the bytes that the extents of regular files hold, which is their sizes less their holes, and the number of inodes. A named attribute and its directory are inodes of the owner of the file. Not counted: extended attributes, and what the bucket holds beyond the files, which is data that waits for the garbage collection and data that only a snapshot needs. Bytes that clones share are counted for each file.
 - **Where the counts are.** In the metadata, as counters. The commit that stores or deletes an inode adds what that changes, for the three subjects of the inode, so a count is right whenever the metadata is: after a crash, after a takeover, with `--async`, and in a snapshot.
@@ -602,6 +602,7 @@ A file system can count what is used, and hold the file system, a user or a grou
 - **Changes that run together do not share what is left.** A change reserves in memory what it is about to add, and gives it back when it is committed or given up; buffered writes reserve until they are stored. A check counts what is reserved. A file that is written reserves somewhat ahead, so that its writes do not each read the counts, and what it has not used is taken back when another change needs it: a limit can be used up to the byte.
 - **What clients see.** The size and the free space of the file system are the limit of the file system and what is counted. Clients that are known to be one user see the limits of that user and its group where they are smaller: on a FUSE mount whoever asks, over NFS the clients of a [connection that was given credentials](#what-a-connection-gets). A client that keeps writes in its cache is told at `fsync` or `close` that they were refused.
 - **The consistency check** counts the inodes and compares.
+- **How fast.** The limits of a subject also have rates: bytes read, bytes written, and operations in a second ([ADR 0062](ADR/0062-rates.md)). They count for who asks, the user and the group of the credentials of a request and the file system, and not for the owners of the file. An operation is every request with credentials, whatever it does. Who goes faster is not refused: the request waits, before the file system has taken any lock for it, until what its subjects drew before is paid for by the time that passed. A second of a rate can be used at once. What was drawn is in memory only: after a start everybody has that second again. A file system without a rate pays nothing for them.
 
 ## Start, stop and failures
 

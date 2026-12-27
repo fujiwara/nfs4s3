@@ -24,6 +24,9 @@ import (
 // tla/Gc.tla and flights.created.
 func (fs *FS) Clone(ctx context.Context, cred Cred, src, srcOff, dst, dstOff, count uint64) error {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return err
+	}
 	if fs.readOnly(cred) {
 		return ErrReadOnly
 	}

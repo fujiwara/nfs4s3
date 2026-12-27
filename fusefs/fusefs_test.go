@@ -71,6 +71,12 @@ func mount(t *testing.T) *mounted {
 
 func mountWith(t *testing.T, opts Options) *mounted {
 	t.Helper()
+	return mountOn(t, opts, nil)
+}
+
+// mountOn is mountWith for a file system with options of its own.
+func mountOn(t *testing.T, opts Options, modify func(*vfs.Options)) *mounted {
+	t.Helper()
 	fusetest.Require(t)
 	ctx := context.Background()
 	e := &mounted{t: t, dir: t.TempDir(), objs: objstore.NewInject(objstore.NewMemory())}
@@ -78,7 +84,11 @@ func mountWith(t *testing.T, opts Options) *mounted {
 	if err := vfs.Mkfs(ctx, e.meta, vfs.MkfsOptions{Mode: 0o1777, Quota: true}); err != nil {
 		t.Fatal(err)
 	}
-	fs, err := vfs.Open(ctx, e.meta, e.objs, vfs.Options{FSID: "fs-test", FlushInterval: -1, GCInterval: -1, DisableRootSquash: true})
+	vopts := vfs.Options{FSID: "fs-test", FlushInterval: -1, GCInterval: -1, DisableRootSquash: true}
+	if modify != nil {
+		modify(&vopts)
+	}
+	fs, err := vfs.Open(ctx, e.meta, e.objs, vopts)
 	if err != nil {
 		t.Fatal(err)
 	}

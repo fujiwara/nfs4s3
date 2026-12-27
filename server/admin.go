@@ -40,12 +40,18 @@ type QuotaInfo struct {
 	LimitBytes     uint64 `json:"limit_bytes"`
 	LimitInodes    uint64 `json:"limit_inodes"`
 	LimitSnapshots uint32 `json:"limit_snapshots,omitempty"`
+	// The rates are for whoever asks, in a second: bytes read, bytes
+	// written, operations.
+	ReadRate  uint64 `json:"read_rate,omitempty"`
+	WriteRate uint64 `json:"write_rate,omitempty"`
+	OpsRate   uint64 `json:"ops_rate,omitempty"`
 }
 
 func quotaInfo(q vfs.Quota) QuotaInfo {
 	return QuotaInfo{
 		Subject: q.Subject.Name(), Bytes: q.Usage.Bytes, Inodes: q.Usage.Inodes,
 		LimitBytes: q.Limits.Bytes, LimitInodes: q.Limits.Inodes, LimitSnapshots: q.Limits.Snapshots,
+		ReadRate: q.Limits.ReadRate, WriteRate: q.Limits.WriteRate, OpsRate: q.Limits.OpsRate,
 	}
 }
 
@@ -256,16 +262,19 @@ func (a *admin) listQuotas(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, infos)
 }
 
-// setQuota sets the limits of a subject that the parameters bytes, inodes
-// and snapshots name, and leaves its others. Zero takes a limit away. It
+// setQuota sets the limits of a subject that the parameters bytes, inodes,
+// snapshots, read-rate, write-rate and ops-rate name, and leaves its others. Zero takes a limit away. It
 // answers with the subject as it is then.
 func (a *admin) setQuota(w http.ResponseWriter, r *http.Request) {
 	a.changeQuota(w, r, func(l *vfs.Limits) error {
 		query := r.URL.Query()
 		for name, into := range map[string]func(uint64){
-			"bytes":     func(n uint64) { l.Bytes = n },
-			"inodes":    func(n uint64) { l.Inodes = n },
-			"snapshots": func(n uint64) { l.Snapshots = uint32(n) },
+			"bytes":      func(n uint64) { l.Bytes = n },
+			"inodes":     func(n uint64) { l.Inodes = n },
+			"snapshots":  func(n uint64) { l.Snapshots = uint32(n) },
+			"read-rate":  func(n uint64) { l.ReadRate = n },
+			"write-rate": func(n uint64) { l.WriteRate = n },
+			"ops-rate":   func(n uint64) { l.OpsRate = n },
 		} {
 			if !query.Has(name) {
 				continue

@@ -338,6 +338,8 @@ type FS struct {
 	flights *flights
 	// quota is what the file system counts and limits (quota.go).
 	quota quota
+	// pacer makes those wait who go faster than their limits allow.
+	pacer pacer
 
 	// view says that the file system is a view of the snapshot viewID:
 	// it changes nothing.

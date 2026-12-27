@@ -26,7 +26,7 @@ import (
 type QuotaCmd struct {
 	Init   QuotaInitCmd   `cmd:"" help:"Count what the file system, the users and the groups use now, and go on counting from then on. On a file system that counts already it counts again. No server may serve the file system meanwhile."`
 	List   QuotaListCmd   `cmd:"" help:"List what is used and the limits. Asks the server that serves the file system, at its admin endpoint."`
-	Set    QuotaSetCmd    `cmd:"" help:"Set limits of the file system, a user or a group. A limit that is not named stays. Asks the server that serves the file system, at its admin endpoint."`
+	Set    QuotaSetCmd    `cmd:"" help:"Set limits of the file system, a user or a group: what they may hold, and how fast they may go. A limit that is not named stays. Asks the server that serves the file system, at its admin endpoint."`
 	Delete QuotaDeleteCmd `cmd:"" help:"Take the limits of the file system, a user or a group away. Asks the server that serves the file system, at its admin endpoint."`
 
 	// out receives what the commands print. Default: standard output.
@@ -49,6 +49,9 @@ type QuotaSetCmd struct {
 	Bytes     *server.Size `help:"How many bytes the files may hold: their sizes less their holes. 0 takes the limit away." placeholder:"SIZE"`
 	Inodes    *uint64      `help:"How many files, directories and other inodes there may be. 0 takes the limit away." placeholder:"N"`
 	Snapshots *uint32      `help:"How many snapshots the file system may have. For fs only. 0 takes the limit away." placeholder:"N"`
+	ReadRate  *server.Size `help:"How many bytes whoever asks may read in a second: everyone for fs, the user, or the members of the group. More waits. 0 takes the limit away." placeholder:"SIZE"`
+	WriteRate *server.Size `help:"How many bytes whoever asks may write in a second. More waits. 0 takes the limit away." placeholder:"SIZE"`
+	OpsRate   *uint64      `help:"How many operations whoever asks may do in a second. More wait. 0 takes the limit away." placeholder:"N"`
 }
 
 // QuotaDeleteCmd takes limits away.
@@ -109,9 +112,10 @@ func (cli *CLI) quotaList(ctx context.Context) error {
 		return strconv.FormatUint(n, 10)
 	}
 	tw := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "SUBJECT\tBYTES\tLIMIT\tINODES\tLIMIT\tSNAPSHOTS LIMIT")
+	fmt.Fprintln(tw, "SUBJECT\tBYTES\tLIMIT\tINODES\tLIMIT\tSNAPSHOTS LIMIT\tREAD/S\tWRITE/S\tOPS/S")
 	for _, info := range infos {
-		fmt.Fprintf(tw, "%s\t%d\t%s\t%d\t%s\t%s\n", info.Subject, info.Bytes, limit(info.LimitBytes), info.Inodes, limit(info.LimitInodes), limit(uint64(info.LimitSnapshots)))
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n", info.Subject, info.Bytes, limit(info.LimitBytes), info.Inodes, limit(info.LimitInodes), limit(uint64(info.LimitSnapshots)),
+			limit(info.ReadRate), limit(info.WriteRate), limit(info.OpsRate))
 	}
 	return tw.Flush()
 }
@@ -132,8 +136,17 @@ func (cli *CLI) quotaSet(ctx context.Context) error {
 	if cmd.Snapshots != nil {
 		query.Set("snapshots", strconv.FormatUint(uint64(*cmd.Snapshots), 10))
 	}
+	if cmd.ReadRate != nil {
+		query.Set("read-rate", strconv.FormatUint(uint64(*cmd.ReadRate), 10))
+	}
+	if cmd.WriteRate != nil {
+		query.Set("write-rate", strconv.FormatUint(uint64(*cmd.WriteRate), 10))
+	}
+	if cmd.OpsRate != nil {
+		query.Set("ops-rate", strconv.FormatUint(*cmd.OpsRate, 10))
+	}
 	if len(query) == 0 {
-		return errors.New("no limit to set: --bytes, --inodes or --snapshots")
+		return errors.New("no limit to set: --bytes, --inodes, --snapshots, --read-rate, --write-rate or --ops-rate")
 	}
 	_, err = askAdmin(ctx, http.MethodPut, cmd.Admin, "/quotas/"+subject.Name(), query)
 	return err

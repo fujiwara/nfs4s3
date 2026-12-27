@@ -369,6 +369,9 @@ func (b *broadcast) signal() {
 // returns.
 func (fs *FS) Write(ctx context.Context, cred Cred, ino, offset uint64, data []byte, sync bool) error {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, len(data)); err != nil {
+		return err
+	}
 	if fs.readOnly(cred) {
 		return ErrReadOnly
 	}
@@ -512,13 +515,18 @@ func checkFileInode(cred Cred, n *inode, mask uint32) error {
 // Read reads up to size bytes of a file from an offset. It returns fewer
 // bytes at the end of the file, and whether the end was reached.
 func (fs *FS) Read(ctx context.Context, cred Cred, ino, offset uint64, size int) ([]byte, bool, error) {
-	return fs.read(ctx, cred, ino, offset, size, nil)
+	data, eof, err := fs.read(ctx, cred, ino, offset, size, nil)
+	fs.paid(ctx, fs.squash(cred), len(data), 0)
+	return data, eof, err
 }
 
 // read is Read. With covered it also says which ranges of the file hold
 // data, in order: the rest of what it returns is holes.
 func (fs *FS) read(ctx context.Context, cred Cred, ino, offset uint64, size int, covered *[]Range) ([]byte, bool, error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, 0, notDrawn); err != nil {
+		return nil, false, err
+	}
 	if size < 0 || offset > MaxFileSize {
 		return nil, false, ErrInvalid
 	}

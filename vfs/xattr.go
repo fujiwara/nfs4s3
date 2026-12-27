@@ -97,6 +97,9 @@ func (fs *FS) GetXattr(ctx context.Context, cred Cred, ino uint64, name string) 
 // getXattr returns the value of the attribute that is stored under a name.
 func (fs *FS) getXattr(ctx context.Context, cred Cred, ino uint64, name string) ([]byte, error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return nil, err
+	}
 	defer fs.rlock(ino)()
 	if _, err := fs.xattrInode(ctx, cred, ino, AccessRead); err != nil {
 		return nil, err
@@ -118,6 +121,9 @@ func (fs *FS) getXattr(ctx context.Context, cred Cred, ino uint64, name string) 
 // the order of their bytes.
 func (fs *FS) ListXattrs(ctx context.Context, cred Cred, ino uint64) ([]string, error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return nil, err
+	}
 	defer fs.rlock(ino)()
 	n, err := fs.xattrInode(ctx, cred, ino, AccessRead)
 	if err != nil {
@@ -190,6 +196,9 @@ func (fs *FS) SetXattr(ctx context.Context, cred Cred, ino uint64, name string, 
 
 func (fs *FS) setXattr(ctx context.Context, cred Cred, ino uint64, name string, value []byte, mode XattrMode) (ChangeInfo, error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return ChangeInfo{}, err
+	}
 	if fs.readOnly(cred) {
 		return ChangeInfo{}, ErrReadOnly
 	}
@@ -236,6 +245,9 @@ func (fs *FS) RemoveXattr(ctx context.Context, cred Cred, ino uint64, name strin
 
 func (fs *FS) removeXattr(ctx context.Context, cred Cred, ino uint64, name string) (ChangeInfo, error) {
 	cred = fs.squash(cred)
+	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {
+		return ChangeInfo{}, err
+	}
 	if fs.readOnly(cred) {
 		return ChangeInfo{}, ErrReadOnly
 	}

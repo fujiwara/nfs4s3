@@ -1,7 +1,9 @@
 package nfs4
 
 import (
+	"net"
 	"testing"
+	"time"
 
 	"github.com/fujiwara/nfs4s3/vfs"
 )
@@ -47,4 +49,85 @@ func TestQuota(t *testing.T) {
 	}
 	other := s.as(t, bob, nil)
 	other.fail(ErrNospc, putrootfh(), mkdir("d3", 0o755))
+}
+
+// TestRate: a client that writes and reads faster than its user may waits,
+// and so does the client of an export that makes it that user; the others
+// do not.
+func TestRate(t *testing.T) {
+	// The clock of the file system stands still, so that what was drawn
+	// is not paid for by the time the test takes: a wait is as long as
+	// the debt, and there is one whenever there is a debt.
+	now := time.Now()
+	next := make(chan exportOrError, 1)
+	fs := newTestStores(t).open(t, func(o *vfs.Options) { o.Now = func() time.Time { return now } })
+	s := &exportServer{next: next, testServer: startTestServer(t, fs, Config{Export: func(net.Conn) (*Export, error) {
+		x := <-next
+		return x.export, x.err
+	}})}
+	ctx := t.Context()
+	user := vfs.Subject{Kind: vfs.SubjectUser, ID: alice.UID}
+	c := s.as(t, alice, nil)
+	fh, id := c.createFile("f", shareAccessBoth, shareDenyNone)
+	other := s.as(t, bob, nil)
+	ofh, oid := other.createFile("g", shareAccessBoth, shareDenyNone)
+	waits := func() uint64 { return s.fs.Stats().RateWaits }
+
+	// A megabyte to begin with: the fifth write of 300 kB finds a debt
+	// of a fifth of a second.
+	if err := s.fs.SetLimits(ctx, user, vfs.Limits{WriteRate: 1_000_000, ReadRate: 1_000_000}); err != nil {
+		t.Fatal(err)
+	}
+	const size = 300_000
+	var w writeResult
+	for i := range 4 {
+		c.ok(putfh(fh), write(id, uint64(i*size), unstable4, pattern(size, byte(i)), &w))
+		other.ok(putfh(ofh), write(oid, uint64(i*size), unstable4, pattern(size, byte(i)), &w))
+	}
+	if n := waits(); n != 0 {
+		t.Fatalf("%d waits for what a second gives", n)
+	}
+	for i := range 4 {
+		other.ok(putfh(ofh), write(oid, uint64(i*size), unstable4, pattern(size, byte(i)), &w))
+	}
+	if n := waits(); n != 0 {
+		t.Fatalf("%d waits of a user without a limit", n)
+	}
+	c.ok(putfh(fh), write(id, 0, unstable4, pattern(1, 9), &w))
+	if n := waits(); n != 1 {
+		t.Errorf("%d waits after a write above the rate, want 1", n)
+	}
+
+	var data []byte
+	var eof bool
+	for i := range 4 {
+		c.ok(putfh(fh), read(id, uint64(i*size), size, &data, &eof))
+	}
+	if n := waits(); n != 1 {
+		t.Fatalf("%d waits, want 1: the reads that a second gives waited", n)
+	}
+	c.ok(putfh(fh), read(id, 0, 1, &data, &eof))
+	if n := waits(); n != 2 {
+		t.Errorf("%d waits after a read above the rate, want 2", n)
+	}
+
+	// Whoever the client says it is, its export makes it the user.
+	if err := s.fs.SetLimits(ctx, user, vfs.Limits{OpsRate: 100}); err != nil {
+		t.Fatal(err)
+	}
+	fixed := s.as(t, bob, &Export{Cred: &vfs.Cred{UID: alice.UID, GID: alice.GID}})
+	before := waits()
+	for range 105 {
+		fixed.ok(putrootfh(), lookup("f"))
+	}
+	if n := waits() - before; n < 4 {
+		t.Errorf("%d waits of the client of an export of the user after 105 operations with 100 to begin with", n)
+	}
+	before = waits()
+	for range 105 {
+		other.ok(putrootfh(), lookup("f"))
+	}
+	if n := waits() - before; n != 0 {
+		t.Errorf("%d waits of another user", n)
+	}
 }
