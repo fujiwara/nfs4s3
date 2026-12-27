@@ -132,6 +132,14 @@ serve() {
 if ! serve; then
     echo "the file system was not mounted:" >&2
     tail -n 20 "$work/server.log" >&2
+    # A mount that neither comes nor fails waits for the kernel extension:
+    # it is loaded only once it is allowed in the settings of the system,
+    # and the Mac was started again.
+    if ! kextstat 2>/dev/null | grep -qi fuse; then
+        echo "the kernel extension of macFUSE is not loaded: allow it in the settings of the system (Privacy & Security), and start the Mac again" >&2
+    fi
+    # shellcheck disable=SC2009
+    ps -axo pid,etime,command | grep -i '[m]ount_macfuse' >&2 || true
     exit 1
 fi
 mount | grep " on $mnt ("
