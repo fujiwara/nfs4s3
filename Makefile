@@ -1,4 +1,4 @@
-.PHONY: clean test test-linux-client test-linux-export test-linux-snapshot test-freebsd-client test-macos-client test-pjdfstest test-fuse-pjdfstest test-fuse-samba test-fuse-soak test-fuse-container test-cthon test-nfstest test-xfstests test-fuse-xfstests test-pynfs test-soak test-stress test-tla bench install dist
+.PHONY: clean test test-linux-client test-linux-export test-linux-snapshot test-freebsd-client test-macos-client test-macos-fuse test-pjdfstest test-fuse-pjdfstest test-fuse-samba test-fuse-soak test-fuse-container test-cthon test-nfstest test-xfstests test-fuse-xfstests test-pynfs test-soak test-stress test-tla bench install dist
 
 nfs4s3: go.* *.go
 	go build -o $@ ./cmd/nfs4s3
@@ -60,6 +60,11 @@ test-cthon:
 # machine and without docker.
 test-macos-client:
 	scripts/macos-client-test.sh
+
+# A FUSE mount on a Mac, with macFUSE. By hand: the runners cannot load the
+# kernel extension.
+test-macos-fuse:
+	scripts/macos-fuse-test.sh
 
 # Runs NFStest (nfstest_posix and nfstest_lock) in the Linux virtual machine.
 test-nfstest:
