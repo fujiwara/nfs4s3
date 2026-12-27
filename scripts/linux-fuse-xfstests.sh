@@ -77,11 +77,16 @@ if [ -f "/run/nfs4s3-\$name.pid" ]; then
         sleep 0.05
     done
 fi
+# The server uses its own mount for a moment after the kernel lists it, and
+# a mount that is in use cannot be unmounted ("target is busy"): some tests
+# unmount at once. So this waits until the server says that it has mounted.
+mounted=\$(grep -c "msg=mounted" "/root/server-\$name.log" 2>/dev/null || true)
 setsid "\${common[@]}" serve --fuse-mount "\$dir" ${FUSE_ARGS:-} >>"/root/server-\$name.log" 2>&1 </dev/null &
 pid=\$!
 echo \$pid >"/run/nfs4s3-\$name.pid"
 for _ in \$(seq 600); do
-    if grep -q "^\$name \$dir fuse.nfs4s3 " /proc/mounts; then
+    if [ "\$(grep -c "msg=mounted" "/root/server-\$name.log")" -gt "\${mounted:-0}" ] &&
+        grep -q "^\$name \$dir fuse.nfs4s3 " /proc/mounts; then
         exit 0
     fi
     if ! kill -0 \$pid 2>/dev/null; then
