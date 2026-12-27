@@ -1,7 +1,9 @@
 package nfs4
 
 import (
+	"net"
 	"testing"
+	"time"
 
 	"github.com/fujiwara/nfs4s3/vfs"
 )
@@ -53,7 +55,16 @@ func TestQuota(t *testing.T) {
 // and so does the client of an export that makes it that user; the others
 // do not.
 func TestRate(t *testing.T) {
-	s := startExportServer(t, newTestStores(t), nil)
+	// The clock of the file system stands still, so that what was drawn
+	// is not paid for by the time the test takes: a wait is as long as
+	// the debt, and there is one whenever there is a debt.
+	now := time.Now()
+	next := make(chan exportOrError, 1)
+	fs := newTestStores(t).open(t, func(o *vfs.Options) { o.Now = func() time.Time { return now } })
+	s := &exportServer{next: next, testServer: startTestServer(t, fs, Config{Export: func(net.Conn) (*Export, error) {
+		x := <-next
+		return x.export, x.err
+	}})}
 	ctx := t.Context()
 	user := vfs.Subject{Kind: vfs.SubjectUser, ID: alice.UID}
 	c := s.as(t, alice, nil)
@@ -62,7 +73,7 @@ func TestRate(t *testing.T) {
 	ofh, oid := other.createFile("g", shareAccessBoth, shareDenyNone)
 	waits := func() uint64 { return s.fs.Stats().RateWaits }
 
-	// A second gives a megabyte: the fifth write of 300 kB finds a debt
+	// A megabyte to begin with: the fifth write of 300 kB finds a debt
 	// of a fifth of a second.
 	if err := s.fs.SetLimits(ctx, user, vfs.Limits{WriteRate: 1_000_000, ReadRate: 1_000_000}); err != nil {
 		t.Fatal(err)
@@ -101,19 +112,19 @@ func TestRate(t *testing.T) {
 	}
 
 	// Whoever the client says it is, its export makes it the user.
-	if err := s.fs.SetLimits(ctx, user, vfs.Limits{OpsRate: 5}); err != nil {
+	if err := s.fs.SetLimits(ctx, user, vfs.Limits{OpsRate: 100}); err != nil {
 		t.Fatal(err)
 	}
 	fixed := s.as(t, bob, &Export{Cred: &vfs.Cred{UID: alice.UID, GID: alice.GID}})
 	before := waits()
-	for range 12 {
+	for range 105 {
 		fixed.ok(putrootfh(), lookup("f"))
 	}
-	if n := waits() - before; n < 1 {
-		t.Errorf("no waits of the client of an export of the user")
+	if n := waits() - before; n < 4 {
+		t.Errorf("%d waits of the client of an export of the user after 105 operations with 100 to begin with", n)
 	}
 	before = waits()
-	for range 12 {
+	for range 105 {
 		other.ok(putrootfh(), lookup("f"))
 	}
 	if n := waits() - before; n != 0 {

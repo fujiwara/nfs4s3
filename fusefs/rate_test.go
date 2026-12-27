@@ -5,6 +5,7 @@ package fusefs
 import (
 	"os"
 	"testing"
+	"time"
 
 	"github.com/hanwen/go-fuse/v2/fuse"
 
@@ -15,7 +16,10 @@ import (
 // that reads an open file is asked for with the rights of its opener, and
 // is still the one that waits.
 func TestRate(t *testing.T) {
-	e := mount(t)
+	// The clock of the file system stands still, so that what was drawn
+	// is not paid for by the time the test takes.
+	now := time.Now()
+	e := mountOn(t, Options{NoWritebackCache: noWritebackCache}, func(o *vfs.Options) { o.Now = func() time.Time { return now } })
 	ctx := t.Context()
 	const size = 300_000
 	must(t, os.WriteFile(e.path("f"), make([]byte, 4*size), 0o644))
@@ -42,7 +46,7 @@ func TestRate(t *testing.T) {
 			t.Fatalf("Write: %v", st)
 		}
 	}
-	// A second gives a megabyte: after four reads of 300 kB there is a
+	// A megabyte to begin with: after four reads of 300 kB there is a
 	// debt of a fifth of a second, for this user and nobody else.
 	for i := range 4 {
 		read(uid, uint64(i*size), size)
