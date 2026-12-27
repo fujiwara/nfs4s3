@@ -525,6 +525,10 @@ Tests that need S3 run against an S3 compatible server:
 
 The design is in [docs/design.md](docs/design.md) and is kept up to date with the code; decisions are recorded in [docs/ADR](docs/ADR). Open items are listed in [docs/known-issues.md](docs/known-issues.md).
 
+## Security
+
+How to report a vulnerability, and what the server trusts, is in [SECURITY.md](SECURITY.md).
+
 ## LICENSE
 
 MIT
