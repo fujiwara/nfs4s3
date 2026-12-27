@@ -35,6 +35,7 @@ What is to be protected is the users of one file system from each other. What th
 - **Counting only reads and writes as operations**, as a block device does. The costly requests of this file system would be free.
 - **Limiting the requests to S3.** It would protect the bill and the request rate of the bucket, and hold up everyone alike, the server's own work too. A wrapper of the object store can do it; it is not this.
 - **Fair queueing without limits**, so that nobody needs a number. More than is needed now.
+- **`golang.org/x/time/rate` for the buckets.** It refuses a request that costs more than a bucket holds, where a read of a megabyte has to pass a rate below that and leave a debt. It has no drawing without waiting, which a read needs when it is done. And a request draws from up to nine buckets, under one lock, and sleeps once for the longest of their waits. Reservations with tokens below zero come close, with more code around them than the bucket is: some twenty lines, with the clock and the sleep passed in, so that the tests count waits and take no time.
 - **A separate interface for the rates.** The limits of a subject come from one place already; a command of its own answers with all of them.
 - **Rates in a file system that does not count.** Rates need no counters. The limits that are set are stored and listed with the quotas, which a file system that does not count does not have; a command of its own can give rates to one all the same.
 
