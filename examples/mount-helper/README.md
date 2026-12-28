@@ -89,4 +89,4 @@ On the server, `nfs4s3-tls` gives the NFS server a TLS listener and a function t
 
 ## Tests
 
-`go test ./examples/mount-helper/...` has the hello, the tunnel against a TLS server, and the options of the helper. `make test-linux-mount-helper` mounts the server from a Linux virtual machine with the helper: as nobody, as a user, read-only, with each `async`, by a line of `fstab` at a directory with a space in its name, twice with the same options; what must be refused is, with what the helper says; and the processes end when the file systems are unmounted. It runs on every push.
+`go test ./examples/mount-helper/...` has the hello, the tunnel against a TLS server, and the options of the helper. `make test-linux-mount-helper` mounts the server from a Linux virtual machine with the helper: as nobody, as a user, read-only, with each `async`, by a line of `fstab` at a directory with a space in its name, twice with the same options; what must be refused is, with what the helper says; and the processes end when the file systems are unmounted.
