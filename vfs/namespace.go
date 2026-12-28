@@ -320,7 +320,7 @@ func (fs *FS) create(ctx context.Context, cred Cred, dir uint64, name string, n 
 	if err := putOnce(ctx, &b, encodeOnceCreate(n, cinfo)); err != nil {
 		return Attr{}, false, ChangeInfo{}, err
 	}
-	if err := fs.commitLazy(ctx, &b); err != nil {
+	if err := fs.commitLazy(ctx, cred, &b); err != nil {
 		return Attr{}, false, ChangeInfo{}, err
 	}
 	return n.attr(), true, cinfo, nil
@@ -396,7 +396,7 @@ func (fs *FS) Link(ctx context.Context, cred Cred, ino, dir uint64, name string)
 	if err := putOnce(ctx, &b, appendChangeInfo(nil, cinfo)); err != nil {
 		return ChangeInfo{}, err
 	}
-	if err := fs.commitLazy(ctx, &b); err != nil {
+	if err := fs.commitLazy(ctx, cred, &b); err != nil {
 		return ChangeInfo{}, err
 	}
 	return cinfo, nil
@@ -559,7 +559,7 @@ func (fs *FS) remove(ctx context.Context, cred Cred, dir uint64, name string, wh
 	if err := putOnce(ctx, &b, appendChangeInfo(nil, cinfo)); err != nil {
 		return ChangeInfo{}, err
 	}
-	if err := fs.commitLazy(ctx, &b); err != nil {
+	if err := fs.commitLazy(ctx, cred, &b); err != nil {
 		return ChangeInfo{}, err
 	}
 	return cinfo, nil
@@ -794,7 +794,7 @@ func (fs *FS) rename(ctx context.Context, cred Cred, srcDir uint64, srcName stri
 	if err := putOnce(ctx, &b, appendChangeInfo(appendChangeInfo(nil, before), after)); err != nil {
 		return src, dst, err
 	}
-	if err := fs.commitLazy(ctx, &b); err != nil {
+	if err := fs.commitLazy(ctx, cred, &b); err != nil {
 		return src, dst, err
 	}
 	return before, after, nil
@@ -953,7 +953,7 @@ func (fs *FS) SetAttr(ctx context.Context, cred Cred, ino uint64, sa SetAttr) (A
 		fs.setBufferedChangeTime(ino, n.Ctime)
 	}
 	fs.putInode(&b, n)
-	if err := fs.commitLazy(ctx, &b); err != nil {
+	if err := fs.commitLazy(ctx, cred, &b); err != nil {
 		return Attr{}, err
 	}
 	return fs.visibleAttr(n), nil

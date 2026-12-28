@@ -104,7 +104,7 @@ func (fs *FS) Deallocate(ctx context.Context, cred Cred, ino, offset, length uin
 	fs.touchModified(n)
 	n.Mode = dropSetID(cred, n)
 	fs.putInode(&b, n)
-	return fs.commitLazy(ctx, &b)
+	return fs.commitLazy(ctx, cred, &b)
 }
 
 // Allocate makes sure that a file reaches offset+length. Space is not
@@ -171,7 +171,7 @@ func (fs *FS) Allocate(ctx context.Context, cred Cred, ino, offset, length uint6
 	}
 	var b metastore.Batch
 	fs.putInode(&b, n)
-	return fs.commitLazy(ctx, &b)
+	return fs.commitLazy(ctx, cred, &b)
 }
 
 // dropSetID returns the mode of a file without the set-ID bits that a

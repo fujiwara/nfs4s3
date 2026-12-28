@@ -53,7 +53,7 @@ func writeFile(t *testing.T, fs *vfs.FS, name string, data []byte) {
 	if err := fs.Write(ctx, vfs.Cred{}, attr.Ino, 0, data, false); err != nil {
 		t.Fatalf("write %s: %v", name, err)
 	}
-	if err := fs.Commit(ctx, attr.Ino); err != nil {
+	if err := fs.Commit(ctx, vfs.Cred{}, attr.Ino); err != nil {
 		t.Fatalf("commit %s: %v", name, err)
 	}
 }

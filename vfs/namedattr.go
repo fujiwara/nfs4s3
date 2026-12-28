@@ -110,7 +110,7 @@ func (fs *FS) createAttrDir(ctx context.Context, cred Cred, ino uint64) (Attr, e
 	var b metastore.Batch
 	fs.putInode(&b, d)
 	fs.putInode(&b, n)
-	if err := fs.commitLazy(ctx, &b); err != nil {
+	if err := fs.commitLazy(ctx, cred, &b); err != nil {
 		return Attr{}, err
 	}
 	return d.attr(), nil

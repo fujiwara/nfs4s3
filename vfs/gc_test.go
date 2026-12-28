@@ -378,7 +378,7 @@ func TestGCLeavesFlightsAlone(t *testing.T) {
 	var wg sync.WaitGroup
 	for _, ino := range []uint64{a.Ino, b.Ino} {
 		wg.Go(func() {
-			if err := env.fs.Commit(ctx, ino); err != nil {
+			if err := env.fs.Commit(ctx, Cred{}, ino); err != nil {
 				t.Error(err)
 			}
 		})
@@ -446,7 +446,7 @@ func TestGCLeavesNewFlightsAlone(t *testing.T) {
 			})
 			for _, ino := range []uint64{a.Ino, b.Ino} {
 				wg.Go(func() {
-					if err := env.fs.Commit(ctx, ino); err != nil {
+					if err := env.fs.Commit(ctx, Cred{}, ino); err != nil {
 						t.Error(err)
 					}
 				})
@@ -676,7 +676,7 @@ func TestGCUnderLoad(t *testing.T) {
 					}
 					content = writeAt(content, off, data)
 				case op < 13:
-					if err := env.fs.Commit(ctx, ino); err != nil {
+					if err := env.fs.Commit(ctx, Cred{}, ino); err != nil {
 						fail("commit", err)
 						return
 					}

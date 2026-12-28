@@ -86,6 +86,13 @@ type Cred struct {
 	// that would fails with ErrReadOnly, whatever the modes allow, and
 	// Access grants no writing.
 	ReadOnly bool
+
+	// Async says which of the changes of whoever calls are acknowledged
+	// before they are in S3, instead of what Options.Async says for
+	// everybody. AsyncDefault leaves it at that. A crash takes back the
+	// latest of what was acknowledged early, and nothing of what a
+	// caller that waits was answered: the changes reach S3 in one order.
+	Async Async
 }
 
 func (c Cred) isRoot() bool { return c.UID == 0 || c.Checked }

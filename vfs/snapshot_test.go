@@ -1112,7 +1112,7 @@ func TestSnapshotsUnderLoad(t *testing.T) {
 					t.Errorf("write %s: %v", name, err)
 					return
 				}
-				if err := env.fs.Commit(ctx, attr.Ino); err != nil {
+				if err := env.fs.Commit(ctx, Cred{}, attr.Ino); err != nil {
 					t.Errorf("commit %s: %v", name, err)
 					return
 				}

@@ -183,7 +183,7 @@ func (e *testEnv) write(cred Cred, ino, off uint64, data []byte) {
 
 func (e *testEnv) commit(ino uint64) {
 	e.t.Helper()
-	if err := e.fs.Commit(e.t.Context(), ino); err != nil {
+	if err := e.fs.Commit(e.t.Context(), Cred{}, ino); err != nil {
 		e.t.Fatalf("Commit: %v", err)
 	}
 }

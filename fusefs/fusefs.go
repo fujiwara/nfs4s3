@@ -200,7 +200,7 @@ func (f *FS) sync(ctx context.Context, ino uint64) error {
 	if err := f.settle(ctx, ino); err != nil {
 		return err
 	}
-	return f.vfs.Commit(ctx, ino)
+	return f.vfs.Commit(ctx, vfs.Cred{}, ino)
 }
 
 // openDir is a directory that programs have open, and what it was when

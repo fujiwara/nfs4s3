@@ -45,8 +45,11 @@ const (
 type Async int
 
 const (
+	// AsyncDefault is what Options.Async says, for a caller that does not
+	// say (Cred.Async). In Options.Async it is AsyncNone.
+	AsyncDefault Async = iota
 	// AsyncNone acknowledges a change when it is in S3.
-	AsyncNone Async = iota
+	AsyncNone
 	// AsyncNamespace acknowledges the changes of names and attributes
 	// (create, remove, rename, link, set attributes) before they are in
 	// S3. A crash takes back the latest of them. Data that was written
@@ -61,9 +64,9 @@ const (
 
 // Options configure Open. Zero fields take the defaults.
 type Options struct {
-	// Async says which changes are acknowledged before they are in S3.
-	// Anything but AsyncNone needs a metadata store that is a
-	// metastore.Lazy.
+	// Async says which changes are acknowledged before they are in S3,
+	// for the callers that do not say themselves (Cred.Async). Anything
+	// but AsyncNone needs a metadata store that is a metastore.Lazy.
 	Async Async
 
 	// FSID is the file system ID, which is the key prefix of the file
@@ -275,13 +278,19 @@ func newGeneration() uint32 {
 // held until the change has been persisted. Readers take the same lock, so
 // they never see a state that could still be lost.
 //
-// With Options.Async the changes of names and attributes are not persisted
-// when the lock is let go: what a reader sees may then be lost in a crash,
-// all of it from some change on.
+// With Options.Async, or for a caller with Cred.Async, the changes of names
+// and attributes are not persisted when the lock is let go: what a reader
+// sees may then be lost in a crash, all of it from some change on. A caller
+// that waits can read such a state; what it changes itself is in S3 when it
+// is answered, with every change before it.
 type FS struct {
 	meta metastore.Store
-	// lazy is meta when changes are acknowledged early, or nil.
+	// lazy is meta when it can acknowledge changes early, or nil.
 	lazy metastore.Lazy
+	// early says that a change was acknowledged early, or may be at any
+	// moment: it is set before the first of them is committed, and stays.
+	// Without it nobody has to ask the store whether one is on its way.
+	early atomic.Bool
 	// syncer is meta when its readers see changes before they are in S3,
 	// or nil.
 	syncer metastore.Syncer
@@ -399,12 +408,12 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 	if err := opts.setDefaults(); err != nil {
 		return nil, err
 	}
-	var lazy metastore.Lazy
-	if opts.Async != AsyncNone {
-		var ok bool
-		if lazy, ok = meta.(metastore.Lazy); !ok {
-			return nil, errors.New("vfs: the metadata store cannot acknowledge changes before they are persisted")
-		}
+	if opts.Async == AsyncDefault {
+		opts.Async = AsyncNone
+	}
+	lazy, _ := meta.(metastore.Lazy)
+	if opts.Async != AsyncNone && lazy == nil {
+		return nil, errors.New("vfs: the metadata store cannot acknowledge changes before they are persisted")
 	}
 	// A store without it has every change in S3 when a reader sees it.
 	syncer, _ := meta.(metastore.Syncer)
@@ -645,18 +654,36 @@ func (fs *FS) putInode(b *metastore.Batch, n *inode) {
 	fs.count(b, n, false)
 }
 
-// commitLazy commits a change of names or attributes: one that Options.Async
-// lets be acknowledged before it is in S3.
-func (fs *FS) commitLazy(ctx context.Context, b *metastore.Batch) error {
-	if fs.lazy != nil {
-		return fs.lazy.CommitLazy(ctx, b)
+// asyncOf returns which changes of a caller are acknowledged before they
+// are in S3: what the caller says, or else what Options.Async says. With a
+// metadata store that cannot acknowledge early, every change waits.
+func (fs *FS) asyncOf(cred Cred) Async {
+	if cred.Async == AsyncDefault || fs.lazy == nil {
+		return fs.opts.Async
+	}
+	return cred.Async
+}
+
+// commitLazy commits a change of names or attributes: one that is
+// acknowledged before it is in S3 unless its caller waits (asyncOf).
+func (fs *FS) commitLazy(ctx context.Context, cred Cred, b *metastore.Batch) error {
+	if fs.asyncOf(cred) != AsyncNone {
+		return fs.commitEarly(ctx, b)
 	}
 	return fs.meta.Commit(ctx, b)
 }
 
+// commitEarly commits a change and returns when it is applied. The mark
+// is set first: whoever is answered after this change and does not find
+// the mark was not behind it.
+func (fs *FS) commitEarly(ctx context.Context, b *metastore.Batch) error {
+	fs.early.Store(true)
+	return fs.lazy.CommitLazy(ctx, b)
+}
+
 // persisted waits until every change that was acknowledged early is in S3.
 func (fs *FS) persisted(ctx context.Context) error {
-	if fs.lazy != nil {
+	if fs.early.Load() {
 		return fs.lazy.Sync(ctx)
 	}
 	return nil

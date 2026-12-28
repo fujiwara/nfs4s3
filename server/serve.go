@@ -121,7 +121,7 @@ func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (
 	if err := opts.check(); err != nil {
 		return err
 	}
-	async := map[string]vfs.Async{"namespace": vfs.AsyncNamespace, "all": vfs.AsyncAll}[opts.Async]
+	async := map[string]vfs.Async{"": vfs.AsyncNone, "none": vfs.AsyncNone, "namespace": vfs.AsyncNamespace, "all": vfs.AsyncAll}[opts.Async]
 	var snapshot segment.ID
 	if opts.Snapshot != "" {
 		if snapshot, err = segment.ParseID(opts.Snapshot); err != nil {

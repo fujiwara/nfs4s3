@@ -23,6 +23,7 @@ Each line of the output ends with the seconds the configuration took. All of the
 | [`Gc.tla`](Gc.tla) | The garbage collection of segments against flushes and restarts | see below |
 | [`Snapshot.tla`](Snapshot.tla) | Snapshots against the garbage collection and restarts, and the pruning of a copy of the bucket | see below |
 | [`Lazy.tla`](Lazy.tla) | Which requests the commit loop of the metadata store answers, and what is in S3 by then | see below |
+| [`Early.tla`](Early.tla) | Callers that wait for S3 beside callers that do not, on one file system: when the file system asks the store for an upload | see below |
 | [`Pending.tla`](Pending.tla) | What the metadata store reports about the commit in progress, which the health check reads | see below |
 | [`Clients.tla`](Clients.tla) | The records of the clients against expiry, the grace period and restarts | see below |
 | [`Save.tla`](Save.tla) | A file that is written and renamed over another, against the flush of its data and a crash | see below |
@@ -150,6 +151,21 @@ The properties:
 `Lazy.fails.cfg`: a group is applied, its upload is given up because the store is closed, and its callers get the error. The count knows nothing of its batches, so a `Sync` that was waiting behind it is answered at once. That takes a `Sync` under way while the store is closed, which the server does not do; the garbage collection relies on `Sync` since it waits for what it read, so the loop is held to it. `TestSyncBehindAnUploadThatWasGivenUp` is this sequence.
 
 `Lazy.joins.fails.cfg`: an upload begins, a commit is applied, the upload arrives, and the commit is answered: it is not in S3. The loop could not do that while it took no request during an upload; the model had it before the loop was changed to do so ([ADR 0030](../docs/ADR/0030-apply-during-uploads.md)). `TestCommitDuringAnUpload` is this sequence.
+
+### Early
+
+One file system has callers that wait for S3 and callers that do not: `--async` for an export ([ADR 0063](../docs/ADR/0063-async-per-export.md)). The changes are applied in one order and reach S3 in it, which `Lazy.tla` has; here an upload carries what was applied before it. A caller that does not wait is answered when its change is applied. One that waits and has a change is answered when the change is in S3; one that waits and has nothing to change, as the commit of a file whose writes a flush has applied already, asks the store to upload what is applied. It asks only when the file system has the mark that a change was answered early: where nobody ever was, the question is a turn of the commit loop for nothing. A crash leaves what is in S3 and a process without the mark.
+
+The property:
+
+- `WaitedDurable`: what a caller that waits was answered for, and every change before it, is in S3, whoever made it.
+
+| Configuration | The mark is set | Result |
+|---|---|---|
+| `Early.cfg` | before the change is applied | holds |
+| `Early.fails.cfg` | after it | violated |
+
+`Early.fails.cfg`: a change is applied and answered, a caller that waits commits a file with nothing to flush and finds no mark, and is answered; then the mark is set. The code cannot be made to take those steps in a test without taking the mark out; without it, `TestAsyncAllOfACaller` and `TestAsyncCommitPersistsTheCreation` fail.
 
 ### Pending
 

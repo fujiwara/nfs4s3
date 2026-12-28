@@ -338,7 +338,7 @@ func TestFrontend(t *testing.T) {
 			if err := fs.Write(ctx, cred, attr.Ino, 0, []byte("through a front end"), false); err != nil {
 				return err
 			}
-			return fs.Commit(ctx, attr.Ino)
+			return fs.Commit(ctx, vfs.Cred{}, attr.Ino)
 		}()
 		<-ctx.Done()
 		return nil

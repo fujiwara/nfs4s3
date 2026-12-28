@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/fujiwara/nfs4s3/metastore/sqlitestore"
+	"github.com/fujiwara/nfs4s3/objstore"
 	"github.com/fujiwara/nfs4s3/rpc"
 	"github.com/fujiwara/nfs4s3/vfs"
 	"github.com/fujiwara/nfs4s3/xdr"
@@ -437,5 +439,69 @@ func TestExportEndsWithServer(t *testing.T) {
 		}
 	default:
 		t.Error("Serve returned before the function that was asked about the connection")
+	}
+}
+
+// TestExportAsync: the changes of the clients of an export that says so are
+// answered before they are in S3, and those of the other clients of the
+// same file system are not.
+func TestExportAsync(t *testing.T) {
+	// The metadata is uploaded through the store that counts, and what
+	// does not wait is uploaded when somebody waits, not by the clock.
+	objs := objstore.NewInject(objstore.NewMemory())
+	meta, err := sqlitestore.Open(t.Context(), sqlitestore.Options{
+		ObjectStore:        objs,
+		Prefix:             "fs-test/meta",
+		Dir:                t.TempDir(),
+		FenceCheckInterval: -1,
+		LazyInterval:       time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = meta.Close(context.Background()) })
+	if err := vfs.Mkfs(t.Context(), meta, vfs.MkfsOptions{Mode: 0o1777}); err != nil {
+		t.Fatal(err)
+	}
+	s := startExportServer(t, &testStores{objs: objs, meta: meta}, nil)
+	puts := func() int64 { return objs.Count(objstore.OpPut) }
+
+	waits := s.as(t, alice, nil)
+	names := s.as(t, alice, &Export{Async: vfs.AsyncNamespace})
+	all := s.as(t, alice, &Export{Async: vfs.AsyncAll})
+	// The first creation reserves inode numbers, which waits.
+	waits.ok(putrootfh(), mkdir("first", 0o755))
+
+	before := puts()
+	names.ok(putrootfh(), mkdir("early", 0o755))
+	fh, id := all.createFile("f", shareAccessBoth, shareDenyNone)
+	// Too large to be stored with the metadata.
+	data := bytes.Repeat([]byte("data"), 10_000)
+	var (
+		w writeResult
+		v verifier
+	)
+	all.ok(putfh(fh), write(id, 0, fileSync4, data, &w), commit(&v))
+	if w.committed != fileSync4 {
+		t.Errorf("a synchronous write was answered as %d, want as stored (%d)", w.committed, fileSync4)
+	}
+	if n := puts() - before; n != 0 {
+		t.Errorf("the changes of the exports that do not wait took %d uploads, want none", n)
+	}
+
+	// The same of an export whose data waits, and of one where all does.
+	before = puts()
+	namesFH, namesID := names.createFile("g", shareAccessBoth, shareDenyNone)
+	if n := puts() - before; n != 0 {
+		t.Errorf("a creation through the export whose names do not wait took %d uploads, want none", n)
+	}
+	names.ok(putfh(namesFH), write(namesID, 0, fileSync4, data, &w))
+	if puts() == before {
+		t.Error("a synchronous write through the export whose names do not wait took no upload")
+	}
+	before = puts()
+	waits.ok(putrootfh(), mkdir("waited", 0o755))
+	if puts() == before {
+		t.Error("a change of a client that waits took no upload")
 	}
 }

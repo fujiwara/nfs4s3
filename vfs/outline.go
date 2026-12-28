@@ -246,7 +246,7 @@ func (fs *FS) commitOutline(ctx context.Context, ino uint64, ranges []byteRange,
 	}
 	// The content of the file is as it was, so the inode is too.
 	if fs.opts.Async == AsyncAll {
-		if err := fs.lazy.CommitLazy(commitCtx, &b); err != nil {
+		if err := fs.commitEarly(commitCtx, &b); err != nil {
 			return false, err
 		}
 		return true, nil

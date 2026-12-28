@@ -94,6 +94,14 @@ type Export struct {
 	Cred *vfs.Cred
 	// ReadOnly refuses every change with NFS4ERR_ROFS.
 	ReadOnly bool
+	// Async says which changes of the connection are acknowledged before
+	// they are in S3, instead of what the file system was opened with
+	// (vfs.Options.Async): vfs.AsyncNone makes the clients of an export
+	// wait where the others do not, vfs.AsyncNamespace and vfs.AsyncAll
+	// the other way round. It needs a metadata store that acknowledges
+	// early (metastore.Lazy), and a time that such changes may wait there;
+	// without, every change waits.
+	Async vfs.Async
 }
 
 // export is an Export as the server keeps it for a connection.
@@ -101,6 +109,7 @@ type export struct {
 	root     uint64 // never 0
 	cred     *vfs.Cred
 	readOnly bool
+	async    vfs.Async
 	handles  *vfs.HandleCodec
 	// scope tells the clients of the export from those of the others:
 	// see scopeOf.
@@ -226,7 +235,7 @@ func (s *Server) connect(conn uint64, c net.Conn) error {
 	if root == 0 {
 		root = vfs.RootIno
 	}
-	e := &export{root: root, readOnly: x.ReadOnly, handles: s.fs.Handles().Bound(root)}
+	e := &export{root: root, readOnly: x.ReadOnly, async: x.Async, handles: s.fs.Handles().Bound(root)}
 	if x.Cred != nil {
 		cred := *x.Cred
 		cred.Groups = slices.Clone(cred.Groups)
@@ -609,6 +618,9 @@ func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.Acce
 		c.cred = vfs.Cred{UID: nobody, GID: nobody}
 	}
 	c.cred.ReadOnly = c.export.readOnly || s.view
+	if c.export.async != vfs.AsyncDefault {
+		c.cred.Async = c.export.async
+	}
 	e := c.e
 	e.Uint32(OK)
 	e.Opaque(tag)

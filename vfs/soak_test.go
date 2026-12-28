@@ -106,7 +106,7 @@ func (w *soakWorker) step(ctx context.Context, fs *FS, dir uint64) bool {
 		// buffer.
 		f.content = writeAt(f.content, off, data)
 	case op < 55:
-		err := fs.Commit(ctx, ino)
+		err := fs.Commit(ctx, Cred{}, ino)
 		if err != nil && !errors.Is(err, ErrUnavailable) {
 			w.t.Errorf("worker %d: commit %s: %v", w.id, name, err)
 			return false

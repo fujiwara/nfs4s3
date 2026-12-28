@@ -105,6 +105,7 @@ By default every NFS connection gets the whole file system, as the user that the
 - **A root.** A directory that the clients of the connection see as the root. Nothing above it or beside it can be reached: its parent is not there, and a file handle from elsewhere is not a handle here.
 - **Credentials.** Every request acts as them, whatever the client sends.
 - **Read-only.** Every change is refused.
+- **What waits for S3.** Which changes of its clients are answered before they are in S3, instead of what the server was started with ([below](#acknowledging-before-s3-has-it)).
 - **Nothing.** The connection is closed.
 
 A client is one of what its connection was given: the root, the credentials and read-only together. It is another client than one of the same name on a connection that was given something else, and its sessions are of use only to connections that were given the same. A client that mounts one root twice, once read-only, is therefore two clients, and keeps its two connections apart.
@@ -252,7 +253,7 @@ Versions of the server that seal and continue directories must not be mixed with
 - **`--commit-pipeline N`** lets up to N uploads be on their way. Groups are answered in the order of their commits, each when its file and all before it have arrived. Many writers that sync wait once instead of twice; fewer changes share an upload, so it costs requests ([ADR 0023](ADR/0023-commit-pipeline.md)).
 - **`--group-commit-window`** makes the loop wait for more changes before it uploads. It trades latency for requests. The default is zero.
 - **A commit waits for S3 without limit.** An upload that fails is tried again, with a wait that doubles up to 5 seconds, until it succeeds, the store is fenced, or the server stops. A commit that was applied is never reported as failed while readers may have seen it ([ADR 0007](ADR/0007-m5-data-path.md)).
-- **Lazy commits** are answered when they are applied. They exist for `--async`. Changes are applied and uploaded in one order, so any later upload carries the lazy commits before it, and what a crash loses is always a tail. A timer uploads what gathered (`--async-interval`, 1 s). A sync returns when everything applied before it is in S3 ([ADR 0024](ADR/0024-async.md)).
+- **Lazy commits** are answered when they are applied. They exist for `--async`, and for the exports that say the same for themselves. Changes are applied and uploaded in one order, so any later upload carries the lazy commits before it, and what a crash loses is always a tail. A timer uploads what gathered (`--async-interval`, 1 s). A sync returns when everything applied before it is in S3 ([ADR 0024](ADR/0024-async.md)).
 - After an upload was given up, because the store is being closed, every further request is refused ([ADR 0027](ADR/0027-gc-waits-for-what-it-read.md)).
 
 The commit loop is modelled in `tla/Lazy.tla`, and what it reports to the health check in `tla/Pending.tla`.
@@ -339,6 +340,13 @@ The write verifier is random at every start. A client that sees it change sends 
 - A server that is stopped uploads everything first.
 - Unchanged in every mode: data is uploaded before the metadata that refers to it; inode numbers are reserved with a commit that waits; the records of clients and of repeated requests are committed as in the default mode; the garbage collection waits until what it read is in S3.
 - A client that holds a file open across a crash that took the file back gets `ESTALE`.
+
+The mode is that of the server, and an export can have another ([ADR 0063](ADR/0063-async-per-export.md)): clients that wait and clients that do not then share one file system.
+
+- A change of a client that waits is in S3 when it is answered, with every change before it, whoever made those: the changes reach S3 in the order in which they were applied. A crash takes back the latest of what was answered early and nothing of what a client that waits was answered.
+- What a client that waits reads can be lost: it sees the changes of the others when they are applied.
+- A sync of a file is the sync of who asks. That of a client that waits stores what anybody wrote to the file; that of a client for which nothing waits returns at once.
+- With a metadata store that cannot answer early, every change waits.
 
 ## NFSv4.1 and NFSv4.2
 
@@ -714,6 +722,7 @@ Decisions that depend on an order between concurrent actors, or across a crash, 
 | --- | --- |
 | `Takeover` | Becoming the writer: the head, the seal, the pipeline, the standby, the chain of generations |
 | `Lazy` | Which requests the commit loop answers, and what is in S3 by then |
+| `Early` | Callers that wait for S3 beside callers that do not: when the file system asks for an upload |
 | `Pending` | What the metadata store reports about the commit in progress |
 | `Gc` | The garbage collection against flushes, moves, removals and restarts |
 | `Snapshot` | Snapshots against the garbage collection and restarts, and the pruning of a copy of the bucket |
