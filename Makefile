@@ -1,4 +1,4 @@
-.PHONY: clean test test-linux-client test-linux-export test-linux-snapshot test-freebsd-client test-macos-client test-pjdfstest test-fuse-pjdfstest test-fuse-samba test-fuse-soak test-fuse-container test-cthon test-nfstest test-xfstests test-fuse-xfstests test-pynfs test-soak test-stress test-tla bench install dist
+.PHONY: clean test test-linux-client test-linux-export test-linux-mount-helper test-linux-snapshot test-freebsd-client test-macos-client test-pjdfstest test-fuse-pjdfstest test-fuse-samba test-fuse-soak test-fuse-container test-cthon test-nfstest test-xfstests test-fuse-xfstests test-pynfs test-soak test-stress test-tla bench install dist
 
 nfs4s3: go.* *.go
 	go build -o $@ ./cmd/nfs4s3
@@ -26,6 +26,11 @@ test-linux-client:
 # certificate of the client says what it gets of the file system.
 test-linux-export:
 	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-export.sh EXPORT_SERVER=1 scripts/linux-client-test.sh
+
+# Mounts the server of examples/mount-helper with its mount helper, in the
+# Linux virtual machine.
+test-linux-mount-helper:
+	GUEST_SCRIPT=$(CURDIR)/scripts/linux-client-helper.sh MOUNT_HELPER=1 scripts/linux-client-test.sh
 
 # Serves a snapshot beside the file system, in the Linux virtual machine,
 # where one NFS client mounts both.
