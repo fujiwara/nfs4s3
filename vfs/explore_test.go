@@ -188,7 +188,7 @@ func sCommit(p string) step {
 			if err != nil {
 				return err
 			}
-			return x.env.fs.Commit(x.t.Context(), ino)
+			return x.env.fs.Commit(x.t.Context(), Cred{}, ino)
 		},
 		apply: func(m *model) { m.files[p].durable = m.files[p].visible },
 	}

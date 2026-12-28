@@ -751,7 +751,7 @@ func TestChangeAttribute(t *testing.T) {
 	step("buffered write", func() error { return fs.Write(ctx, alice, f.Ino, 0, []byte("a"), false) })
 	step("buffered write", func() error { return fs.Write(ctx, alice, f.Ino, 0, []byte("b"), false) })
 	shown := env.attr(f.Ino)
-	if err := fs.Commit(ctx, f.Ino); err != nil {
+	if err := fs.Commit(ctx, Cred{}, f.Ino); err != nil {
 		t.Fatal(err)
 	}
 	// Persisting a write that clients already see changes nothing for them.

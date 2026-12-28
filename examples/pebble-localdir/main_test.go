@@ -181,7 +181,7 @@ func TestFiles(t *testing.T) {
 				t.Fatalf("write %s: %v", name, err)
 			}
 		}
-		if err := fs.Commit(ctx, attr.Ino); err != nil {
+		if err := fs.Commit(ctx, cred, attr.Ino); err != nil {
 			t.Fatalf("commit %s: %v", name, err)
 		}
 	}

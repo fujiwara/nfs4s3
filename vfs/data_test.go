@@ -75,7 +75,7 @@ func TestWriteAndRead(t *testing.T) {
 	wantErr(t, err, ErrInvalid)
 	wantErr(t, env.fs.Write(ctx, alice, f.Ino, MaxFileSize, []byte("x"), false), ErrFileTooBig)
 	wantErr(t, env.fs.Write(ctx, alice, 999_999, 0, []byte("x"), false), ErrStale)
-	if err := env.fs.Commit(ctx, 999_999); err != nil {
+	if err := env.fs.Commit(ctx, Cred{}, 999_999); err != nil {
 		t.Errorf("Commit of a file without buffered writes: %v", err)
 	}
 
@@ -119,17 +119,24 @@ func TestInlineOnlyAtTheHeadWhenNobodyWaits(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		async Async
+		// What the writer says for itself.
+		caller Async
 		// Whether a small write far into a file is stored inline.
 		far bool
 	}{
-		{"every change waits", AsyncNone, true},
-		{"names do not wait", AsyncNamespace, true},
-		{"nothing waits", AsyncAll, false},
+		{"every change waits", AsyncNone, AsyncDefault, true},
+		{"names do not wait", AsyncNamespace, AsyncDefault, true},
+		{"nothing waits", AsyncAll, AsyncDefault, false},
+		{"a writer that does not wait, where the others do", AsyncNone, AsyncAll, false},
+		{"a writer whose names do not wait, where the others wait", AsyncNone, AsyncNamespace, true},
+		{"a writer that waits, where the others do not", AsyncAll, AsyncNone, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			objs := objstore.NewInject(objstore.NewMemory())
 			env := newEnvOn(t, objs, openLazyMeta(t, objs, time.Hour), func(o *Options) { o.Async = tc.async })
 			f := env.create(alice, RootIno, "f", 0o644)
+			writer := alice
+			writer.Async = tc.caller
 			// One piece at the head, one that ends at the threshold, one
 			// that crosses it, one far into the file.
 			pieces := []struct {
@@ -143,7 +150,7 @@ func TestInlineOnlyAtTheHeadWhenNobodyWaits(t *testing.T) {
 				{1 << 20, 4096, tc.far},
 			}
 			for i, p := range pieces {
-				env.write(alice, f.Ino, p.off, pattern(p.length, byte(i+1)))
+				env.write(writer, f.Ino, p.off, pattern(p.length, byte(i+1)))
 				// A commit is acknowledged early where nothing waits; this
 				// flushes in every mode.
 				if err := env.fs.Sync(t.Context()); err != nil {
@@ -388,7 +395,7 @@ func TestFlushFailure(t *testing.T) {
 	env.write(alice, f.Ino, 0, want)
 
 	env.failPuts(true)
-	wantErr(t, env.fs.Commit(ctx, f.Ino), errInjected)
+	wantErr(t, env.fs.Commit(ctx, Cred{}, f.Ino), errInjected)
 	// The data stays buffered and visible, and newer writes stay on top.
 	wantContent(t, env.readAll(alice, f.Ino), want)
 	copy(want[100:], pattern(200, 2))
@@ -599,7 +606,7 @@ func TestGroupCommit(t *testing.T) {
 	var wg sync.WaitGroup
 	for _, ino := range inos {
 		wg.Go(func() {
-			if err := env.fs.Commit(ctx, ino); err != nil {
+			if err := env.fs.Commit(ctx, Cred{}, ino); err != nil {
 				t.Error(err)
 			}
 		})
@@ -650,7 +657,7 @@ func TestFlushOfRemovedFile(t *testing.T) {
 	var wg sync.WaitGroup
 	for _, ino := range []uint64{kept.Ino, gone.Ino} {
 		wg.Go(func() {
-			if err := env.fs.Commit(ctx, ino); err != nil {
+			if err := env.fs.Commit(ctx, Cred{}, ino); err != nil {
 				t.Error(err)
 			}
 		})
@@ -815,7 +822,7 @@ func TestObjectStoreFailures(t *testing.T) {
 					}
 					copy(f.visible[off:], data)
 				case op < 65:
-					unavailable("commit", env.fs.Commit(ctx, f.ino))
+					unavailable("commit", env.fs.Commit(ctx, Cred{}, f.ino))
 				case op < 75:
 					size := uint64(r.IntN(maxSize))
 					if _, err := env.fs.SetAttr(ctx, alice, f.ino, SetAttr{Size: &size}); err != nil {
@@ -856,7 +863,7 @@ func TestObjectStoreFailures(t *testing.T) {
 	// was committed is there after a crash.
 	for _, f := range files {
 		for range 1000 {
-			if err = env.fs.Commit(ctx, f.ino); err == nil {
+			if err = env.fs.Commit(ctx, Cred{}, f.ino); err == nil {
 				break
 			}
 		}
@@ -980,7 +987,7 @@ func TestConcurrentWrites(t *testing.T) {
 				return
 			default:
 			}
-			if err := fs.Commit(ctx, f.Ino); err != nil {
+			if err := fs.Commit(ctx, Cred{}, f.Ino); err != nil {
 				t.Errorf("Commit: %v", err)
 				return
 			}

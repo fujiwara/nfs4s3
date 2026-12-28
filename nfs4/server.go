@@ -94,6 +94,14 @@ type Export struct {
 	Cred *vfs.Cred
 	// ReadOnly refuses every change with NFS4ERR_ROFS.
 	ReadOnly bool
+	// Async says which changes of the connection are acknowledged before
+	// they are in S3, instead of what the file system was opened with
+	// (vfs.Options.Async): vfs.AsyncNone makes the clients of an export
+	// wait where the others do not, vfs.AsyncNamespace and vfs.AsyncAll
+	// the other way round. It needs a metadata store that acknowledges
+	// early (metastore.Lazy), and a time that such changes may wait there;
+	// without, every change waits.
+	Async vfs.Async
 }
 
 // export is an Export as the server keeps it for a connection.
@@ -101,6 +109,7 @@ type export struct {
 	root     uint64 // never 0
 	cred     *vfs.Cred
 	readOnly bool
+	async    vfs.Async
 	handles  *vfs.HandleCodec
 	// scope tells the clients of the export from those of the others:
 	// see scopeOf.
@@ -113,10 +122,11 @@ type export struct {
 const scopeMagic = "\x00nfs4s3-export\x00"
 
 // scopeOf returns what tells the clients of an export from those of every
-// other: its root, its credentials and whether it is read-only. It is empty
-// for the whole file system as whoever the client says it is.
-func scopeOf(root uint64, cred *vfs.Cred, readOnly bool) string {
-	if root == vfs.RootIno && cred == nil && !readOnly {
+// other: its root, its credentials, whether it is read-only, and what waits
+// for S3. It is empty for the whole file system as whoever the client says
+// it is.
+func scopeOf(root uint64, cred *vfs.Cred, readOnly bool, async vfs.Async) string {
+	if root == vfs.RootIno && cred == nil && !readOnly && async == vfs.AsyncDefault {
 		return ""
 	}
 	b := binary.BigEndian.AppendUint64(nil, root)
@@ -127,6 +137,9 @@ func scopeOf(root uint64, cred *vfs.Cred, readOnly bool) string {
 	if cred != nil {
 		flags |= 2
 	}
+	// Two bits, above the others: an export that does not say has the
+	// scope that it had before exports could say.
+	flags |= byte(async) << 2
 	b = append(b, flags)
 	if cred != nil {
 		b = binary.BigEndian.AppendUint32(b, cred.UID)
@@ -226,13 +239,13 @@ func (s *Server) connect(conn uint64, c net.Conn) error {
 	if root == 0 {
 		root = vfs.RootIno
 	}
-	e := &export{root: root, readOnly: x.ReadOnly, handles: s.fs.Handles().Bound(root)}
+	e := &export{root: root, readOnly: x.ReadOnly, async: x.Async, handles: s.fs.Handles().Bound(root)}
 	if x.Cred != nil {
 		cred := *x.Cred
 		cred.Groups = slices.Clone(cred.Groups)
 		e.cred = &cred
 	}
-	e.scope = scopeOf(e.root, e.cred, e.readOnly)
+	e.scope = scopeOf(e.root, e.cred, e.readOnly, e.async)
 	s.exports.Store(conn, e)
 	return nil
 }
@@ -609,6 +622,9 @@ func (s *Server) compound(ctx context.Context, call *rpc.Call) ([]byte, rpc.Acce
 		c.cred = vfs.Cred{UID: nobody, GID: nobody}
 	}
 	c.cred.ReadOnly = c.export.readOnly || s.view
+	if c.export.async != vfs.AsyncDefault {
+		c.cred.Async = c.export.async
+	}
 	e := c.e
 	e.Uint32(OK)
 	e.Opaque(tag)

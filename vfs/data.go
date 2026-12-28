@@ -152,6 +152,9 @@ type fileBuf struct {
 	ctime    int64  // the change time that a front end gave for the writes; 0: that of wtime
 	change   uint64 // change attribute of the latest write
 	killPriv bool   // a write by an unprivileged user clears set-ID bits
+	// early says that one of the writes was acknowledged as stored
+	// before it is (AsyncAll): nobody waits for the flush.
+	early bool
 }
 
 // SetWriteTime makes t the time of the writes of a file that are buffered:
@@ -210,6 +213,7 @@ type pendingAttr struct {
 	ctime    int64
 	change   uint64
 	killPriv bool
+	early    bool
 }
 
 // lockBuffer returns the buffer of a file with flushMu held, or nil when
@@ -389,7 +393,8 @@ func (fs *FS) Write(ctx context.Context, cred Cred, ino, offset uint64, data []b
 	if err := checkFileInode(cred, n, AccessWrite); err != nil {
 		return err
 	}
-	if fs.opts.Async == AsyncAll {
+	early := fs.asyncOf(cred) == AsyncAll
+	if early {
 		sync = false
 	}
 	if !sync && fs.buffered.Load() >= fs.opts.BufferLimit {
@@ -456,6 +461,7 @@ func (fs *FS) Write(ctx context.Context, cred Cred, ino, offset uint64, data []b
 	b.ctime = 0
 	b.change = fs.nextChange()
 	b.killPriv = b.killPriv || !cred.isRoot()
+	b.early = b.early || early
 	b.mu.Unlock()
 
 	if sync {
@@ -684,11 +690,11 @@ func storeError(err error) error {
 	return fmt.Errorf("%w: %w", ErrUnavailable, err)
 }
 
-// Commit persists the buffered writes of a file, and what was changed before
-// it was called. With AsyncAll it does nothing: the background flush persists
-// them.
-func (fs *FS) Commit(ctx context.Context, ino uint64) error {
-	if fs.opts.Async == AsyncAll {
+// Commit persists the buffered writes of a file, whoever wrote them, and
+// what was changed before it was called. For a caller with AsyncAll it does
+// nothing: the background flush persists them.
+func (fs *FS) Commit(ctx context.Context, cred Cred, ino uint64) error {
+	if fs.asyncOf(cred) == AsyncAll {
 		return nil
 	}
 	return fs.commit(ctx, ino)
@@ -729,7 +735,8 @@ func (fs *FS) flushFile(ctx context.Context, ino uint64, wait bool) error {
 	b.flushingBytes, b.dirtyBytes = b.dirtyBytes, 0
 	b.flushingGrow, b.dirtyGrow = b.dirtyGrow, 0
 	chunks := b.flushing
-	pending := pendingAttr{wtime: b.wtime, mtime: b.mtime, ctime: b.ctime, change: b.change, killPriv: b.killPriv}
+	pending := pendingAttr{wtime: b.wtime, mtime: b.mtime, ctime: b.ctime, change: b.change, killPriv: b.killPriv,
+		early: b.early || fs.opts.Async == AsyncAll}
 	b.mu.Unlock()
 
 	done, err := fs.flush(ctx, ino, chunks, pending, wait)
@@ -745,7 +752,7 @@ func (fs *FS) flushFile(ctx context.Context, ino uint64, wait bool) error {
 		if len(b.dirty) == 0 {
 			// Nothing was written meanwhile, so the inode now
 			// holds all that the buffer said about it.
-			b.mtime, b.killPriv, b.ctime = false, false, 0
+			b.mtime, b.killPriv, b.ctime, b.early = false, false, 0, false
 		}
 		return err
 	}
@@ -774,15 +781,15 @@ func (fs *FS) flushFile(ctx context.Context, ino uint64, wait bool) error {
 //   - anywhere, when the writer waits for S3: its sync is then one upload
 //     and not two.
 //
-// With AsyncAll no writer waits, and small writes all over a large file
-// would only fill the metadata: thousands a second, which a start then has
-// to restore.
-func (fs *FS) storedInline(off uint64, length int) bool {
+// With AsyncAll no writer waits (early), and small writes all over a large
+// file would only fill the metadata: thousands a second, which a start then
+// has to restore.
+func (fs *FS) storedInline(off uint64, length int, early bool) bool {
 	t := fs.opts.InlineThreshold
 	if length > t {
 		return false
 	}
-	return off+uint64(length) <= uint64(t) || fs.opts.Async != AsyncAll
+	return off+uint64(length) <= uint64(t) || !early
 }
 
 // flush persists chunks of a file: it uploads the data in segments, then
@@ -806,7 +813,7 @@ func (fs *FS) flush(ctx context.Context, ino uint64, chunks []chunk, pending pen
 			off := c.off + uint64(pos)
 			pos += len(data)
 			cuts = append(cuts, byteRange{off, off + uint64(len(data))})
-			if fs.storedInline(off, len(data)) {
+			if fs.storedInline(off, len(data), pending.early) {
 				inline = append(inline, &extent{Offset: off, Length: uint32(len(data)), Inline: data})
 				continue
 			}
@@ -847,8 +854,8 @@ func (fs *FS) flush(ctx context.Context, ino uint64, chunks []chunk, pending pen
 }
 
 // commitFlush commits what a flush changes in the metadata, under the lock
-// of the inode. With AsyncAll it returns when the change is applied and says
-// so; the caller waits for S3.
+// of the inode. When one of the writes was acknowledged early (AsyncAll) it
+// returns when the change is applied and says so; the caller waits for S3.
 func (fs *FS) commitFlush(ctx, commitCtx context.Context, ino uint64, cuts []byteRange, added []*extent, segTotal map[segment.ID]uint64, pending pendingAttr) (done, applied bool, err error) {
 	defer fs.lock(ino)()
 	var b metastore.Batch
@@ -897,8 +904,8 @@ func (fs *FS) commitFlush(ctx, commitCtx context.Context, ino uint64, cuts []byt
 		n.Mode = clearSetID(n.Mode)
 	}
 	fs.putInode(&b, n)
-	if fs.opts.Async == AsyncAll {
-		if err := fs.lazy.CommitLazy(commitCtx, &b); err != nil {
+	if pending.early {
+		if err := fs.commitEarly(commitCtx, &b); err != nil {
 			return false, false, err
 		}
 		fs.noteInline(ino, added)

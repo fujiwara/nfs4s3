@@ -441,7 +441,7 @@ func (c *compound) opCommit() uint32 {
 	default:
 		return ErrWrongType
 	}
-	if err := c.fs.Commit(c.ctx, c.fh.ino); err != nil {
+	if err := c.fs.Commit(c.ctx, c.cred, c.fh.ino); err != nil {
 		return c.status(err)
 	}
 	c.e.Fixed(c.writeVerifier[:])

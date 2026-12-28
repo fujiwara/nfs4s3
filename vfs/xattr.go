@@ -231,7 +231,7 @@ func (fs *FS) setXattr(ctx context.Context, cred Cred, ino uint64, name string, 
 	}
 	var b metastore.Batch
 	b.Put(key, append([]byte{xattrVersion}, value...))
-	return fs.commitXattr(ctx, &b, n)
+	return fs.commitXattr(ctx, cred, &b, n)
 }
 
 // RemoveXattr removes an extended attribute, and returns the change of the
@@ -270,12 +270,12 @@ func (fs *FS) removeXattr(ctx context.Context, cred Cred, ino uint64, name strin
 	n.Xattrs--
 	var b metastore.Batch
 	b.Delete(key)
-	return fs.commitXattr(ctx, &b, n)
+	return fs.commitXattr(ctx, cred, &b, n)
 }
 
 // commitXattr commits a change of the attributes of an inode: it changes
 // the inode, as a change of its mode does, and not its data.
-func (fs *FS) commitXattr(ctx context.Context, b *metastore.Batch, n *inode) (ChangeInfo, error) {
+func (fs *FS) commitXattr(ctx context.Context, cred Cred, b *metastore.Batch, n *inode) (ChangeInfo, error) {
 	cinfo := ChangeInfo{Before: n.Change}
 	fs.touch(n)
 	cinfo.After = n.Change
@@ -283,7 +283,7 @@ func (fs *FS) commitXattr(ctx context.Context, b *metastore.Batch, n *inode) (Ch
 	if err := putOnce(ctx, b, appendChangeInfo(nil, cinfo)); err != nil {
 		return ChangeInfo{}, err
 	}
-	if err := fs.commitLazy(ctx, b); err != nil {
+	if err := fs.commitLazy(ctx, cred, b); err != nil {
 		return ChangeInfo{}, err
 	}
 	return cinfo, nil

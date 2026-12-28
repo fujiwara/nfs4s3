@@ -29,7 +29,7 @@ func TestAsyncRenameOverKeepsADocument(t *testing.T) {
 				t.Fatal(err)
 			}
 			// The program closes the file, or syncs it.
-			if err := env.fs.Commit(ctx, tmp.Ino); err != nil {
+			if err := env.fs.Commit(ctx, Cred{}, tmp.Ino); err != nil {
 				t.Fatal(err)
 			}
 			if err := tRename(env.fs, ctx, alice, RootIno, "tmp", RootIno, "doc"); err != nil {

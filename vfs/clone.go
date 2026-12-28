@@ -148,7 +148,7 @@ func (fs *FS) Clone(ctx context.Context, cred Cred, src, srcOff, dst, dstOff, co
 	fs.putInode(&b, n)
 	// As for a copy: not a commit that was given up on after the flight
 	// has ended.
-	if err := fs.commitLazy(context.WithoutCancel(ctx), &b); err != nil {
+	if err := fs.commitLazy(context.WithoutCancel(ctx), cred, &b); err != nil {
 		return err
 	}
 	fs.noteInline(dst, added)

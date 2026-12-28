@@ -325,7 +325,9 @@ func TestAsyncNeedsALazyStore(t *testing.T) {
 // TestAsyncCrashes makes random changes, with uploads of the lazy ones at
 // moments of their own, and kills the server again and again. After every
 // crash the file system must be consistent, and with AsyncNamespace a file
-// must hold what a synchronous write or a commit left in it.
+// must hold what a synchronous write or a commit left in it. With callers
+// that each say what waits for them, it must hold what the synchronous
+// write or the commit of one whose data waits left in it, whoever wrote it.
 //
 // A file that was put in the place of another by a rename has what it held
 // then, when the rename is not lost.
@@ -339,11 +341,29 @@ func TestAsyncCrashes(t *testing.T) {
 	for _, mode := range []struct {
 		name  string
 		async Async
-	}{{"namespace", AsyncNamespace}, {"all", AsyncAll}} {
+		// mixed: every change is made by a caller that says for itself
+		// what waits, one of the three at random.
+		mixed bool
+	}{{"namespace", AsyncNamespace, false}, {"all", AsyncAll, false}, {"callers", AsyncNone, true}} {
 		t.Run(mode.name, func(t *testing.T) {
 			env := newAsyncEnvWith(t, mode.async, 2*time.Millisecond)
 			ctx := t.Context()
 			rng := rand.New(rand.NewPCG(1, uint64(mode.async)))
+			// who makes the next change, and whether its sync of a file
+			// waits for S3.
+			who := func() Cred {
+				if !mode.mixed {
+					return alice
+				}
+				return as(alice, []Async{AsyncNone, AsyncNamespace, AsyncAll}[rng.IntN(3)])
+			}
+			syncs := func(c Cred) bool { return env.fs.asyncOf(c) != AsyncAll }
+			commit := func(c Cred, ino uint64) {
+				t.Helper()
+				if err := env.fs.Commit(ctx, c, ino); err != nil {
+					t.Fatalf("Commit: %v", err)
+				}
+			}
 			var (
 				names   = map[string]uint64{} // what the directory holds
 				content = map[uint64][]byte{} // what the files hold now
@@ -385,47 +405,48 @@ func TestAsyncCrashes(t *testing.T) {
 			for round := 0; round < rounds || time.Since(start) < soak/2; round++ {
 				for range steps {
 					name, ino := pick()
+					c := who()
 					seq++
 					switch op := rng.IntN(11); {
 					case op < 2 || name == "":
 						name = fmt.Sprint("f", seq)
-						names[name] = env.create(alice, RootIno, name, 0o644).Ino
+						names[name] = env.create(c, RootIno, name, 0o644).Ino
 						content[names[name]] = nil
 					case op < 5:
 						// Small writes are stored with the metadata, large ones in segments.
 						data := pattern(1+rng.IntN([]int{100, 20000}[rng.IntN(2)]), byte(seq))
 						off := rng.IntN(len(content[ino]) + 1)
 						sync := rng.IntN(2) == 0
-						if err := env.fs.Write(ctx, alice, ino, uint64(off), data, sync); err != nil {
+						if err := env.fs.Write(ctx, c, ino, uint64(off), data, sync); err != nil {
 							t.Fatal(err)
 						}
 						content[ino] = append(content[ino][:off:off], append(data, content[ino][min(off+len(data), len(content[ino])):]...)...)
 						delete(durable, ino)
 						rewritten(ino)
-						if sync && mode.async == AsyncNamespace {
+						if sync && syncs(c) {
 							durable[ino] = content[ino]
 						}
 					case op < 6:
-						env.commit(ino)
-						if mode.async == AsyncNamespace {
+						commit(c, ino)
+						if syncs(c) {
 							durable[ino] = content[ino]
 						}
 					case op < 7:
 						size := rng.IntN(len(content[ino]) + 1)
-						env.truncate(alice, ino, uint64(size))
+						env.truncate(c, ino, uint64(size))
 						content[ino] = content[ino][:size:size]
 						delete(durable, ino)
 						rewritten(ino)
 					case op < 8:
 						to := fmt.Sprint("r", seq)
-						if err := tRename(env.fs, ctx, alice, RootIno, name, RootIno, to); err != nil {
+						if err := tRename(env.fs, ctx, c, RootIno, name, RootIno, to); err != nil {
 							t.Fatal(err)
 						}
 						delete(names, name)
 						names[to] = ino
 					case op < 9:
 						to := fmt.Sprint("l", seq)
-						if err := tLink(env.fs, ctx, alice, ino, RootIno, to); err != nil {
+						if err := tLink(env.fs, ctx, c, ino, RootIno, to); err != nil {
 							t.Fatal(err)
 						}
 						names[to] = ino
@@ -435,7 +456,7 @@ func TestAsyncCrashes(t *testing.T) {
 						if victim == ino {
 							break
 						}
-						if err := tRename(env.fs, ctx, alice, RootIno, name, RootIno, to); err != nil {
+						if err := tRename(env.fs, ctx, c, RootIno, name, RootIno, to); err != nil {
 							t.Fatal(err)
 						}
 						delete(names, name)
@@ -443,7 +464,7 @@ func TestAsyncCrashes(t *testing.T) {
 						names[to] = ino
 						saved[to] = savedFile{ino, bytes.Clone(content[ino])}
 					default:
-						if err := tRemove(env.fs, ctx, alice, RootIno, name); err != nil {
+						if err := tRemove(env.fs, ctx, c, RootIno, name); err != nil {
 							t.Fatal(err)
 						}
 						forget(name)
@@ -461,13 +482,29 @@ func TestAsyncCrashes(t *testing.T) {
 
 				// Half of the crashes come right after a commit that has
 				// nothing to flush, only lazy changes to wait for.
-				if name, ino := pick(); name != "" && mode.async == AsyncNamespace && rng.IntN(2) == 0 {
-					env.commit(ino)
+				// Among callers of every kind, the changes are those of one
+				// that does not wait and the commits those of one that does.
+				if name, ino := pick(); name != "" && mode.async != AsyncAll && rng.IntN(2) == 0 {
+					c := alice
+					if mode.mixed {
+						c = as(alice, AsyncAll)
+					}
+					commit(alice, ino)
 					size := rng.IntN(len(content[ino]) + 1)
-					env.truncate(alice, ino, uint64(size))
+					env.truncate(c, ino, uint64(size))
 					content[ino] = content[ino][:size:size]
+					if mode.mixed {
+						// A write that was answered as stored: the flush
+						// that the commit starts is not waited for by
+						// its writer, and is by who commits.
+						data := pattern(1+rng.IntN(20000), byte(round))
+						if err := env.fs.Write(ctx, c, ino, uint64(size), data, true); err != nil {
+							t.Fatal(err)
+						}
+						content[ino] = append(content[ino], data...)
+					}
 					rewritten(ino)
-					env.commit(ino)
+					commit(alice, ino)
 					durable[ino] = content[ino]
 				}
 				// The next server uploads lazy changes soon, late, or

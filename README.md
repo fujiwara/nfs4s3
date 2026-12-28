@@ -437,7 +437,7 @@ The server then neither listens for NFS nor mounts. The front end calls the file
 
 ### NFS behind TLS, and a part of the file system for each client
 
-The NFS front end takes a listener and a function that says what each connection gets ([ADR 0050](docs/ADR/0050-exports-per-connection.md)): a directory as the root, credentials that every request acts as, read-only, or an error, which closes the connection. With a listener of `crypto/tls` the function sees the certificate of the peer.
+The NFS front end takes a listener and a function that says what each connection gets ([ADR 0050](docs/ADR/0050-exports-per-connection.md)): a directory as the root, credentials that every request acts as, read-only, what waits for S3, or an error, which closes the connection. With a listener of `crypto/tls` the function sees the certificate of the peer.
 
 ```go
 opts.Frontend = server.NFS{
@@ -455,6 +455,7 @@ opts.Frontend = server.NFS{
 			Root:     tenant.dir, // the inode of a directory
 			Cred:     &vfs.Cred{UID: tenant.uid, GID: tenant.gid},
 			ReadOnly: tenant.readOnly,
+			Async:    tenant.async, // vfs.AsyncAll for a build directory; zero is what the server was started with
 		}, nil
 	},
 }
@@ -462,6 +463,7 @@ opts.Frontend = server.NFS{
 
 - The clients of such a connection reach nothing above or beside their root, whatever file handle they send, and are who the function says, whatever they send.
 - The client speaks plain NFS to a program on its own host that makes the TLS connection, such as `stunnel`, as the mount helper of Amazon EFS does. This is not RPC over TLS (RFC 9289).
+- `Async` is [`--async`](#acknowledging-before-s3-has-it) for the clients of one connection ([ADR 0063](docs/ADR/0063-async-per-export.md)). A client that waits finds what it was answered after a crash, with every change before it; a client that does not can lose the latest of its changes, and its `fsync` with `vfs.AsyncAll`. It needs a metadata store that answers early: with `sqlitestore`, `LazyInterval` set, which is how long such changes may wait; and `vfs.AsyncAll` needs a flush interval. Without, every change waits.
 - What a root does not keep in is in the [known issues](docs/known-issues.md#packages).
 
 ## Development
