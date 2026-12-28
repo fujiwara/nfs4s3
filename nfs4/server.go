@@ -122,10 +122,11 @@ type export struct {
 const scopeMagic = "\x00nfs4s3-export\x00"
 
 // scopeOf returns what tells the clients of an export from those of every
-// other: its root, its credentials and whether it is read-only. It is empty
-// for the whole file system as whoever the client says it is.
-func scopeOf(root uint64, cred *vfs.Cred, readOnly bool) string {
-	if root == vfs.RootIno && cred == nil && !readOnly {
+// other: its root, its credentials, whether it is read-only, and what waits
+// for S3. It is empty for the whole file system as whoever the client says
+// it is.
+func scopeOf(root uint64, cred *vfs.Cred, readOnly bool, async vfs.Async) string {
+	if root == vfs.RootIno && cred == nil && !readOnly && async == vfs.AsyncDefault {
 		return ""
 	}
 	b := binary.BigEndian.AppendUint64(nil, root)
@@ -136,6 +137,9 @@ func scopeOf(root uint64, cred *vfs.Cred, readOnly bool) string {
 	if cred != nil {
 		flags |= 2
 	}
+	// Two bits, above the others: an export that does not say has the
+	// scope that it had before exports could say.
+	flags |= byte(async) << 2
 	b = append(b, flags)
 	if cred != nil {
 		b = binary.BigEndian.AppendUint32(b, cred.UID)
@@ -241,7 +245,7 @@ func (s *Server) connect(conn uint64, c net.Conn) error {
 		cred.Groups = slices.Clone(cred.Groups)
 		e.cred = &cred
 	}
-	e.scope = scopeOf(e.root, e.cred, e.readOnly)
+	e.scope = scopeOf(e.root, e.cred, e.readOnly, e.async)
 	s.exports.Store(conn, e)
 	return nil
 }

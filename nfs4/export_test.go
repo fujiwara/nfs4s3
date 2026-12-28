@@ -245,12 +245,12 @@ func TestExportClients(t *testing.T) {
 	c2.newSession("host", verifier{2})
 	// A name that looks like the one the server keeps for c1.
 	c3 := s.dialAs(t, alice, nil)
-	c3.newSession((&export{scope: scopeOf(a, nil, false)}).clientOwner("host"), verifier{3})
+	c3.newSession((&export{scope: scopeOf(a, nil, false, vfs.AsyncDefault)}).clientOwner("host"), verifier{3})
 	var w writeResult
 	c1.ok(putfh(fh), write(id, 0, fileSync4, []byte("still open"), &w))
-	// The same root with other credentials, or read-only, is another
-	// export: a client that was told it is the same client would use
-	// one connection for both.
+	// The same root with other credentials, or read-only, or with
+	// something else that waits for S3, is another export: a client that
+	// was told it is the same client would use one connection for both.
 	for i, x := range []*Export{
 		{Root: a, ReadOnly: true},
 		{Root: a, Cred: &vfs.Cred{UID: 2000, GID: 2000}},
@@ -259,13 +259,17 @@ func TestExportClients(t *testing.T) {
 		{Root: a, Cred: &vfs.Cred{UID: 2000, GID: 2000, Groups: []uint32{7}}},
 		{Root: a, Cred: &vfs.Cred{UID: 2000, GID: 2000}, ReadOnly: true},
 		{ReadOnly: true},
+		{Root: a, Async: vfs.AsyncAll},
+		{Root: a, Async: vfs.AsyncNamespace},
+		{Root: a, Async: vfs.AsyncNone},
+		{Async: vfs.AsyncAll},
 	} {
 		c := s.dialAs(t, alice, x)
 		c.newSession("host", verifier{byte(10 + i)})
 	}
 	c1.ok(putfh(fh), write(id, 0, fileSync4, []byte("still open"), &w))
-	if st := s.srv.Stats(); st.Clients != 11 || st.Opens != 1 {
-		t.Errorf("%d clients and %d opens, want 11 and 1", st.Clients, st.Opens)
+	if st := s.srv.Stats(); st.Clients != 15 || st.Opens != 1 {
+		t.Errorf("%d clients and %d opens, want 15 and 1", st.Clients, st.Opens)
 	}
 
 	// The session and the client ID of c1 are nothing to c2.
@@ -299,8 +303,8 @@ func TestExportClients(t *testing.T) {
 	// And of the same export it is the client again, whose state goes.
 	c4 := s.dialAs(t, alice, &Export{Root: a})
 	c4.newSession("host", verifier{4})
-	if st := s.srv.Stats(); st.Clients != 11 || st.Opens != 0 {
-		t.Errorf("%d clients and %d opens after the client came again, want 11 and 0", st.Clients, st.Opens)
+	if st := s.srv.Stats(); st.Clients != 15 || st.Opens != 0 {
+		t.Errorf("%d clients and %d opens after the client came again, want 15 and 0", st.Clients, st.Opens)
 	}
 }
 

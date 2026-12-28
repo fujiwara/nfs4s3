@@ -23,6 +23,8 @@ Since [ADR 0050](0050-exports-per-connection.md) a command of its own says for e
 
 **A flush that has a write that nobody waits for is committed as with `--async all`**: its change is applied under the lock of the file and uploaded without it, and its small pieces go to segments and not into the metadata ([ADR 0042](0042-inline-where-it-saves-a-wait.md)). The buffer of a file remembers that such a write is in it. A caller that waits behind that flush waits for the upload.
 
+**Clients of exports that differ in what waits are different clients.** A client that mounts a server twice is told by the server whether both are one server, and uses one connection for both when they are ([ADR 0050](0050-exports-per-connection.md)): the requests of a mount that waits would then go through the export of one that does not. So the setting is part of what tells the clients of an export from those of the others, with the root, the credentials and read-only. An export that does not say is what it was before, and its clients reclaim their state across the update.
+
 **What a caller that waits reads can be lost.** It sees the changes of the others when they are applied: a name that it found, or that kept it from creating a file, can be gone after a crash. Only what it changed itself is promised.
 
 **A file system where nobody was answered early does not ask the metadata store to upload such changes.** The file system has the means to answer early whenever the store has, not only when it is opened with `--async`; a commit with nothing to flush would then take a turn of the commit loop for nothing. The file system keeps a mark that a change was answered early, set before the first such change is applied, and asks only with the mark. Set after the change, a caller that waits comes between the two and is answered without an upload: `tla/Early.tla`, where that order is `Early.fails.cfg`.
@@ -33,7 +35,7 @@ Since [ADR 0050](0050-exports-per-connection.md) a command of its own says for e
 
 ## Checked
 
-- A test fails without each of these: that the setting of the caller is looked at; that a caller that waits behind a flush that was committed early waits for the upload; the mark; that the buffer remembers a write that nobody waits for.
+- A test fails without each of these: that the setting of the caller is looked at; that a caller that waits behind a flush that was committed early waits for the upload; the mark; that the buffer remembers a write that nobody waits for; that the setting tells clients apart.
 - The tests make changes as both kinds of callers in one file system, in both directions, then open the file system from what is in S3: what a caller that waited was answered is there, with what came before it, and what came after is not.
 - Over NFS, the clients of two exports of one file system: the changes of the one take no upload, a synchronous write included, and those of the other do.
 - `make test-tla`.
