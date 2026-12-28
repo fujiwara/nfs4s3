@@ -6,7 +6,7 @@ What is measured and why is in [docs/bench-plan.md](../docs/bench-plan.md). This
 |---|---|
 | `terraform/` | the VPC, the two instances, the bucket and EFS |
 | `run.sh` | drives a run from the local machine, through Systems Manager |
-| `profiles/` | the sizes and the targets of a run: `smoke.env`, `full.env`, `full-notree.env`, `sync.env`, `variations.env`, `small.env`, `tree.env`, `writes.env`, `v42.env` |
+| `profiles/` | the sizes and the targets of a run: `smoke.env`, `full.env`, `full-notree.env`, `sync.env`, `variations.env`, `small.env`, `tree.env`, `writes.env`, `v42.env`, `helper.env` |
 | `fio/` | the fio job files; the sizes come from the profile |
 | `remote/` | what runs on the instances: `targets.sh` says what each target is |
 | `summarize.py` | turns the results into tables |
@@ -26,6 +26,7 @@ $ bench/run.sh writes               # the random writes of full and the start af
                                     # then the server is killed and started, and a standby takes over (TAKEOVER=3)
 $ bench/run.sh tree                 # the Linux tree unpacked and read, with little else
 $ bench/run.sh v42                  # NFSv4.2: a copy and a clone made by the server, a hole, on a file of 4 GiB
+$ bench/run.sh helper               # the mount helper of examples/mount-helper beside a plain mount, at the sizes of full
 $ terraform -chdir=bench/terraform destroy
 ```
 
@@ -68,6 +69,7 @@ $ TARGETS="knfsd-gp3 nfs4s3-async-all nfs4s3-async-all-memlimit" bench/run.sh fu
 $ bench/run.sh writes
 $ bench/run.sh small
 $ bench/run.sh v42
+$ bench/run.sh helper
 ```
 
 and then
@@ -106,6 +108,8 @@ A profile with `V42` has a phase `v42` for targets that are mounted with NFSv4.2
 
 The memory of `nfs4s3` (its RSS) is noted every two seconds, and the summary has the most it had during each job. `nfs4s3-async-all-memlimit` runs with `GOMEMLIMIT` at twice `--buffer-limit` plus `--cache-memory` plus 256 MiB, beside `nfs4s3-async-all` without one.
 
+A target with `-helper` in its name is mounted with the mount helper of [`examples/mount-helper`](../examples/mount-helper) (`mount -t nfs4s3`), and its server is the `nfs4s3-tls` of that example, with a certificate that it makes for itself and that the helper does not check. The mount asks for nothing: the server, its flags and the options of the NFS client are those of the target without `-helper`, and what differs is TLS and the process on the client that carries the connections. The CPU time and the memory of that process are noted at the end of every phase (`helper-PHASE.txt`). `helper` runs three such pairs; `smoke` has one target of them.
+
 Mountpoint runs only what creates and reads whole files. On EFS the jobs are bounded by size and run once, because it charges by the byte.
 
 ## The dashboard
@@ -118,9 +122,9 @@ The targets do not promise the same, and the summary starts with a table of what
 
 | When a change is acknowledged it is | Targets |
 |---|---|
-| in S3, which keeps it in several zones | `nfs4s3`, `nfs4s3-fuse`, `zerofs-nfs-sync` (ZeroFS with `sync_writes`) |
+| in S3, which keeps it in several zones | `nfs4s3`, `nfs4s3-fuse`, `nfs4s3-helper`, `zerofs-nfs-sync` (ZeroFS with `sync_writes`) |
 | in EFS, in several zones | `efs` |
-| not yet in S3 | `nfs4s3-async-all`, `nfs4s3-fuse-async-all`, `zerofs-nfs`, `zerofs-9p` |
+| not yet in S3 | `nfs4s3-async-all`, `nfs4s3-fuse-async-all`, `nfs4s3-helper-async-all`, `zerofs-nfs`, `zerofs-9p` |
 | on an EBS volume, in one zone | `knfsd-gp3`: the NFS server of Linux on a gp3 volume, exported `sync`. What the others are compared with |
 | not yet on the volume | `knfsd-gp3-async`, the same exported `async` |
 | in S3 once the file is closed | `mountpoint`, `mountpoint-cache` |

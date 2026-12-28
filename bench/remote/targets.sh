@@ -9,6 +9,8 @@
 #   server_args  more arguments for it; for knfsd, sync or async of the export
 #   memlimit     yes to run nfs4s3 with GOMEMLIMIT, see server.sh
 #   mount        how the client mounts it: nfs4, nfs3, 9p, efs, gp3, mountpoint;
+#                helper is nfs4 through the mount helper of
+#                examples/mount-helper, and the server is then its nfs4s3-tls;
 #                fuse is mounted by the server on its own host, and the
 #                workloads run there
 #   mount_opts   options of that mount
@@ -42,6 +44,14 @@ target_config() {
     nfs4s3-pipeline8) kind=nfs4s3 server_args='--commit-pipeline 8' mount=nfs4 mount_opts=$nfs41 waits=yes ;;
     nfs4s3-async-namespace) kind=nfs4s3 server_args='--async namespace' mount=nfs4 mount_opts=$nfs41 waits=yes ;;
     nfs4s3-async-all) kind=nfs4s3 server_args='--async all' mount=nfs4 mount_opts=$nfs41 ;;
+    nfs4s3-async-all-nconnect4) kind=nfs4s3 server_args='--async all' mount=nfs4 mount_opts=$nfs41,nconnect=4 ;;
+    # Through the mount helper of examples/mount-helper: TLS, made by a
+    # process on the client, to the server of that example. The mount asks
+    # for nothing, so that only the way to the server differs from the
+    # target without -helper.
+    nfs4s3-helper) kind=nfs4s3 mount=helper mount_opts=$nfs41 waits=yes ;;
+    nfs4s3-helper-async-all) kind=nfs4s3 server_args='--async all' mount=helper mount_opts=$nfs41 ;;
+    nfs4s3-helper-async-all-nconnect4) kind=nfs4s3 server_args='--async all' mount=helper mount_opts=$nfs41,nconnect=4 ;;
     # With a limit for the memory of the Go runtime.
     nfs4s3-async-all-memlimit) kind=nfs4s3 server_args='--async all' memlimit=yes mount=nfs4 mount_opts=$nfs41 ;;
     # Mounted through FUSE on the host of the server, without NFS.

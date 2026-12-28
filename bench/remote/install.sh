@@ -30,6 +30,7 @@ server)
         chmod +x nfs4s3-old
         echo "nfs4s3-old: commit $OLD_COMMIT" >>"$versions"
     fi
+    chmod +x nfs4s3-tls
     # For the targets that the server mounts itself through FUSE, whose
     # workloads run here.
     if ! command -v fio >/dev/null || ! command -v fusermount3 >/dev/null; then
@@ -57,6 +58,8 @@ client)
             "https://s3.amazonaws.com/mountpoint-s3-release/$MOUNTPOINT_VERSION/$arch/mount-s3.deb"
         apt-get install -y -qq /var/tmp/mount-s3.deb >/dev/null
     fi
+    # Where mount looks for the helper of the type nfs4s3.
+    install -m 0755 mount.nfs4s3 /sbin/mount.nfs4s3
     # The 9p client of the kernel is not in the base modules.
     modprobe 9p 2>/dev/null || apt-get install -y -qq "linux-modules-extra-$(uname -r)" >/dev/null || true
     {

@@ -39,6 +39,11 @@ fuse)
 nfs4)
     mount -t nfs4 -o "$mount_opts" "$SERVER_IP:/" $mnt
     ;;
+helper)
+    # /sbin/mount.nfs4s3, see install.sh. The certificate of the server is
+    # its own, see server.sh.
+    mount -t nfs4s3 -o "$mount_opts,tlsinsecure" "$SERVER_IP:/" $mnt
+    ;;
 nfs3)
     mount -t nfs -o "$mount_opts" "$SERVER_IP:/" $mnt
     ;;
@@ -88,8 +93,13 @@ status=$?
 
 if [ "$mounted" = yes ]; then
     case $mount in
-    nfs4 | nfs3 | efs) cp /proc/self/mountstats "$out/mountstats-$phase.txt" ;;
+    nfs4 | nfs3 | efs | helper) cp /proc/self/mountstats "$out/mountstats-$phase.txt" ;;
     esac
+    # What the process of the mount helper cost the client in this phase: its
+    # CPU time and its memory (KiB).
+    if [ "$mount" = helper ]; then
+        ps -o cputime=,rss= -C mount.nfs4s3 | tee "$out/helper-$phase.txt"
+    fi
     # What the comparison left on a file system that is kept is removed.
     if [ -n "$last" ] && [ "$mount" = efs ]; then
         rm -rf "$dir"
