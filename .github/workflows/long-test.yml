@@ -109,6 +109,10 @@ jobs:
             id: linux-export
             target: test-linux-export
             timeout: 30
+          - name: Mount helper (Linux client)
+            id: linux-mount-helper
+            target: test-linux-mount-helper
+            timeout: 30
           - name: Snapshot beside the file system (Linux client)
             id: linux-snapshot
             target: test-linux-snapshot

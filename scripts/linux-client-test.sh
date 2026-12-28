@@ -18,6 +18,10 @@
 #                 gets (internal/testutil/exportserver). The guest finds its
 #                 port in EXPORT_PORT and the certificates under /certs of
 #                 the HTTP server.
+#   MOUNT_HELPER  set to start the server of examples/mount-helper on a file
+#                 system of its own, for the test of its mount helper. The
+#                 guest finds its port in HELPER_PORT, and the helper and
+#                 the certificate of the server at the HTTP server.
 #   GUEST_ENV     variable assignments for the guest script, such as "SOAK_SECONDS=600"
 #   S3_BUCKET     use this bucket of a real S3 instead of an S3 server in a container
 #   S3FAULT_ARGS  arguments for the s3fault proxy between the server and S3,
@@ -111,6 +115,39 @@ if [ -n "${EXPORT_SERVER:-}" ]; then
         exit 1
     fi
 fi
+helper_port=
+if [ -n "${MOUNT_HELPER:-}" ]; then
+    go build -o "$work/nfs4s3-tls" "$root/examples/mount-helper/nfs4s3-tls"
+    CGO_ENABLED=0 go build -o "$seed/mount.nfs4s3" "$root/examples/mount-helper/mount.nfs4s3"
+    # A certificate that is its own authority, for a name that the guest
+    # gives the helper: it reaches the server by an address.
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 \
+        -subj /CN=nfs4s3.test -addext subjectAltName=DNS:nfs4s3.test \
+        -keyout "$work/helper-key.pem" -out "$seed/helper-ca.pem" 2>/dev/null
+    helper_common=(--bucket "$s3_bucket" --fs-id helper)
+    # Not sticky: the server makes the files of a mount those of the user
+    # that the mount asked for, and the client of Linux refuses to open a
+    # file that it created in a sticky directory and that is then not of
+    # the process (fs.protected_regular).
+    "$work/nfs4s3" "${helper_common[@]}" "${s3_direct_args[@]}" --dir "$work/helper-local" init --root-mode 0777
+    helper_port=$(free_port)
+    "$work/nfs4s3-tls" "${helper_common[@]}" "${s3_args[@]}" --dir "$work/helper-local" \
+        --tls-cert "$seed/helper-ca.pem" --tls-key "$work/helper-key.pem" \
+        --listen "127.0.0.1:$helper_port" >"$work/helper-server.log" 2>&1 &
+    helper_pid=$!
+    pids+=("$helper_pid")
+    for _ in $(seq 300); do
+        if grep -q '"msg":"serving"' "$work/helper-server.log"; then
+            break
+        fi
+        sleep 0.1
+    done
+    if ! grep -q '"msg":"serving"' "$work/helper-server.log"; then
+        echo "the server of the mount helper did not start" >&2
+        cat "$work/helper-server.log" >&2
+        exit 1
+    fi
+fi
 {
     cat <<YAML
 #cloud-config
@@ -123,7 +160,7 @@ write_files:
     encoding: b64
     content: $(base64 --wrap=0 "$root/scripts/linux-client-lib.sh")
 runcmd:
-  - [bash, -c, "NFS_PORT=$nfs_port HTTP_PORT=$http_port S3_PORT=$s3_guest_port EXPORT_PORT=$export_port NFS_VERS=${NFS_VERS:-4.1} ${GUEST_ENV:-} /root/guest.sh >/root/guest.log 2>&1; rc=\$?; (cat /root/guest.log; dmesg | grep -i nfs | tail -n 20; echo NFS4S3-TEST-EXIT=\$rc) >/dev/ttyS0; poweroff -f"]
+  - [bash, -c, "NFS_PORT=$nfs_port HTTP_PORT=$http_port S3_PORT=$s3_guest_port EXPORT_PORT=$export_port HELPER_PORT=$helper_port NFS_VERS=${NFS_VERS:-4.1} ${GUEST_ENV:-} /root/guest.sh >/root/guest.log 2>&1; rc=\$?; (cat /root/guest.log; dmesg | grep -i nfs | tail -n 20; echo NFS4S3-TEST-EXIT=\$rc) >/dev/ttyS0; poweroff -f"]
 YAML
 } >"$seed/user-data"
 touch "$seed/vendor-data"
@@ -186,6 +223,29 @@ if [ -n "${EXPORT_SERVER:-}" ]; then
         echo "the server of the exports did not log that it refused a client"
         tail -n 30 "$work/exportserver.log"
         consistent=no
+    fi
+fi
+
+# The server of the mount helper says what each mount asked for, and its
+# file system must be consistent too.
+if [ -n "${MOUNT_HELPER:-}" ]; then
+    kill "$helper_pid"
+    while kill -0 "$helper_pid" 2>/dev/null; do
+        sleep 0.1
+    done
+    cp "$work/helper-server.log" "$cache/last-helper-server.log"
+    for want in '"uid":1000,"gid":1000,"groups":\[7,8\]' '"read_only":true' '"async":"all"' '"async":"namespace"'; do
+        if ! grep '"msg":"connection"' "$work/helper-server.log" | grep -q "$want"; then
+            echo "the server of the mount helper logged no connection with $want"
+            consistent=no
+        fi
+    done
+    echo "--- fsck of the file system of the mount helper ---"
+    if ! "$work/nfs4s3" "${helper_common[@]}" "${s3_direct_args[@]}" --dir "$work/helper-fsck" --log-level warn fsck --verify-data; then
+        consistent=no
+    fi
+    if [ $consistent = no ]; then
+        tail -n 30 "$work/helper-server.log"
     fi
 fi
 
