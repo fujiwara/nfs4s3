@@ -20,7 +20,6 @@ import (
 	"github.com/fujiwara/nfs4s3/blockcache"
 	"github.com/fujiwara/nfs4s3/metastore"
 	"github.com/fujiwara/nfs4s3/objstore"
-	"github.com/fujiwara/nfs4s3/segment"
 	"github.com/fujiwara/nfs4s3/vfs"
 )
 
@@ -122,10 +121,10 @@ func Serve(ctx context.Context, opts Options, open func(context.Context, *Env) (
 		return err
 	}
 	async := map[string]vfs.Async{"": vfs.AsyncNone, "none": vfs.AsyncNone, "namespace": vfs.AsyncNamespace, "all": vfs.AsyncAll}[opts.Async]
-	var snapshot segment.ID
+	var snapshot vfs.SnapshotID
 	if opts.Snapshot != "" {
-		if snapshot, err = segment.ParseID(opts.Snapshot); err != nil {
-			return fmt.Errorf("--snapshot %q: not the ID of a snapshot", opts.Snapshot)
+		if snapshot, err = vfs.ParseSnapshotID(opts.Snapshot); err != nil {
+			return fmt.Errorf("--snapshot: %w", err)
 		}
 		if async != vfs.AsyncNone {
 			return errors.New("--async is for a file system that is written: a snapshot is not")

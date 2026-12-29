@@ -18,6 +18,7 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+	"uuid"
 
 	"github.com/fujiwara/nfs4s3/metastore"
 	"github.com/fujiwara/nfs4s3/objstore"
@@ -52,29 +53,82 @@ var (
 // snapshot, and holds the ID of the snapshot.
 var keyRestoring = []byte{kindConfig, 'r', 'e', 's', 't', 'o', 'r', 'i', 'n', 'g'}
 
-func snapshotKey(id segment.ID) []byte {
+func snapshotKey(id SnapshotID) []byte {
 	return append([]byte{kindSnapshot}, id[:]...)
 }
 
-func holdPrefix(id segment.ID) []byte {
+func holdPrefix(id SnapshotID) []byte {
 	return append([]byte{kindHold}, id[:]...)
 }
 
-func holdKey(id, seg segment.ID) []byte {
+func holdKey(id SnapshotID, seg segment.ID) []byte {
 	return append(holdPrefix(id), seg[:]...)
 }
+
+// SnapshotID identifies a snapshot: a UUID of version 7 (RFC 9562), which
+// has the time it was made in its first 48 bits and sorts by it.
+//
+// It is shown as a UUID is, with hyphens, and read in that form or as 32
+// hex digits. In the keys of objects and in what is stored it is the 32 hex
+// digits (Key). The snapshots of before it was a UUID have IDs with the
+// same time and random bits where a UUID has its version: they are shown
+// and read the same way.
+type SnapshotID segment.ID
+
+// NewSnapshotID returns a new ID for the current time.
+func NewSnapshotID() SnapshotID { return SnapshotID(uuid.NewV7()) }
+
+// ParseSnapshotID parses an ID as String or Key return it.
+func ParseSnapshotID(s string) (SnapshotID, error) {
+	u, err := uuid.Parse(s)
+	if err != nil {
+		return SnapshotID{}, fmt.Errorf("%q is not the ID of a snapshot", s)
+	}
+	return SnapshotID(u), nil
+}
+
+// parseSnapshotKey parses what Key returns, and nothing else.
+func parseSnapshotKey(s string) (SnapshotID, error) {
+	id, err := segment.ParseID(s)
+	return SnapshotID(id), err
+}
+
+// shownSnapshot returns the ID of a snapshot that is stored as a key, as it
+// is shown; what is no such key, as it is.
+func shownSnapshot(stored []byte) string {
+	s := string(stored)
+	rest, view := strings.CutPrefix(s, "view ")
+	id, err := parseSnapshotKey(rest)
+	if err != nil {
+		return s
+	}
+	if view {
+		return "view " + id.String()
+	}
+	return id.String()
+}
+
+// String returns the ID as a UUID is written: 8-4-4-4-12 hex digits.
+func (id SnapshotID) String() string { return uuid.UUID(id).String() }
+
+// Key returns the ID as it is in the keys of objects and in what is
+// stored: 32 hex digits, which sort like the ID itself.
+func (id SnapshotID) Key() string { return segment.ID(id).String() }
+
+// Time returns the time recorded in the ID: when the snapshot was begun.
+func (id SnapshotID) Time() time.Time { return segment.ID(id).Time() }
 
 // SnapshotPrefix is the key prefix of the objects of all snapshots.
 func SnapshotPrefix(fsid string) string { return fsid + "/snap/" }
 
 // SnapshotMetaKey is the key of the object with the metadata of a snapshot.
-func SnapshotMetaKey(fsid string, id segment.ID) string {
-	return SnapshotPrefix(fsid) + id.String() + "/meta"
+func SnapshotMetaKey(fsid string, id SnapshotID) string {
+	return SnapshotPrefix(fsid) + id.Key() + "/meta"
 }
 
 // SnapshotManifestKey is the key of the manifest of a snapshot.
-func SnapshotManifestKey(fsid string, id segment.ID) string {
-	return SnapshotPrefix(fsid) + id.String() + "/manifest"
+func SnapshotManifestKey(fsid string, id SnapshotID) string {
+	return SnapshotPrefix(fsid) + id.Key() + "/manifest"
 }
 
 // The states of the record of a snapshot.
@@ -103,8 +157,8 @@ func (r *snapshotRecord) encode() []byte {
 	return b
 }
 
-func decodeSnapshotRecord(key, value []byte) (segment.ID, *snapshotRecord, error) {
-	var id segment.ID
+func decodeSnapshotRecord(key, value []byte) (SnapshotID, *snapshotRecord, error) {
+	var id SnapshotID
 	if len(key) != 17 {
 		return id, nil, fmt.Errorf("%w: snapshot key of %d bytes", ErrCorrupt, len(key))
 	}
@@ -123,7 +177,7 @@ func decodeSnapshotRecord(key, value []byte) (segment.ID, *snapshotRecord, error
 
 // Snapshot is a snapshot that the file system has.
 type Snapshot struct {
-	ID   segment.ID
+	ID   SnapshotID
 	Name string
 	// Time is when the metadata was read: the snapshot has what the
 	// server had persisted by then.
@@ -199,7 +253,7 @@ func (m *SnapshotManifest) record() *snapshotRecord {
 
 // parseSnapshotManifest reads a manifest and checks that it is the one of
 // the snapshot.
-func parseSnapshotManifest(b []byte, fsid string, id segment.ID) (*SnapshotManifest, error) {
+func parseSnapshotManifest(b []byte, fsid string, id SnapshotID) (*SnapshotManifest, error) {
 	var m SnapshotManifest
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, fmt.Errorf("manifest of snapshot %s: %w", id, err)
@@ -207,7 +261,7 @@ func parseSnapshotManifest(b []byte, fsid string, id segment.ID) (*SnapshotManif
 	if m.Version != snapshotManifestVersion {
 		return nil, fmt.Errorf("manifest of snapshot %s: unsupported version %d", id, m.Version)
 	}
-	if m.ID != id.String() || m.FSID != fsid {
+	if m.ID != id.Key() || m.FSID != fsid {
 		return nil, fmt.Errorf("manifest of snapshot %s says it is snapshot %s of the file system %q", id, m.ID, m.FSID)
 	}
 	for _, s := range m.Segments {
@@ -438,7 +492,7 @@ func (fs *FS) CreateSnapshot(ctx context.Context, name string) (snap Snapshot, e
 
 	// 1. The record, as pending: from here on the garbage collection
 	// deletes no segment, whatever the files lose meanwhile.
-	id := segment.NewID()
+	id := NewSnapshotID()
 	rec := &snapshotRecord{State: snapshotPending, Name: name, Time: fs.opts.Now().UnixNano()}
 	var b metastore.Batch
 	b.Put(snapshotKey(id), rec.encode())
@@ -471,7 +525,7 @@ func (fs *FS) CreateSnapshot(ctx context.Context, name string) (snap Snapshot, e
 	if err != nil {
 		return snap, err
 	}
-	m.ID, m.FSID, m.Name = id.String(), fs.opts.FSID, name
+	m.ID, m.FSID, m.Name = id.Key(), fs.opts.FSID, name
 	if err := fs.snapshotAt("view"); err != nil {
 		return snap, err
 	}
@@ -539,7 +593,7 @@ func (fs *FS) snapshotAt(step string) error {
 	return fs.snapshotStep(step)
 }
 
-func (r *snapshotRecord) snapshot(id segment.ID) Snapshot {
+func (r *snapshotRecord) snapshot(id SnapshotID) Snapshot {
 	return Snapshot{
 		ID: id, Name: r.Name, Time: time.Unix(0, r.Time),
 		MetaBytes: r.MetaBytes, Segments: r.Segments, SegmentBytes: r.SegmentBytes,
@@ -683,7 +737,7 @@ func (fs *FS) Snapshots(ctx context.Context) ([]Snapshot, error) {
 
 // DeleteSnapshot deletes a snapshot. The segments that only it needed go
 // with the next runs of the garbage collection.
-func (fs *FS) DeleteSnapshot(ctx context.Context, id segment.ID) error {
+func (fs *FS) DeleteSnapshot(ctx context.Context, id SnapshotID) error {
 	if fs.view {
 		return ErrReadOnly
 	}
@@ -708,7 +762,7 @@ func (fs *FS) DeleteSnapshot(ctx context.Context, id segment.ID) error {
 //
 // The record says that the snapshot is being deleted before anything goes:
 // a server that starts finds it and goes on.
-func (fs *FS) dropSnapshot(ctx context.Context, id segment.ID) error {
+func (fs *FS) dropSnapshot(ctx context.Context, id SnapshotID) error {
 	v, err := fs.meta.Get(ctx, snapshotKey(id))
 	if err != nil {
 		return err
@@ -770,7 +824,7 @@ func (fs *FS) cleanSnapshots(ctx context.Context) error {
 		return nil
 	}
 	defer fs.snapMu.Unlock()
-	var ids []segment.ID
+	var ids []SnapshotID
 	err := fs.scan(ctx, []byte{kindSnapshot}, nil, func(kv metastore.KV) (bool, error) {
 		id, rec, err := decodeSnapshotRecord(kv.Key, kv.Value)
 		if err != nil {
@@ -829,16 +883,16 @@ func (fs *FS) snapshotHolds(ctx context.Context) (pending bool, held map[segment
 
 // snapshotOfKey returns the snapshot that an object below the prefix of the
 // snapshots belongs to.
-func snapshotOfKey(fsid, key string) (segment.ID, bool) {
+func snapshotOfKey(fsid, key string) (SnapshotID, bool) {
 	rest, ok := strings.CutPrefix(key, SnapshotPrefix(fsid))
 	if !ok {
-		return segment.ID{}, false
+		return SnapshotID{}, false
 	}
 	name, file, ok := strings.Cut(rest, "/")
 	if !ok || file != "meta" && file != "manifest" {
-		return segment.ID{}, false
+		return SnapshotID{}, false
 	}
-	id, err := segment.ParseID(name)
+	id, err := parseSnapshotKey(name)
 	return id, err == nil
 }
 

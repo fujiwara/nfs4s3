@@ -152,14 +152,15 @@ The server makes it while it serves. The commands ask it at its admin endpoint (
 
 ```console
 $ nfs4s3 snapshot create --admin 127.0.0.1:9090 --name before-upgrade
-0193f8a1c2d45e6f8a9b0c1d2e3f4a5b
+01a2b194-0e80-7c2d-95e6-f8a9b0c1d2e3
 $ nfs4s3 --bucket my-bucket --fs-id fs1 snapshot list
-ID                                TIME                  STATE     SEGMENTS  BYTES       NAME
-0193f8a1c2d45e6f8a9b0c1d2e3f4a5b  2026-12-26T09:00:00Z  complete  412       1288490188  before-upgrade
-$ nfs4s3 snapshot delete --admin 127.0.0.1:9090 0193f8a1c2d45e6f8a9b0c1d2e3f4a5b
+ID                                    TIME                  STATE     SEGMENTS  BYTES       NAME
+01a2b194-0e80-7c2d-95e6-f8a9b0c1d2e3  2026-12-26T09:00:00Z  complete  412       1288490188  before-upgrade
+$ nfs4s3 snapshot delete --admin 127.0.0.1:9090 01a2b194-0e80-7c2d-95e6-f8a9b0c1d2e3
 ```
 
 - A snapshot has what the server was sent before it was asked for. What a client still holds in its page cache is not in it: run `sync -f /mnt` on the clients first, or stop what writes.
+- The ID of a snapshot is a UUID of version 7, which has the time it was made in it and sorts by it. The commands also take it without the hyphens, as it is in the keys of its objects (`<fs-id>/snap/<32 hex digits>/`) and in the name of its local directory.
 - `snapshot list` reads the bucket and needs no server; `--json` prints a line of JSON for each snapshot. The admin endpoint answers the same requests itself: `POST /snapshots?name=...`, `GET /snapshots` and `DELETE /snapshots/<id>`.
 - Deleting a snapshot frees nothing at once: the garbage collection deletes the segments that only it needed.
 - `fsck` checks that every snapshot has its objects and its segments.
@@ -167,7 +168,7 @@ $ nfs4s3 snapshot delete --admin 127.0.0.1:9090 0193f8a1c2d45e6f8a9b0c1d2e3f4a5b
 To put the file system back to a snapshot, stop the server and run:
 
 ```console
-$ nfs4s3 --bucket my-bucket --fs-id fs1 snapshot restore --replace 0193f8a1c2d45e6f8a9b0c1d2e3f4a5b
+$ nfs4s3 --bucket my-bucket --fs-id fs1 snapshot restore --replace 01a2b194-0e80-7c2d-95e6-f8a9b0c1d2e3
 ```
 
 It replaces the metadata and copies no data. What was written after the snapshot is gone, except for what later snapshots have: those stay, and can be restored in turn. Clients have to mount again. If the restore is interrupted, the file system cannot be served until it is run again.
@@ -175,7 +176,7 @@ It replaces the metadata and copies no data. What was written after the snapshot
 #### What changed between two snapshots
 
 ```console
-$ nfs4s3 --bucket my-bucket --fs-id fs1 snapshot diff 0193f8a1c2d45e6f8a9b0c1d2e3f4a5b 0193fd3e77aa4c0e9d1f2a3b4c5d6e7f
+$ nfs4s3 --bucket my-bucket --fs-id fs1 snapshot diff 01a2b194-0e80-7c2d-95e6-f8a9b0c1d2e3 01a2b6ba-6a80-77aa-9c0e-9d1f2a3b4c5d
 M	.
 A	project/new.txt
 M	project/report.txt
@@ -205,7 +206,7 @@ $ rsync -a --ignore-times --from0 --files-from=changed /mnt/snapshot/ /backup/
 A snapshot is served by a server of its own, read-only, while the server of the file system goes on. Mount both and copy what you need:
 
 ```console
-$ nfs4s3 --bucket my-bucket --fs-id fs1 serve --snapshot 0193f8a1c2d45e6f8a9b0c1d2e3f4a5b --listen 0.0.0.0:2050
+$ nfs4s3 --bucket my-bucket --fs-id fs1 serve --snapshot 01a2b194-0e80-7c2d-95e6-f8a9b0c1d2e3 --listen 0.0.0.0:2050
 $ mount -t nfs4 -o vers=4.1,port=2050,ro server:/ /mnt/snapshot
 $ cp -a /mnt/snapshot/project/report.txt /mnt/fs/project/
 ```
@@ -224,11 +225,11 @@ In the copy:
 
 ```console
 $ nfs4s3 --bucket my-backup --fs-id fs1 snapshot list
-ID                                TIME                  STATE                   SEGMENTS  BYTES       NAME
-0193f8a1c2d45e6f8a9b0c1d2e3f4a5b  2026-12-26T09:00:00Z  complete                412       1288490188  nightly
-0193fdc7a4b05f6e7d8c9b0a1f2e3d4c  2026-12-27T09:00:00Z  waiting for 3 segments  431       1341002211  nightly
+ID                                    TIME                  STATE                   SEGMENTS  BYTES       NAME
+01a2b194-0e80-7c2d-95e6-f8a9b0c1d2e3  2026-12-26T09:00:00Z  complete                412       1288490188  nightly
+01a2b6ba-6a80-77aa-9c0e-9d1f2a3b4c5d  2026-12-27T09:00:00Z  waiting for 3 segments  431       1341002211  nightly
 $ nfs4s3 --bucket my-backup --fs-id fs1 snapshot prune --keep 7
-$ nfs4s3 --bucket my-backup --fs-id fs1 snapshot restore 0193f8a1c2d45e6f8a9b0c1d2e3f4a5b
+$ nfs4s3 --bucket my-backup --fs-id fs1 snapshot restore 01a2b194-0e80-7c2d-95e6-f8a9b0c1d2e3
 $ nfs4s3 --bucket my-backup --fs-id fs1 serve
 ```
 

@@ -206,7 +206,7 @@ func (c *checker) run() error {
 	if v, err := c.meta.Get(c.ctx, keyRestoring); err != nil {
 		return err
 	} else if v != nil {
-		if err := c.problemf("the restore of snapshot %s did not finish", v); err != nil {
+		if err := c.problemf("the restore of snapshot %s did not finish", shownSnapshot(v)); err != nil {
 			return err
 		}
 	}
@@ -325,7 +325,7 @@ func (c *checker) checkQuota() error {
 // segments that its manifest names: what the garbage collection goes by is
 // what a restore needs.
 func (c *checker) checkSnapshots(segments map[segment.ID]*segmentUse) error {
-	states := make(map[segment.ID]string)
+	states := make(map[SnapshotID]string)
 	err := c.scan([]byte{kindSnapshot}, func(kv metastore.KV) error {
 		id, rec, err := decodeSnapshotRecord(kv.Key, kv.Value)
 		if err != nil {
@@ -342,13 +342,14 @@ func (c *checker) checkSnapshots(segments map[segment.ID]*segmentUse) error {
 	if err != nil {
 		return err
 	}
-	holds := make(map[segment.ID]map[segment.ID]struct{})
-	orphaned := make(map[segment.ID]bool)
+	holds := make(map[SnapshotID]map[segment.ID]struct{})
+	orphaned := make(map[SnapshotID]bool)
 	err = c.scan([]byte{kindHold}, func(kv metastore.KV) error {
 		if len(kv.Key) != 33 {
 			return c.problemf("hold key of %d bytes", len(kv.Key))
 		}
-		var id, seg segment.ID
+		var id SnapshotID
+		var seg segment.ID
 		copy(id[:], kv.Key[1:17])
 		copy(seg[:], kv.Key[17:])
 		if _, ok := states[id]; !ok {
@@ -376,13 +377,13 @@ func (c *checker) checkSnapshots(segments map[segment.ID]*segmentUse) error {
 	if err != nil || c.objs == nil {
 		return err
 	}
-	ids := make([]segment.ID, 0, len(states))
+	ids := make([]SnapshotID, 0, len(states))
 	for id, state := range states {
 		if state == snapshotComplete {
 			ids = append(ids, id)
 		}
 	}
-	slices.SortFunc(ids, func(a, b segment.ID) int { return bytes.Compare(a[:], b[:]) })
+	slices.SortFunc(ids, func(a, b SnapshotID) int { return bytes.Compare(a[:], b[:]) })
 	for _, id := range ids {
 		m, err := readSnapshotManifest(c.ctx, c.objs, c.opts.FSID, id)
 		if errors.Is(err, objstore.ErrNotFound) {
@@ -417,7 +418,7 @@ func (c *checker) checkSnapshots(segments map[segment.ID]*segmentUse) error {
 
 // checkSnapshotMeta compares the object with the metadata of a snapshot
 // with what the manifest says about it.
-func (c *checker) checkSnapshotMeta(id segment.ID, m *SnapshotManifest) error {
+func (c *checker) checkSnapshotMeta(id SnapshotID, m *SnapshotManifest) error {
 	key := SnapshotMetaKey(c.opts.FSID, id)
 	if !c.opts.VerifyData {
 		info, err := c.objs.Head(c.ctx, key)

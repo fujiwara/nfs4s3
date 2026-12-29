@@ -106,7 +106,7 @@ func (e *testEnv) remove(name string) {
 // objects of the file system, checks what that gives and opens it. Nothing
 // may be written through the file system that is returned: it shares the
 // segments with the one of the test.
-func (e *testEnv) restored(id segment.ID) *FS {
+func (e *testEnv) restored(id SnapshotID) *FS {
 	e.t.Helper()
 	meta := memstore.Open(memstore.NewDisk())
 	if _, err := RestoreSnapshot(e.t.Context(), meta, e.objs, id, RestoreOptions{FSID: e.opts.FSID, TempDir: e.t.TempDir()}); err != nil {
@@ -332,7 +332,7 @@ func TestSnapshotOrder(t *testing.T) {
 		if rec.State != snapshotPending || holds != want[0] || objects != want[1] {
 			t.Errorf("at %q: the record is %s, with %d holds and %d objects, want pending, %d and %d", step, rec.State, holds, objects, want[0], want[1])
 		}
-		if step == "meta" && env.snapshotObjects()[0] != SnapshotMetaKey(env.opts.FSID, segment.ID(states[0].Key[1:])) {
+		if step == "meta" && env.snapshotObjects()[0] != SnapshotMetaKey(env.opts.FSID, SnapshotID(states[0].Key[1:])) {
 			t.Errorf("at %q: the object is %q", step, env.snapshotObjects())
 		}
 		return nil
@@ -451,7 +451,7 @@ func TestGCSnapshotStrays(t *testing.T) {
 	env := newEnv(t, func(o *Options) { o.Now = clock.Now })
 	env.file("a", pattern(30_000, 1))
 	snap := env.snapshot("")
-	stray := segment.NewID()
+	stray := NewSnapshotID()
 	put := func(key string) {
 		if _, err := env.objs.Put(t.Context(), key, strings.NewReader("x"), objstore.PutOptions{}); err != nil {
 			t.Fatal(err)
@@ -517,7 +517,7 @@ func TestSnapshotRestoreInPlace(t *testing.T) {
 		t.Fatalf("a restore over a file system, without being told to replace it: %v", err)
 	}
 	opts.Replace = true
-	if _, err := RestoreSnapshot(ctx, env.meta, env.objs, segment.NewID(), opts); !errors.Is(err, ErrNoSnapshot) {
+	if _, err := RestoreSnapshot(ctx, env.meta, env.objs, NewSnapshotID(), opts); !errors.Is(err, ErrNoSnapshot) {
 		t.Fatalf("a restore of a snapshot that is not there: %v", err)
 	}
 	stats, err := RestoreSnapshot(ctx, env.meta, env.objs, first.ID, opts)
@@ -809,10 +809,10 @@ func (c *copyOf) segment(id segment.ID) { c.put(segment.Key(c.fsid, id), make([]
 
 // snapshot puts the objects of a snapshot that names the segments: all of
 // them, or only the manifest, or only the metadata.
-func (c *copyOf) snapshot(at time.Time, n byte, manifest, meta bool, segs ...segment.ID) segment.ID {
+func (c *copyOf) snapshot(at time.Time, n byte, manifest, meta bool, segs ...segment.ID) SnapshotID {
 	c.t.Helper()
-	id := idAt(at, n)
-	m := SnapshotManifest{Version: snapshotManifestVersion, ID: id.String(), FSID: c.fsid, Time: at, Meta: SnapshotMeta{Bytes: 10}}
+	id := SnapshotID(idAt(at, n))
+	m := SnapshotManifest{Version: snapshotManifestVersion, ID: id.Key(), FSID: c.fsid, Time: at, Meta: SnapshotMeta{Bytes: 10}}
 	for _, s := range segs {
 		m.Segments = append(m.Segments, SnapshotSegment{ID: s.String(), Bytes: 100})
 	}
@@ -1230,4 +1230,52 @@ func testSnapshotIsOfOneMoment(t *testing.T, env *testEnv) {
 	wantContent(t, contentOf(t, env.fs, "a"), pattern(30_000, 2))
 	env.gc(eager)
 	env.checkStore(false)
+}
+
+// TestSnapshotID checks the two forms of an ID: a UUID for people, and 32
+// hex digits in keys, which is what the IDs of before were.
+func TestSnapshotID(t *testing.T) {
+	before := time.Now()
+	id := NewSnapshotID()
+	if v := id[6] >> 4; v != 7 {
+		t.Errorf("version %d, want 7", v)
+	}
+	if v := id[8] >> 6; v != 0b10 {
+		t.Errorf("variant %b, want 10", v)
+	}
+	if d := id.Time().Sub(before); d < -time.Millisecond || d > time.Minute {
+		t.Errorf("the time of the ID is %v, made at %v", id.Time(), before)
+	}
+	s, key := id.String(), id.Key()
+	if len(s) != 36 || strings.ReplaceAll(s, "-", "") != key || len(key) != 32 {
+		t.Errorf("String %q, Key %q", s, key)
+	}
+	if next := NewSnapshotID(); next.Key() <= key {
+		t.Errorf("%s was made after %s and does not sort after it", next, id)
+	}
+	for _, form := range []string{s, key, strings.ToUpper(s)} {
+		if got, err := ParseSnapshotID(form); err != nil || got != id {
+			t.Errorf("ParseSnapshotID(%q) = %s, %v", form, got, err)
+		}
+	}
+	// An ID of before it was a UUID: any bits where the version is.
+	old := SnapshotID(idAt(before, 0xff))
+	if got, err := ParseSnapshotID(old.String()); err != nil || got != old {
+		t.Errorf("an ID of before: %s, %v", got, err)
+	}
+	if got, err := parseSnapshotKey(old.Key()); err != nil || got != old {
+		t.Errorf("the key of an ID of before: %s, %v", got, err)
+	}
+	// What is stored is the 32 digits and nothing else.
+	if _, err := parseSnapshotKey(s); err == nil {
+		t.Error("a UUID with hyphens was taken for a key")
+	}
+	for _, bad := range []string{"", "nothing", key[:31], s + "0"} {
+		if _, err := ParseSnapshotID(bad); err == nil {
+			t.Errorf("ParseSnapshotID(%q) succeeded", bad)
+		}
+	}
+	if got, want := SnapshotMetaKey("fs", id), "fs/snap/"+key+"/meta"; got != want {
+		t.Errorf("SnapshotMetaKey = %q, want %q", got, want)
+	}
 }

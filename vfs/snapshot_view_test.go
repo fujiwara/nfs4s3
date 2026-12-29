@@ -184,7 +184,7 @@ func TestSnapshotView(t *testing.T) {
 	}
 	half := memstore.Open(memstore.NewDisk())
 	var b metastore.Batch
-	b.Put(keyRestoring, []byte(snap.ID.String()))
+	b.Put(keyRestoring, []byte(snap.ID.Key()))
 	if err := half.Commit(ctx, &b); err != nil {
 		t.Fatal(err)
 	}

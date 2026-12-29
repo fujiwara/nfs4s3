@@ -16,7 +16,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/fujiwara/nfs4s3/segment"
 	"github.com/fujiwara/nfs4s3/server"
 	"github.com/fujiwara/nfs4s3/vfs"
 )
@@ -159,10 +158,11 @@ func (cli *CLI) snapshotCreate(ctx context.Context) error {
 
 func (cli *CLI) snapshotDelete(ctx context.Context) error {
 	cmd := cli.Snapshot.Delete
-	if _, err := segment.ParseID(cmd.ID); err != nil {
-		return fmt.Errorf("%q is not the ID of a snapshot", cmd.ID)
+	id, err := vfs.ParseSnapshotID(cmd.ID)
+	if err != nil {
+		return err
 	}
-	_, err := askAdmin(ctx, http.MethodDelete, cmd.Admin, "/snapshots/"+cmd.ID, nil)
+	_, err = askAdmin(ctx, http.MethodDelete, cmd.Admin, "/snapshots/"+id.String(), nil)
 	return err
 }
 
@@ -271,11 +271,11 @@ func fileTypeName(t vfs.FileType) string {
 // the bucket alone.
 func (cli *CLI) snapshotDiff(ctx context.Context) error {
 	cmd := cli.Snapshot.Diff
-	var ids [2]segment.ID
+	var ids [2]vfs.SnapshotID
 	for i, s := range []string{cmd.From, cmd.To} {
-		id, err := segment.ParseID(s)
+		id, err := vfs.ParseSnapshotID(s)
 		if err != nil {
-			return fmt.Errorf("%q is not the ID of a snapshot", s)
+			return err
 		}
 		ids[i] = id
 	}
@@ -318,9 +318,9 @@ func (cli *CLI) snapshotDiff(ctx context.Context) error {
 // meanwhile.
 func (cli *CLI) snapshotRestore(ctx context.Context, logger *slog.Logger) (err error) {
 	cmd := cli.Snapshot.Restore
-	id, err := segment.ParseID(cmd.ID)
+	id, err := vfs.ParseSnapshotID(cmd.ID)
 	if err != nil {
-		return fmt.Errorf("%q is not the ID of a snapshot", cmd.ID)
+		return err
 	}
 	dir, err := cli.localDir()
 	if err != nil {

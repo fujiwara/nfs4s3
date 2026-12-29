@@ -19,7 +19,6 @@ import (
 	"github.com/fujiwara/nfs4s3/metastore/sqlitestore"
 	"github.com/fujiwara/nfs4s3/objstore"
 	"github.com/fujiwara/nfs4s3/objstore/s3store"
-	"github.com/fujiwara/nfs4s3/segment"
 	"github.com/fujiwara/nfs4s3/server"
 	"github.com/fujiwara/nfs4s3/vfs"
 )
@@ -512,9 +511,9 @@ func (cli *CLI) serve(ctx context.Context, logger *slog.Logger) error {
 // and the segments where they are. It is not the server of the file system,
 // and does not look for one.
 func (cli *CLI) serveSnapshot(ctx context.Context, opts server.Options) error {
-	id, err := segment.ParseID(opts.Snapshot)
+	id, err := vfs.ParseSnapshotID(opts.Snapshot)
 	if err != nil {
-		return fmt.Errorf("--snapshot %q: not the ID of a snapshot", opts.Snapshot)
+		return fmt.Errorf("--snapshot: %w", err)
 	}
 	if cli.Serve.Standby || cli.Takeover {
 		return errors.New("--standby and --takeover are for the server of the file system: a snapshot is served beside it")
@@ -522,7 +521,7 @@ func (cli *CLI) serveSnapshot(ctx context.Context, opts server.Options) error {
 	// A directory of its own, for the metadata and for the cache on
 	// disk: the server of the file system may run on this host with the
 	// same --dir.
-	opts.Dir = filepath.Join(opts.Dir, "snapshots", id.String())
+	opts.Dir = filepath.Join(opts.Dir, "snapshots", id.Key())
 	if err := os.MkdirAll(opts.Dir, 0o700); err != nil {
 		return err
 	}

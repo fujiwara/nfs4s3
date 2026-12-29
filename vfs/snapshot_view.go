@@ -6,7 +6,6 @@ import (
 
 	"github.com/fujiwara/nfs4s3/metastore"
 	"github.com/fujiwara/nfs4s3/objstore"
-	"github.com/fujiwara/nfs4s3/segment"
 )
 
 // A view of a snapshot is the file system as the snapshot has it, served
@@ -24,7 +23,7 @@ var keyView = []byte{kindConfig, 'v', 'i', 'e', 'w'}
 
 // viewRestoring is what keyRestoring holds while a view is loaded, so that
 // a file system whose restore did not finish is not taken for one.
-func viewRestoring(id segment.ID) []byte { return []byte("view " + id.String()) }
+func viewRestoring(id SnapshotID) []byte { return []byte("view " + id.Key()) }
 
 // ViewOptions are the options of LoadSnapshotView.
 type ViewOptions struct {
@@ -52,14 +51,14 @@ type ViewStats struct {
 //
 // The view is not the file system to its clients: it has an identity of
 // its own, so that both can be mounted by one client.
-func LoadSnapshotView(ctx context.Context, meta metastore.Store, objs objstore.Store, id segment.ID, opts ViewOptions) (ViewStats, error) {
+func LoadSnapshotView(ctx context.Context, meta metastore.Store, objs objstore.Store, id SnapshotID, opts ViewOptions) (ViewStats, error) {
 	stats, err := restoreSnapshot(ctx, meta, objs, id, RestoreOptions{FSID: opts.FSID, TempDir: opts.TempDir}, true)
 	return ViewStats{Loaded: stats.Keys != 0, Keys: stats.Keys, Segments: stats.Segments}, err
 }
 
 // View returns the snapshot that the file system is a view of, if it is
 // one. Such a file system refuses every change.
-func (fs *FS) View() (segment.ID, bool) { return fs.viewID, fs.view }
+func (fs *FS) View() (SnapshotID, bool) { return fs.viewID, fs.view }
 
 // readOnly reports whether a change by cred is refused whatever the modes
 // allow.

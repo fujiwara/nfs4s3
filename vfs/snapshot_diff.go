@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/fujiwara/nfs4s3/objstore"
-	"github.com/fujiwara/nfs4s3/segment"
 )
 
 // What follows says which paths differ between two snapshots, from the
@@ -241,7 +240,7 @@ func sameValue(old, new []byte) bool {
 // would find: every path that only one of them has, and every path at
 // which they differ. Named attributes and extended attributes count as
 // attributes of their file.
-func DiffSnapshots(ctx context.Context, objs objstore.Store, from, to segment.ID, opts DiffOptions) ([]SnapshotChange, error) {
+func DiffSnapshots(ctx context.Context, objs objstore.Store, from, to SnapshotID, opts DiffOptions) ([]SnapshotChange, error) {
 	if opts.FSID == "" {
 		return nil, errors.New("vfs: file system ID is required")
 	}
@@ -258,7 +257,7 @@ func DiffSnapshots(ctx context.Context, objs objstore.Store, from, to segment.ID
 			}
 		}
 	}()
-	for i, id := range []segment.ID{from, to} {
+	for i, id := range []SnapshotID{from, to} {
 		snap := b.find(id)
 		switch {
 		case snap == nil || snap.Manifest == nil:

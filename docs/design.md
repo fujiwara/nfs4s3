@@ -551,6 +551,7 @@ Segments are immutable, so overwrites, truncations and removals leave bytes in t
 
 A snapshot is the file system of one moment, kept for as long as the snapshot is. It copies no data ([ADR 0059](ADR/0059-snapshots.md)); the orders below are modelled in `tla/Snapshot.tla`.
 
+- **Its ID** is a UUID of version 7 ([ADR 0065](ADR/0065-snapshot-ids-are-uuids.md)): the time it was begun, then random bits. It is shown as a UUID is written, and is 32 hex digits, without the hyphens, in the keys of its objects and wherever it is stored.
 - **What it is.** Two objects: the metadata of that moment, and a manifest with the name and the time of the snapshot, the size and the checksum of the metadata, and the segments that the metadata refers to. In the metadata of the file system, a record and a hold on each of those segments. The manifest is written last, so a snapshot that has one is whole.
 - **The metadata of a snapshot** is every key and value, in the order of the keys, compressed. It does not depend on what the metadata store is. Left out is what belongs to a server: the records of clients, the results of requests, the snapshots.
 - **What it has.** What was written to the server before the snapshot was asked for; the server persists what it has buffered first. What a client has not sent is not in it.
