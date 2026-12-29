@@ -1,7 +1,9 @@
 package vfs
 
 import (
+	"cmp"
 	"context"
+	"slices"
 
 	"github.com/fujiwara/nfs4s3/segment"
 )
@@ -10,6 +12,11 @@ const (
 	// readAheadSlots bounds the read-aheads that look up extents at a
 	// time.
 	readAheadSlots = 4
+
+	// readAheadGap is how far behind a piece of a file the next one may
+	// lie in a segment and still be asked for with it. What is between
+	// them is loaded too, so it is small against a block of the cache.
+	readAheadGap = 64 << 10
 
 	// maxReadStates bounds the files whose reads are tracked.
 	maxReadStates = 4096
@@ -93,22 +100,19 @@ func (fs *FS) readAhead(ctx context.Context, ino, from, to uint64) uint64 {
 	if err != nil {
 		return to
 	}
-	// What lies one after the other in a segment, as a file written in
-	// order does, is asked for as one range.
-	var run struct {
-		key            string
+	// What lies close together in a segment is asked for as one range:
+	// the cache then asks for several blocks with one request. The pieces
+	// of a file are not adjacent there, with the header of a record
+	// between two records. And they are not in one segment after the
+	// other when the writes did not arrive in order, as those of a client
+	// with several connections: what was missing at a flush is in the
+	// segment of the next, so the file goes back and forth between two.
+	type piece struct {
 		offset, length uint64 // in the segment
 		start          uint64 // in the file
 	}
-	flush := func() (reached uint64, ok bool) {
-		if run.length == 0 {
-			return 0, true
-		}
-		got := uint64(fs.opts.Cache.Prefetch(run.key, int64(run.offset), int64(run.length)))
-		reached, ok = run.start+got, got >= run.length
-		run.length = 0
-		return reached, ok
-	}
+	var keys []string
+	pieces := make(map[string][]piece)
 	for _, e := range extents {
 		if e.inline() {
 			continue
@@ -118,18 +122,39 @@ func (fs *FS) readAhead(ctx context.Context, ino, from, to uint64) uint64 {
 			continue
 		}
 		key := segment.Key(fs.opts.FSID, e.Segment)
-		offset := e.RecordOffset + uint64(e.Skip) + start - e.Offset
-		if run.length > 0 && run.key == key && run.offset+run.length == offset {
-			run.length += end - start
-			continue
+		if _, ok := pieces[key]; !ok {
+			keys = append(keys, key)
 		}
-		if reached, ok := flush(); !ok {
-			return reached
+		pieces[key] = append(pieces[key], piece{e.RecordOffset + uint64(e.Skip) + start - e.Offset, end - start, start})
+	}
+	// Segments in the order of the file, so that what is read first is
+	// asked for first. When the cache takes no more, what it did not take
+	// is left to the next read-ahead: reached is where that begins.
+	reached, full := to, false
+	for _, key := range keys {
+		ps := pieces[key]
+		slices.SortFunc(ps, func(a, b piece) int { return cmp.Compare(a.offset, b.offset) })
+		for len(ps) > 0 {
+			n := 1
+			for n < len(ps) && ps[n].offset-(ps[n-1].offset+ps[n-1].length) <= readAheadGap {
+				n++
+			}
+			run := ps[:n]
+			ps = ps[n:]
+			first, last := run[0], run[n-1]
+			length := last.offset + last.length - first.offset
+			got := uint64(0)
+			if !full {
+				got = uint64(fs.opts.Cache.Prefetch(key, int64(first.offset), int64(length)))
+				full = got < length
+			}
+			pos := first.offset + got
+			for _, p := range run {
+				if pos < p.offset+p.length {
+					reached = min(reached, p.start+max(pos, p.offset)-p.offset)
+				}
+			}
 		}
-		run.key, run.offset, run.length, run.start = key, offset, end-start, start
 	}
-	if reached, ok := flush(); !ok {
-		return reached
-	}
-	return to
+	return reached
 }

@@ -751,6 +751,84 @@ func TestCachedReads(t *testing.T) {
 	env.checkInvariants()
 }
 
+// TestReadAheadOfSmallExtents checks that the read-ahead asks for several
+// blocks with one request when the file is made of many small extents, as
+// one is whose writes did not arrive in order: a client with several
+// connections sends them so.
+func TestReadAheadOfSmallExtents(t *testing.T) {
+	const (
+		block  = 64 << 10
+		blocks = 64
+		ahead  = 32
+	)
+	want := pattern(blocks*block, 3)
+	for _, tc := range []struct {
+		name  string
+		write func(env *testEnv, ino uint64)
+	}{
+		// The extents lie one after the other in the segment, with the
+		// header of a record between them.
+		{"one segment", func(env *testEnv, ino uint64) {
+			// From the end to the start: no write continues another,
+			// so each stays an extent of its own.
+			for i := blocks - 1; i >= 0; i-- {
+				env.write(alice, ino, uint64(i*block), want[i*block:(i+1)*block])
+			}
+			env.commit(ino)
+		}},
+		// What had not arrived at a flush is in the segment of the
+		// next: the file goes back and forth between the two.
+		{"two segments", func(env *testEnv, ino uint64) {
+			for _, first := range []int{1, 0} {
+				for i := first; i < blocks; i += 2 {
+					env.write(alice, ino, uint64(i*block), want[i*block:(i+1)*block])
+				}
+				env.commit(ino)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newEnv(t, func(o *Options) { o.ReadAhead = ahead * block })
+			cache, err := blockcache.New(env.objs, blockcache.Options{BlockSize: block, MemoryBytes: 2 * blocks * block})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(cache.Close)
+			env.opts.Cache = cache
+			env.reopen()
+
+			f := env.create(alice, RootIno, "f", 0o644)
+			tc.write(env, f.Ino)
+
+			gets, misses := env.gets(), cache.Stats().Misses
+			// The second read is seen to follow the first, and starts
+			// the read-ahead.
+			for i := range 2 {
+				data, _, err := env.fs.Read(t.Context(), alice, f.Ino, uint64(i*block), block)
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantContent(t, data, want[i*block:(i+1)*block])
+			}
+			deadline := time.Now().Add(time.Minute)
+			for cache.Stats().Misses-misses < ahead {
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for the read-ahead: %d blocks were asked for", cache.Stats().Misses-misses)
+				}
+				time.Sleep(time.Millisecond)
+			}
+			// Four blocks with one request, and the two reads
+			// themselves. An extent at a time, it is a request for
+			// every block.
+			if n := env.gets() - gets; n > ahead/2 {
+				t.Errorf("%d requests for %d blocks", n, cache.Stats().Misses-misses)
+			}
+			wantContent(t, env.readAll(alice, f.Ino), want)
+			env.checkInvariants()
+		})
+	}
+}
+
 // TestObjectStoreFailures runs writes, commits, truncations and reads on
 // several files while requests to the object store fail at random, for the
 // data and for the metadata. Nothing that was acknowledged may be lost, and
