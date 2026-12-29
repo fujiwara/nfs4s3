@@ -77,16 +77,28 @@ run_nfs4s3() {
     if [ -n "$memlimit" ]; then
         limit=(-E "GOMEMLIMIT=$((2 * BUFFER_LIMIT_MB + CACHE_MEMORY_GB * 1024 + 256))MiB")
     fi
-    local front=(--listen 0.0.0.0:2049 --no-root-squash)
+    local program=$binary serve=(serve) front=(--listen 0.0.0.0:2049 --no-root-squash)
     if [ "$mount" = fuse ]; then
         mkdir -p $fuse_dir
         front=(--fuse-mount $fuse_dir)
     fi
+    # The server of the mount helper has the flags of serve and no commands,
+    # and a certificate that the helper is told not to check: the key stays
+    # on this host.
+    if [ "$mount" = helper ]; then
+        if [ ! -f /data/tls/cert.pem ]; then
+            mkdir -p /data/tls
+            openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 7 \
+                -subj /CN=nfs4s3-bench -keyout /data/tls/key.pem -out /data/tls/cert.pem 2>/dev/null
+        fi
+        program=nfs4s3-tls serve=()
+        front+=(--tls-cert /data/tls/cert.pem --tls-key /data/tls/key.pem)
+    fi
     # shellcheck disable=SC2086
     systemd-run --quiet --unit="$name" --collect -p TimeoutStopSec=600 -p LimitNOFILE=65536 \
         -E OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318 -E OTEL_METRIC_EXPORT_INTERVAL=10000 "${limit[@]}" \
-        "$PWD/$binary" --bucket "$BUCKET" --region "$REGION" --fs-id "$fs_id" --dir "$dir" \
-        serve "${front[@]}" \
+        "$PWD/$program" --bucket "$BUCKET" --region "$REGION" --fs-id "$fs_id" --dir "$dir" \
+        "${serve[@]}" "${front[@]}" \
         --buffer-limit "${BUFFER_LIMIT_MB}MiB" \
         --cache-memory "${CACHE_MEMORY_GB}GiB" --cache-disk "${CACHE_DISK_GB}GiB" $server_args "$@"
 }
@@ -311,12 +323,12 @@ restart)
     fi
     ;;
 takeover)
-    # A standby serves NFS.
-    test "$kind" = nfs4s3 && test "$mount" != fuse
+    # A standby serves NFS, and was not tried behind the mount helper.
+    test "$kind" = nfs4s3 && test "$mount" != fuse && test "$mount" != helper
     takeover "${again:-3}"
     ;;
 switch)
-    test "$kind" = nfs4s3 && test "$mount" != fuse
+    test "$kind" = nfs4s3 && test "$mount" != fuse && test "$mount" != helper
     switch "$3" "$4" "$5"
     ;;
 stop)

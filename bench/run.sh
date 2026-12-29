@@ -9,6 +9,7 @@
 #   bench/run.sh tree        a large tree, written while the collection runs
 #   bench/run.sh writes      the random writes of full and the start after them
 #   bench/run.sh v42         what NFSv4.2 adds: copies, clones and holes
+#   bench/run.sh helper      what the mount helper of examples/mount-helper costs
 #
 # It needs the aws CLI with credentials for the account (AWS_PROFILE), jq, go
 # and the state of Terraform. The instances are reached through Systems
@@ -174,6 +175,10 @@ OLD_COMMIT=$old_commit
 ENV
 if [ -z "$dry" ]; then
     GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o "$stage/nfs4s3" ./cmd/nfs4s3
+    # The server and the helper of examples/mount-helper, for the targets
+    # with -helper in their names.
+    GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o "$stage/nfs4s3-tls" ./examples/mount-helper/nfs4s3-tls
+    GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o "$stage/mount.nfs4s3" ./examples/mount-helper/mount.nfs4s3
     if [ -n "$old_commit" ]; then
         mkdir "$stage/old"
         git archive "$old_commit" | tar -x -C "$stage/old"
@@ -227,7 +232,7 @@ for target in $targets; do
         # one phase read is not in the caches of the next.
         # With TAKEOVER=N the server is killed and started again N times,
         # and N times a standby takes over, on what the writes left.
-        if [ -n "${TAKEOVER:-}" ] && [ "$kind" = nfs4s3 ] && [ "$mount" != fuse ]; then
+        if [ -n "${TAKEOVER:-}" ] && [ "$kind" = nfs4s3 ] && [ "$mount" != fuse ] && [ "$mount" != helper ]; then
             remote "$server" 3600 "/opt/bench/remote/server.sh takeover $target $TAKEOVER" || ok=no
         fi
         again=

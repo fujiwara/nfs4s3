@@ -119,6 +119,14 @@ if grep -q /mnt/refused /proc/mounts; then
     exit 1
 fi
 
+# Without checking the certificate, and with several connections, as the
+# benchmark mounts (bench/remote/client.sh).
+mount -t nfs4s3 -o "tlsport=$HELPER_PORT,tlsinsecure,$nfs,nconnect=4,uid=3000,gid=3000" 10.0.2.2:/ /mnt/refused
+test "$(cat /mnt/refused/user)" = user
+echo unchecked >/mnt/refused/unchecked
+test "$(stat -c %u /mnt/plain/unchecked)" = 3000
+umount /mnt/refused
+
 # Unmounted as any file system, and the tunnels end by themselves: those
 # of the mounts that are gone, and not the others.
 umount /mnt/plain /mnt/ro /mnt/all
