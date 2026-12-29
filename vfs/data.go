@@ -878,6 +878,15 @@ func (fs *FS) commitFlush(ctx, commitCtx context.Context, ino uint64, cuts []byt
 		for id, bytes := range segmentBytes(added) {
 			b.Put(segmentFreeKey(id, freeID), encodeSegmentFree(bytes))
 		}
+		if pending.early {
+			// As the flush of a file that is there: the caller
+			// waits for S3 without the lock, which other inodes
+			// share.
+			if cerr := fs.commitEarly(commitCtx, &b); cerr != nil {
+				return false, false, errors.Join(err, cerr)
+			}
+			return true, true, err
+		}
 		return true, false, errors.Join(err, fs.meta.Commit(commitCtx, &b))
 	}
 	if err != nil {
