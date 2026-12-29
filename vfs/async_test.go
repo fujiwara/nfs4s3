@@ -371,8 +371,18 @@ func TestAsyncCrashes(t *testing.T) {
 				// The files that were put in the place of another: the name
 				// that has such a file after a crash has it with what it held.
 				saved = map[string]savedFile{}
-				seq   int
+				// The files that each name has had since the last crash. A
+				// crash leaves the names as they were at some moment since.
+				held = map[string]map[uint64]bool{}
+				seq  int
 			)
+			named := func(name string, ino uint64) {
+				names[name] = ino
+				if held[name] == nil {
+					held[name] = map[uint64]bool{}
+				}
+				held[name][ino] = true
+			}
 			// rewritten: the file is no longer what was saved.
 			rewritten := func(ino uint64) {
 				maps.DeleteFunc(saved, func(_ string, s savedFile) bool { return s.ino == ino })
@@ -410,7 +420,7 @@ func TestAsyncCrashes(t *testing.T) {
 					switch op := rng.IntN(11); {
 					case op < 2 || name == "":
 						name = fmt.Sprint("f", seq)
-						names[name] = env.create(c, RootIno, name, 0o644).Ino
+						named(name, env.create(c, RootIno, name, 0o644).Ino)
 						content[names[name]] = nil
 					case op < 5:
 						// Small writes are stored with the metadata, large ones in segments.
@@ -443,13 +453,13 @@ func TestAsyncCrashes(t *testing.T) {
 							t.Fatal(err)
 						}
 						delete(names, name)
-						names[to] = ino
+						named(to, ino)
 					case op < 9:
 						to := fmt.Sprint("l", seq)
 						if err := tLink(env.fs, ctx, c, ino, RootIno, to); err != nil {
 							t.Fatal(err)
 						}
-						names[to] = ino
+						named(to, ino)
 					case op < 10:
 						// As a program saves a document: over another file.
 						to, victim := pick()
@@ -461,8 +471,14 @@ func TestAsyncCrashes(t *testing.T) {
 						}
 						delete(names, name)
 						forget(to)
-						names[to] = ino
-						saved[to] = savedFile{ino, bytes.Clone(content[ino])}
+						delete(saved, to)
+						// A name that had this file before has it after a
+						// crash also when this rename is lost: then the
+						// name says nothing about the rename.
+						if !held[to][ino] {
+							saved[to] = savedFile{ino, bytes.Clone(content[ino])}
+						}
+						named(to, ino)
 					default:
 						if err := tRemove(env.fs, ctx, c, RootIno, name); err != nil {
 							t.Fatal(err)
@@ -532,9 +548,10 @@ func TestAsyncCrashes(t *testing.T) {
 				lost := len(names)
 				clear(names)
 				clear(content)
+				clear(held)
 				for _, name := range env.names(RootIno) {
 					ino := env.lookup(alice, RootIno, name).Ino
-					names[name] = ino
+					named(name, ino)
 					content[ino] = env.readAll(alice, ino)
 				}
 				for ino := range durable {
