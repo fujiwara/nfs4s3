@@ -26,9 +26,23 @@ Where every change waits for S3, the flush of a file that is there waits under t
 - A test removes a file while its data is uploaded, holds the upload of the metadata, and asks for the attributes of the inode: without the change it waits for the upload.
 - The measurement above after the change, two runs: the removal takes 10.7 and 10.8 s, 0.85 ms per entry; 40 requests wait, 0.8 s together and 20 ms each but one.
 
+## Left as it is
+
+After the change 40 requests of the removal still wait, 20 ms each: a change that begins while Litestream holds the database for a checkpoint waits for it ([ADR 0030](0030-apply-during-uploads.md) left that unmeasured). Litestream checkpoints when the write-ahead log has 1,000 pages, which the removal fills four times a second. Two ways to have less of it were measured, one run each, and neither makes the removal faster:
+
+| | Requests that wait | Each | The removal |
+|---|---:|---:|---:|
+| As it is: a checkpoint at 1,000 pages | 42 | 20 ms | 10.8 s |
+| At 10,000 pages | 7 | 35 ms | 12.5 s |
+| At 50,000 pages | 2 | 12 and 83 ms | 11.1 s |
+
+- A later checkpoint is a longer one: the waits are fewer and each is longer.
+- Asking SQLite again every 0.2 ms, instead of after 1, 2, 5 and 10 ms as it does by itself, made a wait 14 ms instead of 19 (measured before the change above). That is how long the database is held.
+
+So the threshold stays. Not to wait at all, the checkpoint would have to leave the database to the writer, which is in Litestream, or run only when nothing is written.
+
 ## Not verified
 
 - On EC2. That the files of the tree were not all stored when the removal began there is concluded from the time per entry, which is that of the local run.
 - Over NFS after the change. Before it the same part of the tree was removed in 13.0 s by a client in a virtual machine, where adding it to git took 86 s and not 25: more of it was stored by then.
-- The 20 ms that are left: a change that begins while Litestream holds the database for a checkpoint waits for it ([ADR 0030](0030-apply-during-uploads.md) left that unmeasured). They are a tenth of the removal.
 - Through FUSE, the kernel sends three requests for a file it removes: the removal, the times it kept for the file, and the attributes of the directory. The second is for a file that is gone. It costs 0.07 ms.
