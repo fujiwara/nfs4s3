@@ -911,6 +911,22 @@ What `nconnect=4` does without the helper:
 
 The slower read from S3 with `nconnect=4` was not reproduced locally: the network of a virtual machine carries less than what is to be measured.
 
+### The removal of the tree after the change
+
+The evening of the same day, on new instances of the same types: the server before [ADR 0066](ADR/0066-flush-of-a-removed-file.md) (`c2c3c42`) and the one after it (`ef970dc`), with the profile `treeab`, which is the tree of `full` with little else. One run each, `--async all`.
+
+| Linux 6.8, s | FUSE, before | FUSE, after | NFS, before | NFS, after |
+|---|---:|---:|---:|---:|
+| Unpack | 174 | 171 | 196 | 197 |
+| `git add` | 186 | 198 | 557 | 560 |
+| `git status` | 6.9 | 6.8 | 7.3 | 7.1 |
+| Remove | 213 | 88 | 129 | 130 |
+| 10,000 small files: create / remove | 6.2 / 4.3 | 7.0 / 4.6 | 11.1 / 5.2 | 10.9 / 5.0 |
+
+- **Through FUSE the tree is removed in 88 s where it took 213**, and faster than over NFS now.
+- **Over NFS nothing changed.** `git add` takes 560 s there, so the files are stored long before they are removed, and no flush of a removed file is under way.
+- `fsck --verify-data` found no problem on the four targets.
+
 ### What went wrong on 2026-12-29
 
 | What | Consequence | Since |

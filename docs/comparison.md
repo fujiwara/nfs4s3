@@ -135,11 +135,12 @@ The random writes of the benchmark left 425 MB. They left 1.4 GB until 2026-12-2
 | Write 8 GiB in sequence, MiB/s | 293 | 278 |
 | Read 8 GiB from S3 / from the cache, MiB/s | 268 / 592 | 286 / 359 |
 | 1,000 small files: created / removed, s | 1.1 / 0.5 | 0.7 / 0.4 |
-| Linux 6.8: unpack / `git add` / `git status` / remove, s | 185 / 467 / 6.9 / 125 | 164 / 181 / 6.7 / 248 |
+| Linux 6.8: unpack / `git add` / `git status` / remove, s | 185 / 467 / 6.9 / 125 | 164 / 181 / 6.7 / 88 |
 
 - One read at a time is a fifth faster and one synced write two and a half times: there is no RPC and no network on its way.
 - Where every change waits for S3 the two are the same: 25 synced writes a second from one job with either, 162 and 166 from sixteen.
-- Slower through FUSE: writes that are not synced and reading again a file that is larger than the memory cache, which are not looked into, and removing a tree that was just written. That waited for uploads, more so through FUSE where the tree is written faster; it is changed since, and measured locally only ([ADR 0066](ADR/0066-flush-of-a-removed-file.md)).
+- Slower through FUSE: writes that are not synced, and reading again a file that is larger than the memory cache. Not looked into.
+- The removal of the tree through FUSE is of the evening of the same day, at commit [`ef970dc`](https://github.com/fujiwara/nfs4s3/commit/ef970dc): before it, a removal waited for the uploads of files that were removed, and took 213 to 248 s ([ADR 0066](ADR/0066-flush-of-a-removed-file.md)).
 
 ## Choosing
 
