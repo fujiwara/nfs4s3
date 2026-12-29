@@ -927,11 +927,38 @@ The evening of the same day, on new instances of the same types: the server befo
 - **Over NFS nothing changed.** `git add` takes 560 s there, so the files are stored long before they are removed, and no flush of a removed file is under way.
 - `fsck --verify-data` found no problem on the four targets.
 
+### Four readers of files that were written over four connections
+
+The same evening and instances as the removal of the tree. The slower read from S3 with `nconnect=4` is not the reading: it is how the files are stored when they were written with four connections ([ADR 0067](ADR/0067-read-ahead-by-segment.md)). Four readers of four files of 2 GiB, the server started with nothing in its cache, MiB/s:
+
+| Written with | Read with | Before | After |
+|---|---|---:|---:|
+| one connection | one connection | 514 | |
+| one connection | four connections | 585 | |
+| four connections, read right away | four connections | 327, 360 | 511 |
+| four connections, read right away | one connection | 368 | |
+
+The writes of a client with several connections do not arrive in order, and the file is then in extents of a megabyte that go back and forth between two segments. The read-ahead asked for an extent at a time, so its 16 requests brought one block each where they bring four. It now asks for what a segment has of the window together.
+
+With the benchmark, the profile `seq` (the large files of `full` and little else), before and after the change:
+
+| MiB/s | `nconnect=4`, before | `nconnect=4`, after | One connection, before | One connection, after |
+|---|---:|---:|---:|---:|
+| Read 8 GiB from S3, 1 job | 267 | 253 | 275 | 237 |
+| Read 4 files of 2 GiB from S3, 4 jobs | 362 | 534 | 518 | 539 |
+| the same from the cache, 4 jobs | 1,390 | 1,429 | 592 | 592 |
+
+- **Four readers get 534 MiB/s with four connections where they got 362**, what they get with one.
+- **One reader is the same**: a file of 8 GiB written with one connection, read with the two servers in turn, came at 259, 287 and 296 MiB/s before and 263, 285 and 289 after.
+- In the run after the change the target with four connections wrote at 126 to 188 MiB/s where it writes at 260 to 280. A program of an earlier test that could not be stopped was still on the client when the run began.
+- Not explained: the same files, read some minutes after they were written, came at 483 to 561 MiB/s from the server without the change, and at 930 with it and four connections.
+
 ### What went wrong on 2026-12-29
 
 | What | Consequence | Since |
 |---|---|---|
 | `run.sh` stopped when the instances were made without EFS (`enable_efs=false`): the output it asked for is not there | the first start of `smoke` did nothing | fixed |
+| A run of the benchmark was started while a test by hand still ran on the same instances, and a reader of that test hung on a mount whose server was gone | the run was stopped and started again; the writes of its first target were slow | |
 
 ### What is not explained, as of 2026-12-29
 

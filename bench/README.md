@@ -6,7 +6,7 @@ What is measured and why is in [docs/bench-plan.md](../docs/bench-plan.md). This
 |---|---|
 | `terraform/` | the VPC, the two instances, the bucket and EFS |
 | `run.sh` | drives a run from the local machine, through Systems Manager |
-| `profiles/` | the sizes and the targets of a run: `smoke.env`, `full.env`, `full-notree.env`, `sync.env`, `variations.env`, `small.env`, `tree.env`, `writes.env`, `v42.env`, `helper.env`, `ab.env`, `treeab.env` |
+| `profiles/` | the sizes and the targets of a run: `smoke.env`, `full.env`, `full-notree.env`, `sync.env`, `variations.env`, `small.env`, `tree.env`, `writes.env`, `v42.env`, `helper.env`, `ab.env`, `treeab.env`, `seq.env` |
 | `fio/` | the fio job files; the sizes come from the profile |
 | `remote/` | what runs on the instances: `targets.sh` says what each target is |
 | `summarize.py` | turns the results into tables |

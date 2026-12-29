@@ -295,7 +295,7 @@ The write verifier is random at every start. A client that sees it change sends 
 
 - A read that finds a segment missing reads the extents again and starts over, twice at most: the garbage collection may have moved the data. Data that is really gone fails the read with an I/O error ([ADR 0011](ADR/0011-garbage-collection.md)).
 - **Block cache.** Segments are cached in blocks of 1 MiB, in memory (`--cache-memory`, 256 MiB) and, for what falls out of memory, on the local disk (`--cache-disk`, 1 GiB). A block that is shorter than 1 MiB, the last of a segment or a small segment, takes its own length of the memory. Segments never change, so nothing is invalidated. The disk tier is emptied at every start and checks what it reads ([ADR 0007](ADR/0007-m5-data-path.md)).
-- **Read-ahead.** The server follows the furthest read of a file. A read near it counts as sequential, and the next window (`--read-ahead`, 32 MiB) is fetched in the background, several blocks per request. Read-ahead is a hint: its errors are left to the read that needs the data ([ADR 0026](ADR/0026-read-path-and-flush-cost.md)).
+- **Read-ahead.** The server follows the furthest read of a file. A read near it counts as sequential, and the next window (`--read-ahead`, 32 MiB) is fetched in the background, several blocks per request. What the window has in one segment is asked for together where it lies close together there, whatever the order of the file: a file whose writes did not arrive in order is in many small extents, which go back and forth between segments ([ADR 0067](ADR/0067-read-ahead-by-segment.md)). Read-ahead is a hint: its errors are left to the read that needs the data ([ADR 0026](ADR/0026-read-path-and-flush-cost.md)).
 
 ### Backpressure and failures
 
