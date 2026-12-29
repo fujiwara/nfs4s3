@@ -279,6 +279,38 @@ func PruneBucket(ctx context.Context, objs objstore.Store, fsid string, opts Pru
 	return stats, g.Wait()
 }
 
+// fetchSnapshotMeta reads the metadata of a snapshot into a temporary file,
+// which is the caller's to close and remove, and checks it against the
+// manifest. The file is at its start.
+func fetchSnapshotMeta(ctx context.Context, objs objstore.Store, fsid string, snap *BucketSnapshot, tempDir string) (*os.File, error) {
+	f, err := os.CreateTemp(tempDir, "nfs4s3-snapshot-*")
+	if err != nil {
+		return nil, err
+	}
+	fail := func(err error) (*os.File, error) {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, err
+	}
+	rc, _, err := objs.Get(ctx, SnapshotMetaKey(fsid, snap.ID))
+	if err != nil {
+		return fail(err)
+	}
+	sum := sha256.New()
+	n, err := io.Copy(io.MultiWriter(f, sum), rc)
+	rc.Close()
+	if err != nil {
+		return fail(err)
+	}
+	if n != snap.Manifest.Meta.Bytes || hex.EncodeToString(sum.Sum(nil)) != snap.Manifest.Meta.SHA256 {
+		return fail(fmt.Errorf("%w: the metadata of snapshot %s is not what its manifest says", ErrCorrupt, snap.ID))
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return fail(err)
+	}
+	return f, nil
+}
+
 // RestoreOptions are the options of RestoreSnapshot.
 type RestoreOptions struct {
 	// FSID is the file system ID.
@@ -376,7 +408,7 @@ func restoreSnapshot(ctx context.Context, meta metastore.Store, objs objstore.St
 	}
 
 	// The metadata, checked before anything is changed.
-	f, err := os.CreateTemp(opts.TempDir, "nfs4s3-restore-*")
+	f, err := fetchSnapshotMeta(ctx, objs, opts.FSID, snap, opts.TempDir)
 	if err != nil {
 		return stats, err
 	}
@@ -384,22 +416,6 @@ func restoreSnapshot(ctx context.Context, meta metastore.Store, objs objstore.St
 		f.Close()
 		os.Remove(f.Name())
 	}()
-	rc, _, err := objs.Get(ctx, SnapshotMetaKey(opts.FSID, id))
-	if err != nil {
-		return stats, err
-	}
-	sum := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, sum), rc)
-	rc.Close()
-	if err != nil {
-		return stats, err
-	}
-	if n != snap.Manifest.Meta.Bytes || hex.EncodeToString(sum.Sum(nil)) != snap.Manifest.Meta.SHA256 {
-		return stats, fmt.Errorf("%w: the metadata of snapshot %s is not what its manifest says", ErrCorrupt, id)
-	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return stats, err
-	}
 	recorded := make(map[segment.ID]struct{})
 	var formatted, identified bool
 	keys, err := readDump(f, func(key, value []byte) error {

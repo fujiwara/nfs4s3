@@ -144,6 +144,8 @@ func (cli *CLI) run(ctx context.Context, command string) error {
 	switch command {
 	case "snapshot list":
 		return cli.snapshotList(ctx)
+	case "snapshot diff <from> <to>":
+		return cli.snapshotDiff(ctx)
 	case "snapshot restore <id>":
 		return cli.snapshotRestore(ctx, logger)
 	case "snapshot prune":

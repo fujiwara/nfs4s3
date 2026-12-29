@@ -295,73 +295,97 @@ func (w *dumpWriter) close() error {
 // does not ask for all the memory there is.
 const maxDumpItem = 1 << 30
 
-// readDump calls fn with every key and value of the metadata of a snapshot
-// and returns their number. The slices are fn's to keep.
-func readDump(r io.Reader, fn func(key, value []byte) error) (uint64, error) {
+// dumpReader reads the metadata of a snapshot, a key at a time.
+type dumpReader struct {
+	zr   *bufio.Reader
+	keys uint64
+}
+
+func corruptDump(err error) error {
+	if errors.Is(err, io.EOF) {
+		err = io.ErrUnexpectedEOF
+	}
+	return fmt.Errorf("%w: metadata of a snapshot: %w", ErrCorrupt, err)
+}
+
+func newDumpReader(r io.Reader) (*dumpReader, error) {
 	br := bufio.NewReaderSize(r, 1<<20)
 	magic := make([]byte, len(dumpMagic))
 	if _, err := io.ReadFull(br, magic); err != nil || string(magic) != dumpMagic {
-		return 0, fmt.Errorf("%w: not the metadata of a snapshot", ErrCorrupt)
+		return nil, fmt.Errorf("%w: not the metadata of a snapshot", ErrCorrupt)
 	}
 	gz, err := gzip.NewReader(br)
 	if err != nil {
-		return 0, fmt.Errorf("%w: metadata of a snapshot: %w", ErrCorrupt, err)
+		return nil, fmt.Errorf("%w: metadata of a snapshot: %w", ErrCorrupt, err)
 	}
-	zr := bufio.NewReaderSize(gz, 1<<20)
-	corrupt := func(err error) error {
-		if errors.Is(err, io.EOF) {
-			err = io.ErrUnexpectedEOF
-		}
-		return fmt.Errorf("%w: metadata of a snapshot: %w", ErrCorrupt, err)
+	return &dumpReader{zr: bufio.NewReaderSize(gz, 1<<20)}, nil
+}
+
+func (d *dumpReader) item(n uint64) ([]byte, error) {
+	if n > maxDumpItem {
+		return nil, fmt.Errorf("an item of %d bytes", n)
 	}
-	item := func(n uint64) ([]byte, error) {
-		if n > maxDumpItem {
-			return nil, fmt.Errorf("an item of %d bytes", n)
-		}
-		b := make([]byte, n)
-		_, err := io.ReadFull(zr, b)
-		return b, err
-	}
-	var keys uint64
-	for {
-		n, err := binary.ReadUvarint(zr)
-		if err != nil {
-			return keys, corrupt(err)
-		}
-		if n == 0 {
-			break
-		}
-		key, err := item(n)
-		if err != nil {
-			return keys, corrupt(err)
-		}
-		if n, err = binary.ReadUvarint(zr); err != nil {
-			return keys, corrupt(err)
-		}
-		value, err := item(n)
-		if err != nil {
-			return keys, corrupt(err)
-		}
-		keys++
-		if err := fn(key, value); err != nil {
-			return keys, err
-		}
-	}
-	want, err := binary.ReadUvarint(zr)
+	b := make([]byte, n)
+	_, err := io.ReadFull(d.zr, b)
+	return b, err
+}
+
+// next returns the next key and its value, which are the caller's to keep,
+// or io.EOF after the last, when the end was what it must be.
+func (d *dumpReader) next() (key, value []byte, err error) {
+	n, err := binary.ReadUvarint(d.zr)
 	if err != nil {
-		return keys, corrupt(err)
+		return nil, nil, corruptDump(err)
 	}
-	if want != keys {
-		return keys, corrupt(fmt.Errorf("%d keys, but it says %d", keys, want))
-	}
-	// The checksum of gzip is verified at its end.
-	if _, err := zr.ReadByte(); !errors.Is(err, io.EOF) {
-		if err == nil {
-			err = errors.New("data after the end")
+	if n == 0 {
+		want, err := binary.ReadUvarint(d.zr)
+		if err != nil {
+			return nil, nil, corruptDump(err)
 		}
-		return keys, corrupt(err)
+		if want != d.keys {
+			return nil, nil, corruptDump(fmt.Errorf("%d keys, but it says %d", d.keys, want))
+		}
+		// The checksum of gzip is verified at its end.
+		if _, err := d.zr.ReadByte(); !errors.Is(err, io.EOF) {
+			if err == nil {
+				err = errors.New("data after the end")
+			}
+			return nil, nil, corruptDump(err)
+		}
+		return nil, nil, io.EOF
 	}
-	return keys, nil
+	if key, err = d.item(n); err != nil {
+		return nil, nil, corruptDump(err)
+	}
+	if n, err = binary.ReadUvarint(d.zr); err != nil {
+		return nil, nil, corruptDump(err)
+	}
+	if value, err = d.item(n); err != nil {
+		return nil, nil, corruptDump(err)
+	}
+	d.keys++
+	return key, value, nil
+}
+
+// readDump calls fn with every key and value of the metadata of a snapshot
+// and returns their number. The slices are fn's to keep.
+func readDump(r io.Reader, fn func(key, value []byte) error) (uint64, error) {
+	d, err := newDumpReader(r)
+	if err != nil {
+		return 0, err
+	}
+	for {
+		key, value, err := d.next()
+		if errors.Is(err, io.EOF) {
+			return d.keys, nil
+		}
+		if err != nil {
+			return d.keys, err
+		}
+		if err := fn(key, value); err != nil {
+			return d.keys, err
+		}
+	}
 }
 
 // holdBatch is how many holds one commit sets or removes.
