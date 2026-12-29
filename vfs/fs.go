@@ -353,7 +353,7 @@ type FS struct {
 	// view says that the file system is a view of the snapshot viewID:
 	// it changes nothing.
 	view   bool
-	viewID segment.ID
+	viewID SnapshotID
 
 	// snapMu is held while a snapshot is made or deleted.
 	snapMu sync.Mutex
@@ -462,7 +462,7 @@ func Open(ctx context.Context, meta metastore.Store, objs objstore.Store, opts O
 	if v, err := meta.Get(ctx, keyView); err != nil {
 		return nil, err
 	} else if v != nil {
-		if fs.viewID, err = segment.ParseID(string(v)); err != nil {
+		if fs.viewID, err = parseSnapshotKey(string(v)); err != nil {
 			return nil, fmt.Errorf("%w: snapshot of the view", ErrCorrupt)
 		}
 		fs.view, fs.objs = true, readOnlyObjects{objs}
@@ -864,7 +864,7 @@ func checkRestored(ctx context.Context, meta metastore.Store) error {
 		return err
 	}
 	if v != nil {
-		return fmt.Errorf("%w (snapshot %s)", ErrRestoring, v)
+		return fmt.Errorf("%w (snapshot %s)", ErrRestoring, shownSnapshot(v))
 	}
 	return nil
 }

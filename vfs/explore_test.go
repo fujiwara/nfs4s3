@@ -18,7 +18,6 @@ import (
 	"github.com/fujiwara/nfs4s3/metastore"
 	"github.com/fujiwara/nfs4s3/metastore/memstore"
 	"github.com/fujiwara/nfs4s3/objstore"
-	"github.com/fujiwara/nfs4s3/segment"
 )
 
 // This file runs scripted scenarios with a crash, or a failure of the
@@ -101,7 +100,7 @@ type exploreRun struct {
 	live *model
 	held map[string]uint64 // inodes held open, by the path they had
 	// snaps is what the file system held when each snapshot was made.
-	snaps map[segment.ID]map[string]string
+	snaps map[SnapshotID]map[string]string
 }
 
 // parent returns the inode of the directory of a path, and the name in it.
@@ -638,7 +637,7 @@ func (sc *scenario) runAt(t *testing.T, pt point) []string {
 	})
 	inj := &injector{point: pt}
 	inj.install(env)
-	x := &exploreRun{t: t, env: env, live: newModel(), held: make(map[string]uint64), snaps: make(map[segment.ID]map[string]string)}
+	x := &exploreRun{t: t, env: env, live: newModel(), held: make(map[string]uint64), snaps: make(map[SnapshotID]map[string]string)}
 
 	all := sc.steps()
 	started := make([]bool, len(all))

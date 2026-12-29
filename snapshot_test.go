@@ -111,7 +111,7 @@ func TestSnapshotCommands(t *testing.T) {
 	admin := (<-adminAddr).String()
 
 	// Made and deleted by the server.
-	cli.Snapshot.Create = SnapshotCreateCmd{AdminFlag: AdminFlag{Admin: admin}, Name: "one"}
+	cli.Snapshot.Create = SnapshotCreateCmd{Admin: admin, Name: "one"}
 	if err := cli.snapshotCreate(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +121,7 @@ func TestSnapshotCommands(t *testing.T) {
 		t.Fatal(err)
 	}
 	gone := strings.TrimSpace(output())
-	cli.Snapshot.Delete = SnapshotDeleteCmd{AdminFlag: AdminFlag{Admin: "http://" + admin}, ID: gone}
+	cli.Snapshot.Delete = SnapshotDeleteCmd{Admin: "http://" + admin, ID: gone}
 	if err := cli.snapshotDelete(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -376,7 +376,7 @@ func TestServeSnapshot(t *testing.T) {
 		}
 	}
 	admin, stop := live()
-	cli.Snapshot.Create = SnapshotCreateCmd{AdminFlag: AdminFlag{Admin: admin}}
+	cli.Snapshot.Create = SnapshotCreateCmd{Admin: admin}
 	if err := cli.snapshotCreate(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -598,6 +598,19 @@ func TestSnapshotDiffCommand(t *testing.T) {
 		t.Errorf("the file that was written: %+v", written)
 	}
 
+	// An ID is printed as a UUID, and read also as the 32 digits that are in
+	// the keys of its objects.
+	if len(from) != 36 || strings.Count(from, "-") != 4 {
+		t.Errorf("the ID of a snapshot is printed as %q", from)
+	}
+	if got, want := diff(SnapshotDiffCmd{Removed: true}), "gone\n"; got != want {
+		t.Errorf("snapshot diff --removed: %q, want %q", got, want)
+	}
+	cli.Snapshot.Diff = SnapshotDiffCmd{From: strings.ReplaceAll(from, "-", ""), To: to, Removed: true}
+	out.Reset()
+	if err := cli.snapshotDiff(ctx); err != nil || out.String() != "gone\n" {
+		t.Errorf("snapshot diff with an ID without hyphens: %q, %v", out.String(), err)
+	}
 	cli.Snapshot.Diff = SnapshotDiffCmd{From: from, To: "nothing"}
 	if err := cli.snapshotDiff(ctx); err == nil || !strings.Contains(err.Error(), "not the ID") {
 		t.Errorf("a snapshot ID that is none: %v", err)

@@ -48,7 +48,7 @@ func TestQuotaCommands(t *testing.T) {
 
 	// A file system that does not count has no quotas.
 	admin, stop := serve()
-	cli.Quota.List = QuotaListCmd{AdminFlag: AdminFlag{Admin: admin}}
+	cli.Quota.List = QuotaListCmd{Admin: admin}
 	if err := cli.quotaList(ctx); err == nil || !strings.Contains(err.Error(), "409") || !strings.Contains(err.Error(), "does not count") {
 		t.Errorf("quota list of a file system that does not count: %v", err)
 	}

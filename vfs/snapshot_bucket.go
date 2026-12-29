@@ -29,7 +29,7 @@ import (
 
 // BucketSnapshot is a snapshot as the objects of a bucket show it.
 type BucketSnapshot struct {
-	ID segment.ID
+	ID SnapshotID
 	// Manifest is nil when the manifest is not there, which is so while
 	// the snapshot is being made, or copied.
 	Manifest *SnapshotManifest
@@ -63,7 +63,7 @@ type bucket struct {
 	segments  map[segment.ID]int64
 }
 
-func (b *bucket) find(id segment.ID) *BucketSnapshot {
+func (b *bucket) find(id SnapshotID) *BucketSnapshot {
 	for _, s := range b.snapshots {
 		if s.ID == id {
 			return s
@@ -89,7 +89,7 @@ func readBucket(ctx context.Context, objs objstore.Store, fsid string) (*bucket,
 		manifest bool
 		meta     int64
 	}
-	found := make(map[segment.ID]*files)
+	found := make(map[SnapshotID]*files)
 	for info, err := range objs.List(ctx, SnapshotPrefix(fsid)) {
 		if err != nil {
 			return nil, err
@@ -137,7 +137,7 @@ func readBucket(ctx context.Context, objs objstore.Store, fsid string) (*bucket,
 	return b, nil
 }
 
-func readSnapshotManifest(ctx context.Context, objs objstore.Store, fsid string, id segment.ID) (*SnapshotManifest, error) {
+func readSnapshotManifest(ctx context.Context, objs objstore.Store, fsid string, id SnapshotID) (*SnapshotManifest, error) {
 	rc, _, err := objs.Get(ctx, SnapshotManifestKey(fsid, id))
 	if err != nil {
 		return nil, err
@@ -226,7 +226,7 @@ func PruneBucket(ctx context.Context, objs objstore.Store, fsid string, opts Pru
 	}
 	newest := complete[len(complete)-1]
 	cutoff := newest.Time().Add(-opts.Margin)
-	keep := make(map[segment.ID]bool)
+	keep := make(map[SnapshotID]bool)
 	for _, s := range complete[max(0, len(complete)-opts.Keep):] {
 		keep[s.ID] = true
 	}
@@ -350,14 +350,14 @@ const (
 //
 // A restore that is interrupted leaves a file system that cannot be opened
 // (ErrRestoring) until it is restored again.
-func RestoreSnapshot(ctx context.Context, meta metastore.Store, objs objstore.Store, id segment.ID, opts RestoreOptions) (RestoreStats, error) {
+func RestoreSnapshot(ctx context.Context, meta metastore.Store, objs objstore.Store, id SnapshotID, opts RestoreOptions) (RestoreStats, error) {
 	return restoreSnapshot(ctx, meta, objs, id, opts, false)
 }
 
 // restoreSnapshot restores a snapshot, or loads a view of it: the metadata
 // alone, in a store of its own, with another identity (LoadSnapshotView).
 // For a view that the store has already it returns no keys.
-func restoreSnapshot(ctx context.Context, meta metastore.Store, objs objstore.Store, id segment.ID, opts RestoreOptions, view bool) (RestoreStats, error) {
+func restoreSnapshot(ctx context.Context, meta metastore.Store, objs objstore.Store, id SnapshotID, opts RestoreOptions, view bool) (RestoreStats, error) {
 	var stats RestoreStats
 	if opts.FSID == "" {
 		return stats, errors.New("vfs: file system ID is required")
@@ -370,7 +370,7 @@ func restoreSnapshot(ctx context.Context, meta metastore.Store, objs objstore.St
 	if err != nil {
 		return stats, err
 	}
-	marker := []byte(id.String())
+	marker := []byte(id.Key())
 	if view {
 		marker = viewRestoring(id)
 		held, err := meta.Get(ctx, keyView)
@@ -383,10 +383,10 @@ func restoreSnapshot(ctx context.Context, meta metastore.Store, objs objstore.St
 			// restore can still make whole.
 			return stats, fmt.Errorf("%w: the metadata store is that of a file system, and not one for a view", ErrExist)
 		case restoring != nil:
-		case string(held) == id.String():
+		case string(held) == id.Key():
 			return stats, nil
 		case held != nil:
-			return stats, fmt.Errorf("%w: the metadata store is the view of snapshot %s", ErrExist, held)
+			return stats, fmt.Errorf("%w: the metadata store is the view of snapshot %s", ErrExist, shownSnapshot(held))
 		case format != nil:
 			return stats, fmt.Errorf("%w: the metadata store is that of a file system, and not one for a view", ErrExist)
 		}
@@ -507,7 +507,7 @@ func restoreSnapshot(ctx context.Context, meta metastore.Store, objs objstore.St
 	// gets a record, or the garbage collection would take its object
 	// for a stray.
 	if view {
-		if err := put(keyView, []byte(id.String())); err != nil {
+		if err := put(keyView, []byte(id.Key())); err != nil {
 			return stats, err
 		}
 	}

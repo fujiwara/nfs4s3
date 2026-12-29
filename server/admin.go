@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fujiwara/nfs4s3/segment"
 	"github.com/fujiwara/nfs4s3/vfs"
 )
 
@@ -20,7 +19,7 @@ import (
 type snapshotter interface {
 	CreateSnapshot(ctx context.Context, name string) (vfs.Snapshot, error)
 	Snapshots(ctx context.Context) ([]vfs.Snapshot, error)
-	DeleteSnapshot(ctx context.Context, id segment.ID) error
+	DeleteSnapshot(ctx context.Context, id vfs.SnapshotID) error
 }
 
 // quotaKeeper has the quotas of a file system.
@@ -370,7 +369,7 @@ func (a *admin) deleteSnapshot(w http.ResponseWriter, r *http.Request) {
 	if s == nil {
 		return
 	}
-	id, err := segment.ParseID(r.PathValue("id"))
+	id, err := vfs.ParseSnapshotID(r.PathValue("id"))
 	if err != nil {
 		http.Error(w, "not the ID of a snapshot", http.StatusBadRequest)
 		return

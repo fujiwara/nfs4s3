@@ -9,8 +9,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"github.com/fujiwara/nfs4s3/segment"
 )
 
 // treeNode is everything of a path that a client can see.
@@ -105,7 +103,7 @@ func tree(t *testing.T, fs *FS) map[string]treeNode {
 	return nodes
 }
 
-func (e *testEnv) diff(from, to segment.ID) []SnapshotChange {
+func (e *testEnv) diff(from, to SnapshotID) []SnapshotChange {
 	e.t.Helper()
 	changes, err := DiffSnapshots(e.t.Context(), e.objs, from, to, DiffOptions{FSID: e.opts.FSID, TempDir: e.t.TempDir()})
 	if err != nil {
@@ -293,7 +291,7 @@ func TestSnapshotDiffIsWhatTheTreesShow(t *testing.T) {
 					e.gc(GCOptions{RepackThreshold: 0.5, MergeBelow: 1 << 20})
 				}
 			}
-			var ids []segment.ID
+			var ids []SnapshotID
 			var trees []map[string]treeNode
 			for round := range 4 {
 				for range 10 + rng.IntN(40) {
@@ -424,7 +422,7 @@ func TestSnapshotDiff(t *testing.T) {
 	if changes := e.diff(after.ID, after.ID); len(changes) != 0 {
 		t.Errorf("a snapshot differs from itself: %+v", changes)
 	}
-	var unknown segment.ID
+	var unknown SnapshotID
 	if _, err := DiffSnapshots(ctx, e.objs, unknown, after.ID, DiffOptions{FSID: e.opts.FSID, TempDir: t.TempDir()}); !errors.Is(err, ErrNoSnapshot) {
 		t.Errorf("a snapshot that is not there: %v", err)
 	}

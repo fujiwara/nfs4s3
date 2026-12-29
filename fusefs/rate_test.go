@@ -32,7 +32,7 @@ func TestRate(t *testing.T) {
 	must(t, e.fs.SetLimits(ctx, user, vfs.Limits{ReadRate: 1_000_000, WriteRate: 1_000_000}))
 	waits := func() uint64 { return e.fs.Stats().RateWaits }
 	header := func(uid uint32) fuse.InHeader {
-		return fuse.InHeader{NodeId: attr.Ino, Caller: fuse.Caller{Owner: fuse.Owner{Uid: uid, Gid: gid}}}
+		return fuse.InHeader{NodeId: attr.Ino, Uid: uid, Gid: gid}
 	}
 	read := func(uid uint32, off uint64, n uint32) {
 		t.Helper()
