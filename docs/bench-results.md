@@ -790,6 +790,140 @@ A synced write through FUSE is now what it is over NFS: one request to S3.
 - Locally, behind 50 ms of latency, 300 small files were created through FUSE in 104 s and over NFS in 67 s where every change waits; on EC2 the two are level (16.4 s and 17.2 s for 200).
 - From the days before: what holds one read at a time over NFS at 0.29 ms; the memory right after a start.
 
+## `nfs4s3` again, 2026-12-29: what changed since 2026-12-24, and the mount helper
+
+At `c2c3c42`, forty pull requests after the last run: snapshots, quotas, rates, exports with their own settings, and for speed [ADR 0055](ADR/0055-what-the-kernel-asks-for-a-small-file.md) (small files through FUSE), [ADR 0056](ADR/0056-a-write-does-not-wait-for-the-inode.md) (a write does not wait for the flush of its file) and [ADR 0057](ADR/0057-a-call-that-arrives-alone.md) (a call that arrives alone). Only `nfs4s3` ran, on instances made for the day. New this time:
+
+- **The server of 2026-12-24 (`556b231`) ran beside the new one once, at a small size**, to tell what changed without measuring everything twice: the profile `ab`, with files of 1 GiB, two repetitions of 30 s, 2,000 small files (200 where every change waits) and no tree. It tells a job that got much faster or slower, not a tenth. The rest ran with the new server alone, at the sizes of `full`.
+- **The mount helper** of [`examples/mount-helper`](../examples/mount-helper/README.md): the client mounts through a process of its own, which carries NFS over TLS to a server that has no NFS port of its own.
+
+| Run | What | Time |
+|---|---|---:|
+| `smoke` | the two targets of the helper, the first run of their scripts | 9 min |
+| `ab` | `nfs4s3`, `nfs4s3-async-all`, `nfs4s3-fuse`, `nfs4s3-fuse-async-all`, and each with the server of 2026-12-24 | 120 min |
+| `sync` | `nfs4s3`, `nfs4s3-fuse`, `nfs4s3-helper` | 30 min |
+| `full` | `nfs4s3-async-all`, `nfs4s3-fuse-async-all` | 115 min |
+| `helper` | `nfs4s3-helper-async-all`, and with `nconnect=4` with and without the helper | 131 min |
+
+`fsck --verify-data` found no problem on any target, and no step failed. The summaries are in `bench/results/20261229-*`.
+
+### What the changes since 2026-12-24 did
+
+`ab`, both servers on the same instances. Two repetitions, of which the lower is given, and both where they differ by more than a tenth; one where a read is not in the cache.
+
+| `--async all` | NFS, 2026-12-24 | NFS, new | FUSE, 2026-12-24 | FUSE, new |
+|---|---:|---:|---:|---:|
+| Read 4 KiB at random from the cache, 1 at a time, per second | 4,915 | 5,892 | 13,941 | 13,726 |
+| the same, 16 at a time | 37,428 | 36,292 | 41,751 | 41,698 |
+| Read 64 KiB at random from the cache, 1 / 16 at a time | 3,094 / 9,446 | 3,351 / 9,447 | 9,910 / 29,575 | 9,999 / 29,608 |
+| Write 4 KiB at random with `fsync`, 1 job | 4,995 | 6,012 | 18,118 | 19,169 |
+| the same, 16 jobs | 22,060 | 24,595 | 23,095 | 23,556 |
+| Write 4 KiB at random, not synced | 103,913 | 104,580 | 68,617 | 76,091 |
+| Write 1 GiB in sequence, 1 job, MiB/s | 300, 265 | 289, 99 | 324, 332 | 339, 320 |
+| Read 1 GiB from S3, 1 / 4 jobs, MiB/s | 255 / 478 | 256 / 420 | 254 / 409 | 272 / 425 |
+| the same from the cache, 1 job | 591 | 588 | 1,646, 2,000 | 2,462, 3,220 |
+| the same, 4 jobs | 591 | 592 | 2,498, 3,230 | 3,030, 3,879 |
+| 2,000 small files, one job: create / remove, s | 2.5 / 1.0 | 2.2 / 0.9 | 2.0 / 3.7 | 1.5 / 0.9 |
+| the same, eight jobs | 1.5 / 1.1 | 1.4 / 1.0 | 1.4 / 1.0 | 1.2 / 0.9 |
+
+| Every change waits for S3 | NFS, 2026-12-24 | NFS, new | FUSE, 2026-12-24 | FUSE, new |
+|---|---:|---:|---:|---:|
+| Read 4 KiB at random from the cache, 1 at a time, per second | 4,420 | 5,189 | 11,583 | 12,225 |
+| the same, 16 at a time | 33,514 | 32,471 | 34,399 | 34,740 |
+| Read 64 KiB at random, not in the cache, 1 at a time | 1,558 | 2,171 | 5,804 | 6,505 |
+| Write 4 KiB at random with `fsync`, 1 / 16 jobs | 25 / 164 | 24 / 169 | 25 / 167 | 25 / 163 |
+| Write 4 KiB at random, not synced | 29,408 | 29,742 | 60,975 | 68,205 |
+| Read 1 GiB from the cache, 1 job, MiB/s | 591 | 588 | 1,578, 1,893 | 2,579, 3,057 |
+| 200 small files, one job: create / remove, s | 15.9 / 8.1 | 15.9 / 7.9 | 16.2 / 8.3 | 15.8 / 8.0 |
+
+- **Nothing got slower by more than the two repetitions differ.**
+- **Over NFS, one request at a time is a tenth to four tenths faster**: reads from the cache, reads of a file of 1 GiB that are not in the memory cache, and synced writes with `--async all`. [ADR 0057](ADR/0057-a-call-that-arrives-alone.md) is for that.
+- **Through FUSE, a file that is read again in sequence comes a fifth to six tenths faster**, with the read-ahead of the mount at a megabyte, when it is in the memory cache: a file of 1 GiB is, one of 8 GiB is not (see below). Writes that are not synced are a tenth more, and small files are created in three quarters of the time.
+- **What waits for S3 is what it was**: synced writes, small files.
+- **The sequential write with one job had one slow repetition with either server** (99 MiB/s new with `--async all`, 165 old where every change waits; the others 250 to 340). At 8 GiB the three repetitions were 285 to 293.
+- The 3.7 s to remove 2,000 files through FUSE with the old server is one run; with eight jobs it took 1.0 s.
+
+### `full` and `sync`, the new server
+
+`full`, `--async all`. Median of three repetitions; reads that are not in the cache once. The columns of 2026-12-24 are from other instances of the same types: a tenth to a fifth is the day.
+
+| | NFS, 2026-12-24 | NFS | FUSE, 2026-12-24 | FUSE |
+|---|---:|---:|---:|---:|
+| Read 4 KiB at random from the cache, 1 at a time, per second | 3,446 | 5,001 | 6,135 | 6,054 |
+| the same, 16 at a time | 31,008 | 30,561 | 28,708 | 29,655 |
+| the same, not in the cache, 1 / 16 at a time | 10 / 16,488 | 14 / 16,768 | 13 / 15,843 | 13 / 15,992 |
+| Read 64 KiB at random from the cache, 1 / 16 at a time | 2,409 / 9,445 | 2,990 / 9,447 | 5,703 / 18,017 | 5,665 / 17,560 |
+| Write 4 KiB at random with `fsync`, 1 job | 3,556 | 5,514 | 13,810 | 14,174 |
+| the same, 16 jobs | 14,851 | 16,269 | 14,327 | 14,776 |
+| Write 4 KiB at random, not synced | 57,688 | 60,894 | 25,652 | 29,467 |
+| Write 8 GiB in sequence, 1 / 4 jobs, MiB/s | 238 / 262 | 293 / 271 | 277 / 275 | 278 / 282 |
+| Read 8 GiB from S3, 1 / 4 jobs, MiB/s | 226 / 414 | 268 / 536 | 269 / 449 | 286 / 464 |
+| the same from the cache | 592 / 592 | 592 / 592 | 358 / 367 | 359 / 363 |
+| 10,000 small files, one job: create / list / remove, s | 15.1 / 3.1 / 6.6 | 11.2 / 2.0 / 5.0 | 8.5 / 0.9 / 13.6 | 6.6 / 1.1 / 4.5 |
+| the same, eight jobs | 7.2 / 2.5 / 6.1 | 5.9 / 1.6 / 4.6 | 6.0 / 1.0 / 12.6 | 4.4 / 0.9 / 4.0 |
+| Linux 6.8: unpack / `git add` / `git status` / remove, s | 230 / 528 / 7.7 / 141 | 185 / 467 / 6.9 / 125 | 173 / 191 / 8.7 / 234 | 164 / 181 / 6.7 / 248 |
+| A start after the writes, s | 9.6 | 9.6 | | 8.7 |
+| Memory of the server, most of the run, MiB | 2,595 | 2,509 | 2,360 | 2,420 |
+
+- **A read from the cache over NFS, one at a time, takes 0.20 ms where it took 0.29**, and a synced write 0.18 ms where it took 0.28. Both servers of `ab` say the same of the change.
+- **Removing small files through FUSE takes a third of the time**, and is level with NFS now ([ADR 0055](ADR/0055-what-the-kernel-asks-for-a-small-file.md)).
+- **A file of 8 GiB read again through FUSE is at 360 MiB/s as before.** The cache in memory is 1 GiB; the rest comes from the cache on the disk, and the read-ahead of the mount does not help there.
+- **Removing the tree through FUSE still takes twice the time of NFS** (248 s and 125 s). Looked into after this run, see below.
+
+`sync`, where every change waits for S3: 25 synced writes a second from one job and 166 from sixteen over NFS, 25 and 162 through FUSE; 200 small files created in 16.4 s and 16.2 s by one job, 4.9 s and 5.1 s by eight.
+
+### The mount helper
+
+The helper is a process on the client between the NFS client of the kernel and the server: it speaks NFS to the one on a local port and TLS to the other. The server is `nfs4s3-tls` of the example, with the flags of `serve`.
+
+`--async all`, the sizes of `full` without the tree. The mount without the helper and with one connection is `nfs4s3-async-all` of `full` above, the same day on the same instances.
+
+| | NFS | Helper | NFS, `nconnect=4` | Helper, `nconnect=4` |
+|---|---:|---:|---:|---:|
+| Read 4 KiB at random from the cache, 1 at a time, per second | 5,001 | 4,130 | 4,927 | 4,010 |
+| the same, 16 at a time | 30,561 | 11,765 | 34,937 | 30,193 |
+| the same, not in the cache, 16 at a time | 16,768 | 6,319 | 19,145 | 16,882 |
+| Read 64 KiB at random from the cache, 1 / 16 at a time | 2,990 / 9,447 | 2,375 / 5,683 | 2,980 / 19,743 | 2,344 / 14,950 |
+| Write 4 KiB at random with `fsync`, 1 job | 5,514 | 4,332 | 5,444 | 4,219 |
+| the same, 16 jobs | 16,269 | 15,448 | 16,164 | 15,901 |
+| Write 4 KiB at random, not synced | 60,894 | 59,830 | 66,696 | 57,875 |
+| Write 8 GiB in sequence, 1 / 4 jobs, MiB/s | 293 / 271 | 284 / 262 | 287 / 263 | 281 / 258 |
+| Read 8 GiB from S3, 1 / 4 jobs, MiB/s | 268 / 536 | 286 / 556 | 276 / 361 | 282 / 374 |
+| the same from the cache | 592 / 592 | 590 / 591 | 1,136 / 1,393 | 708 / 1,370 |
+| 10,000 small files, one job: create / list / remove, s | 11.2 / 2.0 / 5.0 | 12.4 / 2.4 / 5.4 | 11.0 / 2.0 / 4.9 | 12.8 / 2.5 / 5.4 |
+| the same, eight jobs | 5.9 / 1.6 / 4.6 | 8.5 / 1.9 / 5.2 | 5.8 / 1.8 / 4.8 | 5.9 / 1.8 / 5.0 |
+
+- **One request at a time costs a fifth more through the helper**: 0.24 ms for a read of 4 KiB from the cache where the mount without it takes 0.20, 0.22 ms for a synced write where that takes 0.18. That is the second process and TLS.
+- **With one connection, many at a time are a third to a half of the mount without it.** The helper carries a connection as one stream in each direction. With `nconnect=4` it is level for 4 KiB and three quarters for 64 KiB.
+- **Where every change waits for S3 the helper costs nothing that can be seen** (`sync`): 24 synced writes a second from one job and 159 from sixteen, 200 small files in 16.4 s.
+- **Large files and writes that are not synced are the same.**
+- **The process of the helper stays at 7 to 9 MiB.** In the fifteen minutes of random reads from the cache it took 6 minutes of CPU with one connection and 12.5 with four.
+
+What `nconnect=4` does without the helper:
+
+- **592 MiB/s was the one connection**, for a large file from the cache and for 64 KiB at random with 16 at a time (9,447 a second is 590 MiB/s). With four connections both are twice that: 1,136 and 1,393 MiB/s, 19,743 a second.
+- **4 KiB at random, 16 at a time, gain a seventh**: the connection is not what holds them.
+- **Four jobs read from S3 at 361 MiB/s where one connection gives 536**, and at 374 against 556 with the helper. One job is the same. Not explained.
+
+### What the run led to
+
+**Removing a tree that was just written stood still for uploads** ([ADR 0066](ADR/0066-flush-of-a-removed-file.md)). Reproduced locally behind 50 ms of latency with a part of the tree: of 19 s to remove it, 8 s were requests that waited 20 to 300 ms for the lock of an inode, held by the flush of a file that had been removed, which waited for S3 under it. Changed after this run and measured locally only: 10.7 s. Over NFS `git add` takes longer, so more of the tree is stored when the removal begins; that is why NFS was the faster one here.
+
+The slower read from S3 with `nconnect=4` was not reproduced locally: the network of a virtual machine carries less than what is to be measured.
+
+### What went wrong on 2026-12-29
+
+| What | Consequence | Since |
+|---|---|---|
+| `run.sh` stopped when the instances were made without EFS (`enable_efs=false`): the output it asked for is not there | the first start of `smoke` did nothing | fixed |
+
+### What is not explained, as of 2026-12-29
+
+- Four jobs that read from S3 are a third slower with `nconnect=4`, with and without the helper.
+- Through FUSE: writes that are not synced at half of NFS, a file larger than the memory cache read again at 61 %. As on 2026-12-24.
+- Through the helper with one connection, 16 requests at a time are a third to a half of what they are without it. That a connection is one stream in the helper is the reason given above, and was not measured.
+- From the days before: what holds one read at a time over NFS, now at 0.20 ms.
+
 ## What went wrong on 2026-12-18
 
 | What | Effect | State |

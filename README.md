@@ -75,21 +75,21 @@ A process does one or the other. What is stored, and what an acknowledged change
 | Missing | A rename that must not replace (the protocol has none) | A clone (`cp --reflink=always`), a rename that exchanges two names |
 | Shared with Samba | Not tried | Works, with the access control lists of Windows (`security.NTACL`), which only Samba obeys |
 
-In speed, on EC2 on 2026-12-24 with `--async all` ([comparison](docs/comparison.md#without-nfs-on-the-machine-of-the-server)):
+In speed, on EC2 on 2026-12-29 with `--async all` ([comparison](docs/comparison.md#without-nfs-on-the-machine-of-the-server)):
 
 | | NFS | FUSE mount |
 |---|---:|---:|
-| One read of 4 KiB that the server has cached | 0.29 ms | 0.16 ms |
-| Such reads a second, 16 at a time | 31,000 | 28,700 |
-| Synced writes of 4 KiB a second, one writer | 3,600 | 13,800 |
-| The same where every change waits for S3 | 24 | 25 |
-| Writes of 4 KiB a second, not synced | 57,700 | 25,700 |
-| A large file read again, MiB/s | 592 | 358 |
-| 10,000 small files: created / removed, s | 15.1 / 6.6 | 8.5 / 13.6 |
+| One read of 4 KiB that the server has cached | 0.20 ms | 0.16 ms |
+| Such reads a second, 16 at a time | 30,600 | 29,700 |
+| Synced writes of 4 KiB a second, one writer | 5,500 | 14,200 |
+| The same where every change waits for S3 | 25 | 25 |
+| Writes of 4 KiB a second, not synced | 60,900 | 29,500 |
+| A large file read again, MiB/s | 592 | 359 |
+| 10,000 small files: created / removed, s | 11.2 / 5.0 | 6.6 / 4.5 |
 
-- **One request at a time is about twice as fast through FUSE**: there is no network and no RPC on its way. Many at a time are level.
+- **One request at a time is faster through FUSE**, a read by a fifth and a synced write two and a half times: there is no network and no RPC on its way. Many at a time are level.
 - **Where a change waits for S3, the front end does not matter**: the request to S3 is what takes the time.
-- **Slower through FUSE**: writes that are not synced, reading a large file again, and removing files ([known issues](docs/known-issues.md#fuse)).
+- **Slower through FUSE**: writes that are not synced, and reading again a file that is larger than the memory cache ([known issues](docs/known-issues.md#fuse)).
 - The workload of the FUSE numbers shared the 4 CPUs of the server; that of NFS had an instance of its own.
 
 Take the FUSE mount for one program beside the server that can be started again with it, and NFS for everything else.

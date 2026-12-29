@@ -60,7 +60,8 @@ else
     tf() { terraform -chdir=bench/terraform output -raw "$1"; }
     region=$(tf region) bucket=$(tf bucket) server=$(tf server_instance_id) client=$(tf client_instance_id)
     server_ip=$(tf server_private_ip)
-    efs_dns=$(terraform -chdir=bench/terraform output -json efs_dns_name | jq -r '. // ""')
+    # Without EFS (enable_efs=false) the output is not there at all.
+    efs_dns=$( (terraform -chdir=bench/terraform output -json efs_dns_name 2>/dev/null || echo null) | jq -r '. // ""')
 fi
 if [ -z "$efs_dns" ] && [[ " $targets " == *" efs "* ]]; then
     echo "no EFS file system (enable_efs=false): leaving the target efs out"

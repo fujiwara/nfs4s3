@@ -85,6 +85,7 @@ On the server, `nfs4s3-tls` gives the NFS server a TLS listener and a function t
 - **Only Linux.** macOS and FreeBSD have other ways for a helper of `mount`.
 - **No remount** with other options, and no option that takes effect on a mount that is there: unmount and mount again.
 - **The process on the client is not restarted** when it dies. The mount then waits, as for a server that is away, until it is unmounted (`umount -f`).
+- **One request at a time takes a fifth longer than without the helper**, and with one connection many at a time are a third to a half: mount with `nconnect=4` for those. What waits for S3, large files and writes that are not synced cost the same. The process stays at 7 to 9 MiB ([measured on EC2](../../docs/bench-results.md#the-mount-helper)).
 - **Not RPC over TLS** (RFC 9289), which the kernel speaks itself with `xprtsec=tls`: the NFS server of this repository does not.
 
 ## Tests
