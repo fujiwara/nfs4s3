@@ -588,6 +588,15 @@ A snapshot is served, read-only, beside the file system, without a restore ([ADR
 - **Its identity** is its own, made when it is loaded: a client that mounts the file system and the view has two file systems, and the file handles of one are nothing to the other.
 - **What keeps it.** The holds of the snapshot keep the segments. A snapshot that is deleted while it is served takes them away from the view: its names and attributes stay, and reading data that is gone fails.
 
+### What differs between two snapshots
+
+The paths that differ between two snapshots are listed from the metadata of the two alone ([ADR 0064](ADR/0064-snapshot-diff.md)): no file is looked at and no data is read, nothing is changed, and no server is needed.
+
+- **What is listed** is what a comparison of the two trees, path by path, would find: the paths that one has and the other has not, and the paths at which they differ in anything a client can see. A file with several names is listed at each. Below a directory that was renamed, every path is listed, removed at the old name and added at the new.
+- **With each path**: the inode there, the inode that was there before, and whether the data of the inode may differ from what that inode had in the older snapshot. The inode numbers are the same in all snapshots of a file system, so a file that was only renamed, or whose attributes alone changed, can be told.
+- **How.** The metadata of a snapshot is in the order of its keys, so two are read side by side and only what differs is kept, with the directories of both, to make paths. An inode differs when its value does: every change that a client can see changes it. Data may differ when the inode is new, when it says so itself, or when its extents differ; the garbage collection moves no data that a snapshot holds.
+- **What it costs** is the size of the metadata of the two, in time, and the directories of the two and what differs, in memory.
+
 ### A copy of the bucket
 
 A backup is a copy of the objects under `<fs-id>/seg/` and `<fs-id>/snap/` in another bucket, made by the replication of S3 or by any tool, without the deletions. The metadata replica is not copied: the snapshots have the metadata.

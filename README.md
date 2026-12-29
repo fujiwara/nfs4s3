@@ -172,6 +172,34 @@ $ nfs4s3 --bucket my-bucket --fs-id fs1 snapshot restore --replace 0193f8a1c2d45
 
 It replaces the metadata and copies no data. What was written after the snapshot is gone, except for what later snapshots have: those stay, and can be restored in turn. Clients have to mount again. If the restore is interrupted, the file system cannot be served until it is run again.
 
+#### What changed between two snapshots
+
+```console
+$ nfs4s3 --bucket my-bucket --fs-id fs1 snapshot diff 0193f8a1c2d45e6f8a9b0c1d2e3f4a5b 0193fd3e77aa4c0e9d1f2a3b4c5d6e7f
+M	.
+A	project/new.txt
+M	project/report.txt
+D	project/old.txt
+```
+
+It reads the metadata of the two snapshots from the bucket, and no file: half a second for 300,000 files. It needs no server and no mount. What it lists is what a comparison of the two trees would find: `A` for a path that only the second snapshot has, `D` for one that only the first has, `M` for one that differs in its content or in any attribute.
+
+For an incremental backup, serve the newer snapshot and copy what the list names:
+
+```console
+$ nfs4s3 --bucket my-bucket --fs-id fs1 snapshot diff --removed -0 $OLD $NEW | (cd /backup && xargs -0 -r rm -rf --)
+$ nfs4s3 --bucket my-bucket --fs-id fs1 snapshot diff --present -0 $OLD $NEW >changed
+$ rsync -a --ignore-times --from0 --files-from=changed /mnt/snapshot/ /backup/
+```
+
+- What was removed goes first: a directory that became a file is in the way otherwise. `--ignore-times` because the list says what changed: `rsync` by itself takes a file of the same size and the same second for unchanged.
+
+- `--present` prints only the paths that are there to copy, `--removed` only those that are gone; `-0` ends each with a zero byte, for names with a newline. Paths are relative to the root, which is `.`.
+- The list has directories whose attributes changed. Tell the tool not to copy what is below a path that it is given: `rsync` does not with `--files-from`, `tar` needs `--no-recursion`.
+- Below a directory that was renamed, every path is listed: removed at the old name, added at the new.
+- `--json` prints an object per path: `change`, `path`, `type`, the inode `ino`, the inode `old_ino` that a modified path had, and `data`, which is false when the content of the inode is what that inode had in the first snapshot. A tool that remembers the inode of what it copied need not copy a file again that was only renamed or whose mode changed.
+- Keep the older snapshot until the next backup is done: without it there is nothing to compare with.
+
 #### Getting files back from a snapshot
 
 A snapshot is served by a server of its own, read-only, while the server of the file system goes on. Mount both and copy what you need:

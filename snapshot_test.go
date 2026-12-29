@@ -521,3 +521,85 @@ func TestServeSnapshot(t *testing.T) {
 		}
 	})
 }
+
+// TestSnapshotDiffCommand lists what differs between two snapshots, in each
+// of the forms.
+func TestSnapshotDiffCommand(t *testing.T) {
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	ctx := t.Context()
+	cli := newAdminCLI(t, "fs-diff")
+	var out bytes.Buffer
+	cli.Snapshot.out = &out
+	snapshot := func(fs *vfs.FS) string {
+		t.Helper()
+		snap, err := fs.CreateSnapshot(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return snap.ID.String()
+	}
+	var from, to string
+	withFS(t, cli, func(fs *vfs.FS) {
+		writeFile(t, fs, "kept", []byte("kept"))
+		writeFile(t, fs, "written", []byte("one"))
+		writeFile(t, fs, "gone", []byte("gone"))
+		from = snapshot(fs)
+		writeFile(t, fs, "written", []byte("two"))
+		writeFile(t, fs, "new\nline", []byte("new"))
+		if _, err := fs.Remove(ctx, vfs.Cred{}, vfs.RootIno, "gone"); err != nil {
+			t.Fatal(err)
+		}
+		to = snapshot(fs)
+	})
+	diff := func(cmd SnapshotDiffCmd) string {
+		t.Helper()
+		cmd.From, cmd.To = from, to
+		cli.Snapshot.Diff = cmd
+		out.Reset()
+		if err := cli.snapshotDiff(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	if got, want := diff(SnapshotDiffCmd{}), "M\t.\nD\tgone\nA\tnew\nline\nM\twritten\n"; got != want {
+		t.Errorf("snapshot diff:\n%q, want\n%q", got, want)
+	}
+	if got, want := diff(SnapshotDiffCmd{Present: true, Null: true}), ".\x00new\nline\x00written\x00"; got != want {
+		t.Errorf("snapshot diff --present -0: %q, want %q", got, want)
+	}
+	if got, want := diff(SnapshotDiffCmd{Removed: true}), "gone\n"; got != want {
+		t.Errorf("snapshot diff --removed: %q, want %q", got, want)
+	}
+	var lines []SnapshotDiffLine
+	dec := json.NewDecoder(strings.NewReader(diff(SnapshotDiffCmd{JSON: true})))
+	for {
+		var line SnapshotDiffLine
+		if err := dec.Decode(&line); errors.Is(err, io.EOF) {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, line)
+	}
+	if len(lines) != 4 {
+		t.Fatalf("snapshot diff --json: %+v", lines)
+	}
+	root, gone, added, written := lines[0], lines[1], lines[2], lines[3]
+	if root.Change != "modified" || root.Path != "." || root.Type != "directory" || root.Ino != vfs.RootIno || root.Data {
+		t.Errorf("the root: %+v", root)
+	}
+	if gone.Change != "removed" || gone.Path != "gone" || gone.Type != "file" || gone.Ino == 0 || gone.OldIno != 0 {
+		t.Errorf("the file that was removed: %+v", gone)
+	}
+	if added.Change != "added" || added.Path != "new\nline" || !added.Data || added.OldIno != 0 {
+		t.Errorf("the file that was added: %+v", added)
+	}
+	if written.Change != "modified" || written.Path != "written" || !written.Data || written.OldIno != written.Ino {
+		t.Errorf("the file that was written: %+v", written)
+	}
+
+	cli.Snapshot.Diff = SnapshotDiffCmd{From: from, To: "nothing"}
+	if err := cli.snapshotDiff(ctx); err == nil || !strings.Contains(err.Error(), "not the ID") {
+		t.Errorf("a snapshot ID that is none: %v", err)
+	}
+}
