@@ -279,7 +279,7 @@ The write verifier is random at every start. A client that sees it change sends 
 1. A write goes into a buffer per file. Buffered writes are visible at once: reads lay the buffer over the extents, and attributes show the buffered size and times. A flush changes nothing a client can observe, and a write does not wait for one: it goes into the buffer while the commit of a flush of its file is stored ([ADR 0056](ADR/0056-a-write-does-not-wait-for-the-inode.md)).
 2. A flush is started by a `COMMIT`, a synchronous write, the background flush (`--flush-interval`, 5 s), or a buffer above half of its limit.
 3. The flush hands its data to a packer, which fills segments with the records of whatever files are waiting and uploads them, four at a time. Data that is stored inline goes into the extent instead.
-4. After the upload, the flush replaces the extents and updates the inode in one commit, under the lock of the inode.
+4. After the upload, the flush replaces the extents and updates the inode in one commit, under the lock of the inode. A flush whose file was removed meanwhile commits the record of the segment and no extent. Where a write of the flush was answered before S3, either commit is applied under the lock and uploaded without it ([ADR 0066](ADR/0066-flush-of-a-removed-file.md)).
 5. A flush that fails leaves its data in the buffer.
 
 - Flushes of one file are serialized with each other and with truncation, so a flush never brings back data beyond a new size.

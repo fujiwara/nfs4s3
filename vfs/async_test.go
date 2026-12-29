@@ -247,6 +247,75 @@ func TestAsyncAllFlushDoesNotHoldWriters(t *testing.T) {
 	env.checkInvariants()
 }
 
+// TestAsyncAllFlushOfARemovedFileHoldsNoLock checks that with AsyncAll the
+// flush of a file that was removed meanwhile does not wait for S3 under the
+// lock of the inode, which the inodes of other files share: removing a tree
+// that was just written stood still for every such flush.
+func TestAsyncAllFlushOfARemovedFileHoldsNoLock(t *testing.T) {
+	env := newAsyncEnv(t, AsyncAll)
+	ctx := t.Context()
+	f := env.create(alice, RootIno, "f", 0o644)
+	if err := env.fs.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.fs.Write(ctx, alice, f.Ino, 0, pattern(10000, 1), true); err != nil {
+		t.Fatal(err)
+	}
+	// The file is removed while its data is uploaded, and the metadata
+	// of the flush does not reach S3 yet.
+	uploading, releaseData := make(chan struct{}, 1), make(chan struct{})
+	waiting, releaseMeta := make(chan struct{}, 1), make(chan struct{})
+	env.objs.SetHook(func(op objstore.Op, key string) error {
+		if op != objstore.OpPut {
+			return nil
+		}
+		at, release := uploading, releaseData
+		if strings.HasPrefix(key, "fs-test/meta/") {
+			at, release = waiting, releaseMeta
+		}
+		select {
+		case at <- struct{}{}:
+		default:
+		}
+		<-release
+		return nil
+	})
+	flushed := make(chan error, 1)
+	go func() { flushed <- env.fs.Sync(ctx) }()
+	<-uploading
+	if err := tRemove(env.fs, ctx, alice, RootIno, "f"); err != nil {
+		t.Fatal(err)
+	}
+	close(releaseData)
+	<-waiting
+	looked := make(chan error, 1)
+	go func() {
+		_, err := env.fs.GetAttr(ctx, f.Ino)
+		looked <- err
+	}()
+	select {
+	case err := <-looked:
+		if !errors.Is(err, ErrStale) {
+			t.Errorf("GetAttr of the removed file: %v, want ErrStale", err)
+		}
+	case <-time.After(time.Minute):
+		t.Error("the lock of the inode is held by a flush that waits for S3")
+	}
+	select {
+	case err := <-flushed:
+		t.Fatalf("the flush returned before its metadata was in S3: %v", err)
+	default:
+	}
+	close(releaseMeta)
+	if err := <-flushed; err != nil {
+		t.Fatal(err)
+	}
+	if n := env.fs.buffered.Load(); n != 0 {
+		t.Errorf("%d bytes still buffered", n)
+	}
+	env.checkInvariants()
+}
+
 // TestAsyncCloseLosesNothing checks that a file system that is closed has
 // uploaded everything.
 func TestAsyncCloseLosesNothing(t *testing.T) {

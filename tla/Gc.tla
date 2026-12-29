@@ -79,6 +79,15 @@
 (* has read the extents, leaves alone the segments that were noted since   *)
 (* it asked for those in flight (AskAgain).  Either alone is wrong.        *)
 (*                                                                         *)
+(* A file that is removed is gone with its number, and a flush of it that  *)
+(* was under way finds no file at its commit (Removals).  It commits the   *)
+(* record of its segment and no extent: the segment is known, and garbage  *)
+(* unless another flush put data of a file there.  That commit is like any *)
+(* other: applied first and in S3 later, and whoever made it need not hold *)
+(* a lock until then.  CheckGone = FALSE is a flush that does not look     *)
+(* whether its file is still there, which is wrong: it gives data to a     *)
+(* file that was removed.                                                  *)
+(*                                                                         *)
 (* Not in the model: time, and so the readers, and the age below which a   *)
 (* stray is kept, which guards against the uploads of a server that was    *)
 (* taken over and still runs.                                              *)
@@ -102,6 +111,8 @@ CONSTANTS Files,
           NoteClones,    \* a clone notes the segment before its commit
           AskAgain,      \* the run leaves alone what was noted while it read the extents
           ScanByFile,    \* the run reads the extents of one file at a time
+          Removals,      \* files are removed while flushes of them are under way
+          CheckGone,     \* a flush whose file was removed commits no extent
           None
 
 VARIABLES extent,     \* per file, the segment its data is in: metadata, as applied
@@ -128,7 +139,7 @@ vars == <<extent, src, latest, records, durable, changes, objects, created, uplo
 \* the segments they pointed to.
 Idle == [pc |-> "idle", unsettled |-> {}, judged |-> {}, dead |-> {}, listed |-> {}, stray |-> None, read |-> 0,
          noted |-> {}, scanned |-> {}, live |-> {}]
-NewFlush == [pc |-> "new", file |-> None, seg |-> None, seq |-> 0, from |-> None, data |-> None, other |-> None]
+NewFlush == [pc |-> "new", file |-> None, seg |-> None, seq |-> 0, from |-> None, data |-> None, other |-> None, gone |-> FALSE]
 
 Init ==
     /\ extent = [f \in Files |-> None]
@@ -167,7 +178,7 @@ Begin(x, f) ==
     /\ x \in Moves => extent[f] # None
     /\ flush' = [flush EXCEPT ![x] = [pc |-> "begun", file |-> f, seg |-> None, seq |-> next,
                                       from |-> IF x \in Moves THEN extent[f] ELSE None,
-                                      data |-> IF x \in Moves THEN src[f] ELSE x, other |-> None]]
+                                      data |-> IF x \in Moves THEN src[f] ELSE x, other |-> None, gone |-> FALSE]]
     /\ next' = next + 1
     /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, born, gc, runs, restarts, seenDead>>
 
@@ -178,7 +189,7 @@ BeginCopy(x, f, g) ==
     /\ f # g
     /\ extent[g] # None
     /\ flush' = [flush EXCEPT ![x] = [pc |-> "begun", file |-> f, seg |-> None, seq |-> next,
-                                      from |-> extent[g], data |-> src[g], other |-> None]]
+                                      from |-> extent[g], data |-> src[g], other |-> None, gone |-> FALSE]]
     /\ next' = next + 1
     /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, born, gc, runs, restarts, seenDead>>
 
@@ -201,7 +212,7 @@ BeginClone(x, f, g) ==
     /\ x \in Clones
     /\ f # g
     /\ flush' = [flush EXCEPT ![x] = [pc |-> "begun", file |-> f, seg |-> None, seq |-> next,
-                                      from |-> None, data |-> None, other |-> g]]
+                                      from |-> None, data |-> None, other |-> g, gone |-> FALSE]]
     /\ next' = next + 1
     /\ UNCHANGED <<extent, src, latest, records, durable, changes, objects, created, uploaded, born, gc, runs, restarts, seenDead>>
 
@@ -254,6 +265,7 @@ Commit(x) ==
     /\ flush[x].pc = "packed"
     /\ flush[x].seg \in uploaded
     /\ ~Locked(flush[x].file)
+    /\ ~(CheckGone /\ flush[x].gone)
     /\ LET f == flush[x].file
            \* The file holds what the move read.
            same == extent[f] = flush[x].from /\ src[f] = flush[x].data
@@ -262,10 +274,24 @@ Commit(x) ==
                THEN UNCHANGED <<extent, src>>
                ELSE /\ extent' = [extent EXCEPT ![f] = flush[x].seg]
                     /\ src' = [src EXCEPT ![f] = flush[x].data]
-          /\ latest' = IF x \in Moves THEN latest ELSE [latest EXCEPT ![f] = flush[x].data]
+          \* What a flush of a removed file writes was not written to
+          \* the file that has the name now.
+          /\ latest' = IF x \in Moves \/ flush[x].gone THEN latest ELSE [latest EXCEPT ![f] = flush[x].data]
     /\ flush' = [flush EXCEPT ![x].pc = "committed"]
     /\ changes' = changes + 1
     /\ UNCHANGED <<durable, objects, created, uploaded, born, next, gc, seenDead, runs, restarts>>
+
+\* The commit of a flush whose file was removed: the record of the segment
+\* alone.
+CommitGone(x) ==
+    /\ CheckGone
+    /\ flush[x].pc = "packed"
+    /\ flush[x].gone
+    /\ flush[x].seg \in uploaded
+    /\ records' = records \cup {flush[x].seg}
+    /\ flush' = [flush EXCEPT ![x].pc = "committed"]
+    /\ changes' = changes + 1
+    /\ UNCHANGED <<extent, src, latest, durable, objects, created, uploaded, born, next, gc, seenDead, runs, restarts>>
 
 \* The flight ends, after the commit or without one.
 End(x) ==
@@ -282,6 +308,20 @@ Drop(f) ==
     /\ latest' = [latest EXCEPT ![f] = None]
     /\ changes' = changes + 1
     /\ UNCHANGED <<records, durable, objects, created, uploaded, flush, born, next, gc, seenDead, runs, restarts>>
+
+\* A file is removed: the flushes of it that are under way find it gone.
+\* What is written to the name afterwards is another file.
+Remove(f) ==
+    /\ Removals
+    /\ ~Locked(f)
+    /\ \E x \in Flushes : flush[x].file = f /\ flush[x].pc \in {"begun", "packed"} /\ ~flush[x].gone
+    /\ extent' = [extent EXCEPT ![f] = None]
+    /\ src' = [src EXCEPT ![f] = None]
+    /\ latest' = [latest EXCEPT ![f] = None]
+    /\ flush' = [x \in Flushes |-> IF flush[x].file = f /\ flush[x].pc \in {"begun", "packed"}
+                                    THEN [flush[x] EXCEPT !.gone = TRUE] ELSE flush[x]]
+    /\ changes' = changes + 1
+    /\ UNCHANGED <<records, durable, objects, created, uploaded, born, next, gc, seenDead, runs, restarts>>
 
 (***************************************************************************)
 (* The garbage collection                                                  *)
@@ -402,10 +442,10 @@ Next ==
     \/ \E x \in Flushes, s \in Segments : CopyObject(x, s)
     \/ \E s \in Segments, xs \in SUBSET Flushes : Pack(s, xs)
     \/ \E s \in Segments : Upload(s) \/ GcDeleteObject(s) \/ GcStrayFlight(s)
-    \/ \E x \in Flushes : Commit(x) \/ End(x)
+    \/ \E x \in Flushes : Commit(x) \/ CommitGone(x) \/ End(x)
     \/ \E x \in Flushes, f \in Files, g \in Files : BeginClone(x, f, g)
     \/ \E x \in Flushes : NoteClone(x) \/ CommitClone(x)
-    \/ \E f \in Files : Drop(f) \/ GcScan(f)
+    \/ \E f \in Files : Drop(f) \/ Remove(f) \/ GcScan(f)
     \/ GcStart \/ GcRecords \/ GcSettle \/ GcExtents \/ GcDeleteRecord \/ GcList
     \/ GcStrayRecord \/ GcStrayDelete \/ GcEnd
     \/ Restart
