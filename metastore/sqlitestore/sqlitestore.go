@@ -101,6 +101,11 @@ type Options struct {
 	// replica. The zero value uses the defaults.
 	Compaction Compaction
 
+	// noCompactionMonitors keeps Litestream from compacting, writing
+	// snapshots and removing what they replace by itself. For tests that
+	// do these steps in an order of their own.
+	noCompactionMonitors bool
+
 	// OnCommit, if set, is called after every group of batches has
 	// reached the object store, with the number of batches and the time
 	// from the first of them being taken up until then.
@@ -174,6 +179,9 @@ func (c Compaction) withDefaults() Compaction {
 
 // Store is a metastore.Store backed by SQLite and Litestream.
 type Store struct {
+	// continues is the last transaction of the directory that the
+	// directory of this writer continues, or zero.
+	continues   ltx.TXID
 	logger      *slog.Logger
 	objectStore objstore.Store
 	headKey     string
@@ -482,7 +490,15 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 	s.lsdb.MonitorInterval = 0
 	client := newReplicaClient(s.objectStore, s.root, opts.Logger)
 	client.spill = opts.Dir
-	client.links = chainLinks(opts.Prefix, chain)
+	if chain != nil {
+		// Litestream sees the directory of this writer alone. It
+		// compacts and removes there, and the directories of the
+		// chain go when the chain is cut: what it had listed of them
+		// would be gone in the middle of a compaction, and what it
+		// knew of their levels would not match what is left.
+		s.continues = held.last
+		client.after = held.last
+	}
 	replica := litestream.NewReplicaWithClient(s.lsdb, client)
 	replica.MonitorEnabled = false
 	s.lsdb.Replica = replica
@@ -493,6 +509,7 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 	}
 	s.lsstore = litestream.NewStore([]*litestream.DB{s.lsdb}, levels)
 	s.lsstore.Logger = opts.Logger
+	s.lsstore.CompactionMonitorEnabled = !opts.noCompactionMonitors
 	s.lsstore.L0Retention = compaction.L0Retention
 	s.lsstore.L0RetentionCheckInterval = compaction.L0RetentionCheckInterval
 	s.lsstore.SnapshotInterval = compaction.SnapshotInterval
@@ -565,8 +582,8 @@ func nextChain(h head, held *listing) []link {
 	return append(slices.Clone(h.Chain), last)
 }
 
-// cutChain puts a snapshot of the database into the directory of this
-// writer and then takes the chain out of the head. It returns when the head
+// cutChain sees to it that the directory of this writer has a snapshot of
+// the database and then takes the chain out of the head. It returns when the head
 // names no other directory.
 func (s *Store) cutChain(ctx context.Context, h head) error {
 	if len(h.Chain) == 0 {
@@ -584,9 +601,20 @@ func (s *Store) cutChain(ctx context.Context, h head) error {
 		wait = min(2*wait, maxRetryInterval)
 		return nil
 	}
+	// Litestream writes a snapshot by itself when a directory has none,
+	// and one at a time is enough: each holds an index of all pages. So
+	// the snapshot is asked for the way Litestream asks, which waits its
+	// turn and finds one that is there.
 	var size int64
 	for {
-		info, err := s.lsdb.Snapshot(ctx)
+		info, err := s.lsstore.CompactDB(ctx, s.lsdb, s.lsstore.SnapshotLevel())
+		if errors.Is(err, litestream.ErrCompactionTooEarly) || errors.Is(err, litestream.ErrNoCompaction) {
+			var have ltx.FileInfo
+			if have, err = s.lsdb.MaxLTXFileInfo(ctx, litestream.SnapshotLevel); err == nil && have.MaxTXID < s.continues {
+				err = fmt.Errorf("the snapshot of the directory ends at %s, before %s", have.MaxTXID, s.continues)
+			}
+			info = &have
+		}
 		if err == nil {
 			size = info.Size
 			break
@@ -596,6 +624,15 @@ func (s *Store) cutChain(ctx context.Context, h head) error {
 		}
 		if s.fenced.Load() {
 			return metastore.ErrFenced
+		}
+		if errors.Is(err, litestream.ErrMaintenanceBusy) || errors.Is(err, litestream.ErrDBNotReady) {
+			// A compaction or the snapshot of Litestream is under way.
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(s.retry):
+			}
+			continue
 		}
 		if err := pause("failed to write a snapshot of the metadata", err); err != nil {
 			return err
@@ -635,9 +672,9 @@ func (s *Store) cutChain(ctx context.Context, h head) error {
 //
 // Litestream keeps the level 0 files it wrote beside the database, and goes
 // on from the last when that says where in the log it ends. Such a file is
-// written here. A compaction prefers these files to those in the object
-// store, so it has the pages of the transaction, if that is a file of its
-// own there; otherwise it is never read for its pages.
+// written here. It has the pages of the transaction, if that is a file of
+// its own in the object store. No compaction reads them: Litestream lists
+// the directory of this writer, which begins with the next transaction.
 func writeAnchor(ctx context.Context, dbPath string, from *replicaClient, held *listing) error {
 	var wal [32]byte
 	f, err := os.Open(dbPath + "-wal")
@@ -844,6 +881,12 @@ func (s *Store) replicateAtOpen(ctx context.Context) error {
 			case <-time.After(wait):
 			}
 			wait = min(2*wait, maxRetryInterval)
+		}
+		if s.continues != 0 {
+			// Litestream works out from the files of a replica
+			// where it goes on. This directory has none yet, and
+			// a failed attempt makes Litestream forget.
+			s.lsdb.Replica.SetPos(ltx.Pos{TXID: s.continues})
 		}
 		if err = s.replicate(ctx); err == nil || errors.Is(err, metastore.ErrFenced) {
 			return err

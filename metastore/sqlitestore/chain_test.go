@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -26,6 +27,16 @@ type snapshotHold struct {
 	pass string
 	// refused is a prefix of keys that are not written.
 	refused string
+	// failing makes the snapshots fail instead of waiting.
+	failing bool
+}
+
+// fail makes the snapshots of a database fail from now on: a writer then
+// does not come to cut its chain, and goes on with everything else.
+func (s *snapshotHold) fail() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failing = true
 }
 
 // refuse makes the writes under a prefix fail.
@@ -67,7 +78,7 @@ func (s *snapshotHold) releaseOnly(root string) {
 
 func (s *snapshotHold) Put(ctx context.Context, key string, body io.Reader, opts objstore.PutOptions) (string, error) {
 	s.mu.Lock()
-	refused := s.refused != "" && strings.HasPrefix(key, s.refused)
+	refused := s.refused != "" && strings.HasPrefix(key, s.refused) || s.failing && strings.Contains(key, "/ltx/9/")
 	s.mu.Unlock()
 	if refused {
 		return "", fmt.Errorf("the test refuses %s", key)
@@ -242,9 +253,11 @@ func TestChainOfAReplacedWriter(t *testing.T) {
 	wantKeys(t, d, "the next writer", "a", "b", "c")
 }
 
-// TestChainCompaction checks that a compaction of the writer that took over
-// has the last transaction of the directory before: Litestream reads that
-// one from the file that tells it where the database is.
+// TestChainCompaction checks that a writer that took over compacts what it
+// wrote itself and nothing of the directory before, while it still continues
+// that directory, and that the two together are everything. Litestream sees
+// the directory of the writer alone: what it reads of another one is gone
+// when the chain is cut, in the middle of a compaction.
 func TestChainCompaction(t *testing.T) {
 	// The first writer does not get to compact: Litestream compacts on
 	// the clock, every 30 s by default, and once when it starts, which on
@@ -255,8 +268,6 @@ func TestChainCompaction(t *testing.T) {
 			o.Compaction = Compaction{Intervals: []time.Duration{24 * time.Hour}}
 		}, false)
 	})
-	// Then the compaction of the new writer begins after that transaction,
-	// and the file of the directory before is the one that holds it.
 	t.Run("the directory before was compacted", func(t *testing.T) {
 		testChainCompaction(t, withFastCompaction, true)
 	})
@@ -297,7 +308,9 @@ func testChainCompaction(t *testing.T, first func(*Options), compacted bool) {
 	if compacted {
 		waitFor(t, "the first writer to compact its last transaction", func() bool { return level1(a, covers) })
 	}
-	store.hold()
+	// The next writer gets no snapshot into its directory, so it goes on
+	// continuing this one.
+	store.fail()
 	// A writer that goes on after its last commit of this test removes the
 	// level 0 files that it has compacted, also while the next one reads
 	// its directory: that one then begins again, and on a busy machine
@@ -312,22 +325,14 @@ func testChainCompaction(t *testing.T, first func(*Options), compacted bool) {
 
 	b := openStore(t, store, withFastCompaction)
 	commitTen(t, b, "b")
-	if compacted {
-		waitFor(t, "a compaction of what the new writer wrote", func() bool {
-			return level1(b, func(lo, hi ltx.TXID) bool { return lo > last })
-		})
-	} else {
-		waitFor(t, "a compaction over the last transaction of the directory before", func() bool {
-			return level1(b, covers)
-		}, func() string {
-			var keys []string
-			for obj, err := range store.List(t.Context(), generationsRoot(testPrefix)) {
-				if err == nil {
-					keys = append(keys, obj.Key)
-				}
-			}
-			return fmt.Sprintf("the last transaction is %s, the writer has %s, there are: %q", last, b.root, keys)
-		})
+	waitFor(t, "a compaction of what the new writer wrote", func() bool {
+		return level1(b, func(lo, hi ltx.TXID) bool { return lo > last })
+	})
+	if level1(b, func(lo, hi ltx.TXID) bool { return lo <= last }) {
+		t.Errorf("a compaction of the new writer has transactions up to %s, which are of the directory before", last)
+	}
+	if h := headOf(t, store); len(h.Chain) == 0 {
+		t.Fatal("the chain was cut although no snapshot arrived")
 	}
 	stop(b)
 
@@ -439,4 +444,70 @@ func TestRemoveOtherGenerations(t *testing.T) {
 			t.Errorf("the directory of generation %d holds %d files after the writer 2 removed the others, want %d", generation, got, want)
 		}
 	}
+}
+
+// warnings collects what a logger gets at the level of a warning or above.
+type warnings struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (w *warnings) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.lines = append(w.lines, strings.TrimSpace(string(p)))
+	return len(p), nil
+}
+
+func (w *warnings) logger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelWarn}))
+}
+
+// TestTakeoverLogsNoWarning checks that a writer that takes over, cuts its
+// chain, removes the directories before it and goes on compacting logs no
+// warning and no error: nothing is wrong. Litestream warned of transactions
+// that were missing between what it knew of the directory before and the
+// directory of the writer, once that directory was gone.
+func TestTakeoverLogsNoWarning(t *testing.T) {
+	store := objstore.NewMemory()
+	var logs warnings
+	var before *Store
+	for round := range 3 {
+		s := openStore(t, store, withFastCompaction, func(o *Options) { o.Logger = logs.logger() })
+		if before != nil {
+			waitFor(t, "the chain to be cut", func() bool { return len(headOf(t, store).Chain) == 0 })
+			waitFor(t, "the directory before to be removed", func() bool { return files(t, store, before.root) == 0 })
+		}
+		// A compaction after that: Litestream knew then of a level 1
+		// of the directory before, and found none of the level 0
+		// files that came after it there.
+		commitTen(t, s, fmt.Sprintf("%d", round))
+		last := ltx.TXID(headLast(t, store, s))
+		waitFor(t, "a compaction of what was committed", func() bool {
+			for obj, err := range store.List(t.Context(), s.root+"/ltx/1/") {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, hi, err := ltx.ParseFilename(obj.Key[strings.LastIndex(obj.Key, "/")+1:]); err == nil && hi >= last {
+					return true
+				}
+			}
+			return false
+		})
+		// These are level 0 files when the next writer takes over,
+		// unless the clock of the compaction comes first: then the
+		// test sees less.
+		commitTen(t, s, fmt.Sprintf("%d again", round))
+		if err := s.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		before = s
+	}
+	logs.mu.Lock()
+	defer logs.mu.Unlock()
+	for _, line := range logs.lines {
+		t.Errorf("logged: %s", line)
+	}
+	c := openStore(t, store)
+	wantKeys(t, c, "the writer after three takeovers", "0", "0 again", "1", "1 again", "2", "2 again")
 }

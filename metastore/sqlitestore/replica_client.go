@@ -53,6 +53,10 @@ type replicaClient struct {
 	// last transaction of each; nothing is written to them or deleted
 	// from them.
 	links []chainLink
+	// after is the last transaction of the directories that root
+	// continues, for a client that does not list them: the files of
+	// root begin with the transaction after it.
+	after ltx.TXID
 	// seen is the last listing: it tells where a file is.
 	seen *listing
 	// spill is a local directory for the files that are too large to be
@@ -333,7 +337,7 @@ func (c *replicaClient) list(ctx context.Context) (*listing, error) {
 	if c.final != nil {
 		return c.final, nil
 	}
-	var l listing
+	l := listing{last: c.after}
 	var level0 []*ltx.FileInfo
 	seals := make(map[ltx.TXID]bool)
 	seen := make(map[string]bool)
