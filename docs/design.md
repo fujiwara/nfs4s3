@@ -140,7 +140,7 @@ There is no other object. The identity of the file system (its numeric ID and th
 - The head names a generation, a random ID of its writer, the replica directory of the writer, and a chain: the directories before it, each with the last transaction that is read from it. The replica is what the chain holds, each directory up to that transaction, and then the directory of the writer ([ADR 0032](ADR/0032-chain-of-generations.md)).
 - Only one writer ever writes into a replica directory ([ADR 0002](ADR/0002-sqlite-fencing-and-compaction.md)). What a replaced writer still uploads, compacts or deletes stays in its own directory.
 - Every commit is one file of the lowest level, which holds one transaction and is named after its number. It is created with `If-None-Match`.
-- Litestream compacts the files in the background (levels of 30 seconds, 5 minutes and 1 hour; the lowest level is kept for 1 minute) and writes a snapshot every 24 hours.
+- Litestream compacts the files in the background (levels of 30 seconds, 5 minutes and 1 hour; the lowest level is kept for 1 minute) and writes a snapshot every 24 hours. It sees the directory of the writer alone, and compacts and removes only there; the directories of a chain are read by a restore, a standby and a takeover ([ADR 0068](ADR/0068-litestream-sees-one-directory.md)).
 - A seal is an empty file with the name of the next transaction, left in a directory by the process that took over from it. Seals are never removed ([ADR 0022](ADR/0022-seal.md)).
 
 ### The bucket
@@ -218,7 +218,7 @@ Every start is a takeover, whether another server ran before or not ([ADR 0002](
 3. **Restore.** Read the database from the chain and the sealed directory, up to that transaction. A standby applies only what it has not got. The writer that was sealed may still compact its directory and remove files that were listed: when one is gone, list again, which must end at the same transaction, and begin again ([ADR 0040](ADR/0040-restore-lists-again.md)).
 4. **Continue.** The new replica directory continues the one before: transaction numbers go on, and the database is not copied. Only a directory that holds nothing but its first transaction is not continued; the database, as good as empty then, is copied.
 5. **Publish.** Upload the first transaction into the new directory, and replace the head, conditionally on the claim, so that it points to the new directory with the chain: the chain that was there, and the directory that was sealed. If this write is refused, another process has claimed, and this one ends as fenced.
-6. **Cut, in the background.** Once the server serves, it puts a snapshot into its own directory, writes the head without the chain, conditionally, and only then removes the directories of the generations before its own. The seals are left.
+6. **Cut, in the background.** Once the server serves and its own directory has a snapshot, which Litestream writes into a directory that has none, it writes the head without the chain, conditionally, and only then removes the directories of the generations before its own. The seals are left.
 
 ### Why it is safe
 
