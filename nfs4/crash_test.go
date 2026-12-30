@@ -222,10 +222,14 @@ func TestCrashDurability(t *testing.T) {
 	}
 
 	// writer creates files and appends to them until the server is gone.
-	writer := func(s *testServer, round, id int) {
+	writer := func(s *testServer, round, id int, ready func()) {
+		// Also when the session fails, which ends this goroutine.
+		ready = sync.OnceFunc(ready)
+		defer ready()
 		c := s.dial(t, alice)
 		c.newSession(fmt.Sprint("writer ", round, " ", id), verifier{1})
 		c.tolerant = true
+		ready()
 		r := rand.New(rand.NewPCG(uint64(round), uint64(id)))
 		// send repeats a request while the server asks to wait, and
 		// reports whether it succeeded.
@@ -303,10 +307,16 @@ func TestCrashDurability(t *testing.T) {
 	for round := range rounds {
 		s, kill := start()
 		verify(s, round)
-		var wg sync.WaitGroup
+		// The server is killed some time after the writers have their
+		// sessions: on a slow machine a session takes longer than that
+		// time, and a writer without one does not expect the server
+		// to go.
+		var wg, ready sync.WaitGroup
+		ready.Add(writers)
 		for id := range writers {
-			wg.Go(func() { writer(s, round, id) })
+			wg.Go(func() { writer(s, round, id, ready.Done) })
 		}
+		ready.Wait()
 		time.Sleep(500*time.Millisecond + time.Duration(killAfter.IntN(2000))*time.Millisecond)
 		kill()
 		wg.Wait()
