@@ -21,7 +21,7 @@ import (
 // its references as before. The bytes that got a reference more are
 // recorded, the opposite of freed bytes, so that the check of the store
 // can still account for every reference. For the garbage collection, see
-// tla/Gc.tla and flights.created.
+// models/gc.qnt and flights.created.
 func (fs *FS) Clone(ctx context.Context, cred Cred, src, srcOff, dst, dstOff, count uint64) error {
 	cred = fs.squash(cred)
 	if err := fs.pace(ctx, cred, notDrawn, notDrawn); err != nil {

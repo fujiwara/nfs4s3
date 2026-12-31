@@ -224,7 +224,7 @@ type Store struct {
 	// pending are the groups that wait for the object store, in the
 	// order in which they were taken up. Stats reports the first. Two
 	// loops add and remove them, and one variable that both set did not
-	// hold what tla/Pending.tla asks for.
+	// hold what models/pending.qnt asks for.
 	pendingMu sync.Mutex
 	pending   []*group
 
@@ -538,7 +538,7 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 	s.wg.Go(func() {
 		// The directories of the chain hold what this one does not,
 		// until it has a snapshot and the head no longer names them.
-		// See tla/Takeover.tla: removed before, what they hold is
+		// See models/takeover.qnt: removed before, what they hold is
 		// lost.
 		if err := s.cutChain(bg, h); err != nil {
 			if bg.Err() == nil && !errors.Is(err, metastore.ErrFenced) {
@@ -1246,7 +1246,7 @@ func (s *Store) request(ctx context.Context, req *commitRequest) error {
 // begins when the one under way has returned, and Litestream ships what was
 // applied until then as one LTX file. A request is never answered with the
 // sync that was under way when it was applied: that sync may have read the
-// database before. See tla/Lazy.tla.
+// database before. See models/lazy.qnt.
 //
 // A group is not answered here: it goes to settleLoop. With a pipeline its
 // sync returns when the upload has only begun, so the uploads of several
@@ -1273,7 +1273,7 @@ func (s *Store) commitLoop() {
 		// failed is why an upload was given up. Its batches are
 		// applied and not in S3, and neither is anything after
 		// them: no later request is answered as done. See
-		// tla/Lazy.tla.
+		// models/lazy.qnt.
 		failed error
 		open   = true
 	)

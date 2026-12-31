@@ -36,7 +36,7 @@ import (
 // has one is whole.
 //
 // The steps, their order and what the garbage collection makes of them are
-// modelled in tla/Snapshot.tla.
+// modelled in models/snapshot.qnt.
 
 var (
 	// ErrNoSnapshots is returned when the metadata store cannot show
@@ -533,7 +533,7 @@ func (fs *FS) CreateSnapshot(ctx context.Context, name string) (snap Snapshot, e
 	// 3. The holds. They are in S3 before the manifest is written, and
 	// with them everything the view saw: a restart cannot bring back a
 	// file that refers to something the view did not see, which the
-	// holds would not keep (tla/Snapshot.tla, HoldFirst).
+	// holds would not keep (models/snapshot.qnt, HoldFirst).
 	for chunk := range slices.Chunk(m.Segments, holdBatch) {
 		var b metastore.Batch
 		for _, s := range chunk {
@@ -851,7 +851,7 @@ func (fs *FS) cleanSnapshots(ctx context.Context) error {
 // whether one is being made, and the segments that are held.
 //
 // A run asks after it has read the extents, when it decides (ReadLate in
-// tla/Snapshot.tla). A segment that the run found without references then
+// models/snapshot.qnt). A segment that the run found without references then
 // never gets one again, so a snapshot that begins later cannot need it; one
 // that began earlier is pending or has its holds.
 func (fs *FS) snapshotHolds(ctx context.Context) (pending bool, held map[segment.ID]struct{}, err error) {

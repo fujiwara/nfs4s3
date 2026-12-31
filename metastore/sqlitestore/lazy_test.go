@@ -220,7 +220,7 @@ func TestSyncWaitsForACommitOnItsWay(t *testing.T) {
 	}
 }
 
-// TestSyncBehindAnUploadThatWasGivenUp is tla/Lazy.fails.cfg: the store is
+// TestSyncBehindAnUploadThatWasGivenUp is lazy_fails of models/lazy.qnt: the store is
 // closed while a commit cannot be uploaded, and a Sync waits behind it.
 func TestSyncBehindAnUploadThatWasGivenUp(t *testing.T) {
 	for _, lazy := range []time.Duration{0, time.Hour} {
@@ -291,7 +291,7 @@ func TestLazyCommitDuringAnUpload(t *testing.T) {
 	}
 }
 
-// TestCommitDuringAnUpload is tla/Lazy.joins.fails.cfg: a commit that is
+// TestCommitDuringAnUpload is lazy_joins_fails of models/lazy.qnt: a commit that is
 // applied while an upload is under way is not in that upload, and must not
 // be answered with it.
 func TestCommitDuringAnUpload(t *testing.T) {

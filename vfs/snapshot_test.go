@@ -257,7 +257,7 @@ func TestGCKeepsHeldSegments(t *testing.T) {
 // While a snapshot is being made, its view refers to segments that it does
 // not hold yet. A file that is removed then leaves a segment without any
 // reference and without a hold, which a run must not delete
-// (tla/Snapshot.pending.fails.cfg).
+// (snapshot_pending_fails of models/snapshot.qnt).
 func TestGCDeletesNothingWhileASnapshotIsMade(t *testing.T) {
 	env := newEnv(t)
 	a := env.file("a", pattern(30_000, 1))
@@ -290,7 +290,7 @@ func TestGCDeletesNothingWhileASnapshotIsMade(t *testing.T) {
 // A run asks what the snapshots need after it has read the extents. A
 // snapshot that is made after the run began, of a file that is removed
 // right after, holds a segment that the run finds without references
-// (tla/Snapshot.early.fails.cfg).
+// (snapshot_early_fails of models/snapshot.qnt).
 func TestGCAsksForSnapshotsLate(t *testing.T) {
 	env := newEnv(t)
 	a := env.file("a", pattern(30_000, 1))
@@ -311,7 +311,7 @@ func TestGCAsksForSnapshotsLate(t *testing.T) {
 }
 
 // The holds are committed before the manifest is written, and the manifest
-// is the last object (tla/Snapshot.manifest.fails.cfg).
+// is the last object (snapshot_manifest_fails of models/snapshot.qnt).
 func TestSnapshotOrder(t *testing.T) {
 	env := newEnv(t)
 	env.file("a", pattern(30_000, 1))
@@ -853,7 +853,7 @@ func TestPruneBucket(t *testing.T) {
 	between := idAt(t2.Add(day), 5)
 	// Of no snapshot yet: uploaded a minute before the third snapshot
 	// read the metadata, and referred to after. The fourth names it
-	// (tla/Snapshot.margin.fails.cfg).
+	// (snapshot_margin_fails of models/snapshot.qnt).
 	inFlight := idAt(t3.Add(-time.Minute), 6)
 	// The same, of a snapshot whose manifest has not arrived: nothing
 	// that is there names it.

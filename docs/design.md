@@ -206,7 +206,7 @@ Keys are binary: one byte for the kind, then big-endian integers, so that the by
 
 ## Becoming the writer: takeover and fencing
 
-The correctness of everything else rests on one statement: **what was acknowledged as persisted is in the replica that the next writer reads, and a writer that was replaced acknowledges nothing more.** It is modelled in `tla/Takeover.tla`.
+The correctness of everything else rests on one statement: **what was acknowledged as persisted is in the replica that the next writer reads, and a writer that was replaced acknowledges nothing more.** It is modelled in `models/takeover.qnt`.
 
 ### A start
 
@@ -256,7 +256,7 @@ Versions of the server that seal and continue directories must not be mixed with
 - **Lazy commits** are answered when they are applied. They exist for `--async`, and for the exports that say the same for themselves. Changes are applied and uploaded in one order, so any later upload carries the lazy commits before it, and what a crash loses is always a tail. A timer uploads what gathered (`--async-interval`, 1 s). A sync returns when everything applied before it is in S3 ([ADR 0024](ADR/0024-async.md)).
 - After an upload was given up, because the store is being closed, every further request is refused ([ADR 0027](ADR/0027-gc-waits-for-what-it-read.md)).
 
-The commit loop is modelled in `tla/Lazy.tla`, and what it reports to the health check in `tla/Pending.tla`.
+The commit loop is modelled in `models/lazy.qnt`, and what it reports to the health check in `models/pending.qnt`.
 
 ## Data path
 
@@ -426,7 +426,7 @@ A session does not outlive the server, and with it the reply cache is lost. For 
 - The verifier of an exclusive create is stored in the inode, so a repeated create finds its file after any restart ([ADR 0013](ADR/0013-long-running-test.md)).
 - A server that is stopped answers the requests in progress first ([ADR 0016](ADR/0016-stopping-the-server.md)).
 
-This is modelled in `tla/Replay.tla`.
+This is modelled in `models/replay.qnt`.
 
 ## Client state
 
@@ -461,7 +461,7 @@ Opens, locks and sessions are in memory. Only the names of the clients that may 
 
 ### The records of clients
 
-A record stands for "this client may hold something that nobody else was given since" ([ADR 0028](ADR/0028-client-records.md)). Two rules follow, and both are modelled in `tla/Clients.tla`:
+A record stands for "this client may hold something that nobody else was given since" ([ADR 0028](ADR/0028-client-records.md)). Two rules follow, and both are modelled in `models/clients.qnt`:
 
 - **A client is recorded when it can hold something**: when it has reclaimed an open or a lock, or has sent `RECLAIM_COMPLETE`. Not when it makes its session.
 - **No request that touches the state of clients is answered while a record is to be deleted.** A record is deleted when the lease of its client runs out, when the client is destroyed, and at the end of a grace period for a client that did not come back. Until that deletion is in S3, nobody hears that it was given what the client held.
@@ -522,7 +522,7 @@ For the clients of a connection that was given [a root](#what-a-connection-gets)
 
 ## Garbage collection
 
-Segments are immutable, so overwrites, truncations and removals leave bytes in them that nothing refers to. The server reclaims them in the background, every `--gc-interval` (10 min). The design is in [ADR 0011](ADR/0011-garbage-collection.md), and modelled in `tla/Gc.tla`.
+Segments are immutable, so overwrites, truncations and removals leave bytes in them that nothing refers to. The server reclaims them in the background, every `--gc-interval` (10 min). The design is in [ADR 0011](ADR/0011-garbage-collection.md), and modelled in `models/gc.qnt`.
 
 ### How it decides
 
@@ -549,7 +549,7 @@ Segments are immutable, so overwrites, truncations and removals leave bytes in t
 
 ## Snapshots
 
-A snapshot is the file system of one moment, kept for as long as the snapshot is. It copies no data ([ADR 0059](ADR/0059-snapshots.md)); the orders below are modelled in `tla/Snapshot.tla`.
+A snapshot is the file system of one moment, kept for as long as the snapshot is. It copies no data ([ADR 0059](ADR/0059-snapshots.md)); the orders below are modelled in `models/snapshot.qnt`.
 
 - **Its ID** is a UUID of version 7 ([ADR 0065](ADR/0065-snapshot-ids-are-uuids.md)): the time it was begun, then random bits. It is shown as a UUID is written, and is 32 hex digits, without the hyphens, in the keys of its objects and wherever it is stored.
 - **What it is.** Two objects: the metadata of that moment, and a manifest with the name and the time of the snapshot, the size and the checksum of the metadata, and the segments that the metadata refers to. In the metadata of the file system, a record and a hold on each of those segments. The manifest is written last, so a snapshot that has one is whole.
@@ -726,7 +726,7 @@ The inline threshold decides the size of the metadata database, and with it the 
 
 ## How correctness is checked
 
-Decisions that depend on an order between concurrent actors, or across a crash, are modelled in TLA+ before they are written or changed ([ADR 0017](ADR/0017-tla-models.md)). Each model states what must hold as properties, and keeps the ways that are wrong as configurations that must fail. A sequence that a model finds becomes a test of that sequence. The models are described in [tla/README.md](../tla/README.md).
+Decisions that depend on an order between concurrent actors, or across a crash, are modelled before they are written or changed ([ADR 0017](ADR/0017-tla-models.md)), in Quint ([ADR 0069](ADR/0069-models-in-quint.md)). Each model states what must hold as properties, and keeps the ways that are wrong as configurations and mutants that must fail. A sequence that a model finds becomes a test of that sequence. The models are described in [models/README.md](../models/README.md).
 
 | Model | Of |
 | --- | --- |

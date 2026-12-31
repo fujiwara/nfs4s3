@@ -247,7 +247,7 @@ func TestCopyRandom(t *testing.T) {
 	}
 }
 
-// TestCopyAgainstGC is the sequence of tla/Gc.copy.fails.cfg: the garbage
+// TestCopyAgainstGC is the sequence of gc_copy_fails of models/gc.qnt: the garbage
 // collection runs after the object store has copied a segment and before
 // the commit that points to the copy. The copy is a flight, so the run
 // must leave the new object alone, though nothing knows it yet.

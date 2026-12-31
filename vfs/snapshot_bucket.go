@@ -205,7 +205,7 @@ var ErrNoCompleteSnapshot = errors.New("vfs: the bucket has no complete snapshot
 // given up before that snapshot, and then nothing later names it, or it was
 // uploaded and not yet referred to, and then a later snapshot names it. So
 // only those are deleted that are older than that snapshot by the margin
-// (tla/Snapshot.tla, Margin).
+// (models/snapshot.qnt, Margin).
 func PruneBucket(ctx context.Context, objs objstore.Store, fsid string, opts PruneOptions) (PruneStats, error) {
 	var stats PruneStats
 	if opts.Keep < 1 || opts.Margin < 0 {

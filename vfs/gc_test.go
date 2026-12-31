@@ -778,7 +778,7 @@ func readFile(ctx context.Context, fs *FS, ino uint64) ([]byte, error) {
 // TestGCWaitsForWhatItRead checks that the GC does not delete a segment on
 // the strength of a removal that is applied but not in S3 yet: the one who
 // removes waits for the upload, the GC reads without waiting with it, and a
-// crash would bring the file back. See tla/Gc.tla, Gc.applied.fails.cfg.
+// crash would bring the file back. See models/gc.qnt, gc_applied_fails.
 func TestGCWaitsForWhatItRead(t *testing.T) {
 	objs := objstore.NewInject(objstore.NewMemory())
 	// The real metadata store, whose commits are applied before they are
@@ -964,7 +964,7 @@ func TestGCMergeNeedsEnough(t *testing.T) {
 }
 
 // TestGCMergeRace checks the merge against files that change while their
-// data is copied: tla/Gc.tla, Gc.move.fails.cfg.
+// data is copied: models/gc.qnt, gc_move_fails.
 func TestGCMergeRace(t *testing.T) {
 	env := newEnv(t)
 	ctx := t.Context()
