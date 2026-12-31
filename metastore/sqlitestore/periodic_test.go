@@ -167,3 +167,131 @@ func testPeriodicSnapshot(t *testing.T, store objstore.Store) {
 	run("b")
 	check("after the snapshots of a writer that took over")
 }
+
+// TestSnapshotOnTheClock checks the snapshots that the store writes by
+// itself: the first after a wait of its own choice within the interval, the
+// following an interval apart, each with what was committed until then, and
+// the one before removed when its retention is over. The test is the clock.
+func TestSnapshotOnTheClock(t *testing.T) {
+	store := objstore.NewMemory()
+	const interval = time.Hour
+	tick := make(chan time.Time)
+	waits := make(chan time.Duration, 4)
+	s := openStore(t, store, func(o *Options) {
+		o.Compaction = Compaction{SnapshotInterval: interval, SnapshotRetention: time.Nanosecond}
+		o.snapshotTick = func(wait time.Duration) <-chan time.Time {
+			waits <- wait
+			return tick
+		}
+	})
+	wait := func() time.Duration {
+		t.Helper()
+		select {
+		case d := <-waits:
+			return d
+		case <-time.After(time.Minute):
+			t.Fatal("the store does not wait for the time of its next snapshot")
+			return 0
+		}
+	}
+	if first := wait(); first < interval/24 || first >= interval {
+		t.Errorf("the first snapshot is %s after the start, want it within the interval of %s and not in its first twenty-fourth", first, interval)
+	}
+	ends := func() []ltx.TXID {
+		var all []ltx.TXID
+		for _, f := range levelFiles(t, store, s, litestream.SnapshotLevel) {
+			all = append(all, f[1])
+		}
+		return all
+	}
+	for round := range 3 {
+		commitTen(t, s, fmt.Sprintf("%d", round))
+		last := ltx.TXID(headLast(t, store, s))
+		tick <- time.Now()
+		if next := wait(); next != interval {
+			t.Errorf("after a snapshot the store waits %s, want the interval of %s", next, interval)
+		}
+		// The store waits again: the snapshot and the removal are done.
+		if got := ends(); len(got) != 1 || got[0] < last {
+			t.Errorf("round %d: the snapshots end at %v, want one that has the transaction %s", round, got, last)
+		}
+	}
+}
+
+// TestNoSnapshotOfLitestreamOnTheClock checks that Litestream writes no
+// snapshot by itself when the wall clock passes a multiple of the interval,
+// which is the same instant for every writer. It writes one into a directory
+// that has none, and that is all. The clock of the store never ticks here,
+// so a snapshot that appears is one of Litestream.
+func TestNoSnapshotOfLitestreamOnTheClock(t *testing.T) {
+	store := objstore.NewMemory()
+	s := openStore(t, store, func(o *Options) {
+		o.Compaction = Compaction{SnapshotInterval: 100 * time.Millisecond}
+		o.snapshotTick = func(time.Duration) <-chan time.Time { return nil }
+	})
+	snapshots := func() int { return len(levelFiles(t, store, s, litestream.SnapshotLevel)) }
+	commitTen(t, s, "a")
+	waitFor(t, "the snapshot of a directory that has none", func() bool { return snapshots() == 1 })
+	commitTen(t, s, "b")
+	// Several multiples of the interval pass, with transactions that
+	// the snapshot does not have.
+	time.Sleep(2 * time.Second)
+	if got := snapshots(); got != 1 {
+		t.Errorf("there are %d snapshots, want the first alone: Litestream wrote more on the wall clock", got)
+	}
+}
+
+// TestSnapshotRightAfterTheStart is a writer that waits not at all, which
+// none draws, to see that the time is free to choose: its periodic snapshot
+// is due while Litestream writes the first snapshot
+// of the directory and the chain is cut. Each of three writers in turn cuts
+// its chain all the same, removes the directory before, warns of nothing,
+// and the next has what all of them committed.
+func TestSnapshotRightAfterTheStart(t *testing.T) {
+	store := objstore.NewMemory()
+	var logs warnings
+	var before *Store
+	for round := range 3 {
+		due := make(chan time.Time, 1)
+		due <- time.Now()
+		s := openStore(t, store, withFastCompaction, func(o *Options) {
+			o.Logger = logs.logger()
+			// Due at once, and then never again.
+			o.snapshotTick = func(time.Duration) <-chan time.Time { return due }
+		})
+		if before != nil {
+			waitFor(t, "the chain to be cut", func() bool { return len(headOf(t, store).Chain) == 0 })
+			waitFor(t, "the directory before to be removed", func() bool { return files(t, store, before.root) == 0 })
+		}
+		commitTen(t, s, fmt.Sprintf("%d", round))
+		if err := s.Close(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		before = s
+	}
+	logs.mu.Lock()
+	defer logs.mu.Unlock()
+	for _, line := range logs.lines {
+		t.Errorf("logged: %s", line)
+	}
+	c := openStore(t, store)
+	wantKeys(t, c, "the writer after three takeovers", "0", "1", "2")
+}
+
+// TestFirstSnapshotWait checks the wait that a writer draws: never in the
+// first twenty-fourth of the interval, never the interval or more, and not
+// the same for all.
+func TestFirstSnapshotWait(t *testing.T) {
+	const interval = 24 * time.Hour
+	seen := map[time.Duration]bool{}
+	for range 10000 {
+		w := firstSnapshotWait(interval)
+		if w < time.Hour || w >= interval {
+			t.Fatalf("a writer waits %s for its first snapshot, want an hour or more and less than a day", w)
+		}
+		seen[w.Truncate(time.Hour)] = true
+	}
+	if len(seen) != 23 {
+		t.Errorf("10000 writers chose %d of the 23 hours that they may", len(seen))
+	}
+}
