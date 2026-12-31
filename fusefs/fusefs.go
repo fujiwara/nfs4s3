@@ -248,6 +248,12 @@ func New(fs *vfs.FS, dir string, opts Options) (*Mount, error) {
 		FsName:     cmp.Or(opts.Source, "nfs4s3"),
 		Name:       "nfs4s3",
 		MaxWrite:   1 << 20,
+		// A read is answered from memory, and there is no file to splice
+		// from. The library tries all the same: it gets a pipe, makes it
+		// as large as the reply and writes the header into it before it
+		// finds that out, and says so in the log when a reply of 1 MiB
+		// with its header is more than a pipe can be.
+		DisableSplice: true,
 		// The kernel checks the mode bits, the owner and the sticky bit
 		// before it asks.
 		Options:           options,

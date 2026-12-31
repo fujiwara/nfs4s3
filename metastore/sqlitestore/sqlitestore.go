@@ -101,10 +101,15 @@ type Options struct {
 	// replica. The zero value uses the defaults.
 	Compaction Compaction
 
-	// noCompactionMonitors keeps Litestream from compacting, writing
-	// snapshots and removing what they replace by itself. For tests that
-	// do these steps in an order of their own.
+	// noCompactionMonitors keeps Litestream from compacting and the store
+	// from writing snapshots and removing what they replace on the
+	// clock. For tests that do these steps in an order of their own.
 	noCompactionMonitors bool
+
+	// snapshotTick replaces the timer of the periodic snapshot: it gets
+	// how long the store would wait, and the store goes on when the
+	// channel has a value. For tests.
+	snapshotTick func(wait time.Duration) <-chan time.Time
 
 	// OnCommit, if set, is called after every group of batches has
 	// reached the object store, with the number of batches and the time
@@ -136,7 +141,9 @@ type Compaction struct {
 	// looked for.
 	L0RetentionCheckInterval time.Duration
 
-	// SnapshotInterval is how often a full snapshot is written.
+	// SnapshotInterval is how often a full snapshot is written. A writer
+	// writes its first at a time of its own choice within the interval,
+	// and not in the first twenty-fourth of it.
 	SnapshotInterval time.Duration
 
 	// SnapshotRetention is how long snapshots and the files they
@@ -181,10 +188,12 @@ func (c Compaction) withDefaults() Compaction {
 type Store struct {
 	// continues is the last transaction of the directory that the
 	// directory of this writer continues, or zero.
-	continues   ltx.TXID
-	logger      *slog.Logger
-	objectStore objstore.Store
-	headKey     string
+	continues ltx.TXID
+	logger    *slog.Logger
+	// snapshotTick is Options.snapshotTick.
+	snapshotTick func(wait time.Duration) <-chan time.Time
+	objectStore  objstore.Store
+	headKey      string
 	// ownerKey is where the note of this writer is, if it left one.
 	ownerKey string
 	writer   string
@@ -303,18 +312,19 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 	compaction := opts.Compaction.withDefaults()
 
 	s := &Store{
-		logger:      opts.Logger,
-		objectStore: opts.ObjectStore,
-		onFenced:    opts.OnFenced,
-		headKey:     headKey(opts.Prefix),
-		requests:    make(chan *commitRequest, maxGroupSize),
-		settling:    make(chan *group, maxPipeline),
-		done:        make(chan struct{}),
-		closing:     make(chan struct{}),
-		window:      opts.GroupCommitWindow,
-		retry:       opts.RetryInterval,
-		lazy:        opts.LazyInterval,
-		onCommit:    opts.OnCommit,
+		logger:       opts.Logger,
+		snapshotTick: opts.snapshotTick,
+		objectStore:  opts.ObjectStore,
+		onFenced:     opts.OnFenced,
+		headKey:      headKey(opts.Prefix),
+		requests:     make(chan *commitRequest, maxGroupSize),
+		settling:     make(chan *group, maxPipeline),
+		done:         make(chan struct{}),
+		closing:      make(chan struct{}),
+		window:       opts.GroupCommitWindow,
+		retry:        opts.RetryInterval,
+		lazy:         opts.LazyInterval,
+		onCommit:     opts.OnCommit,
 	}
 	if s.retry <= 0 {
 		s.retry = defaultRetryInterval
@@ -508,13 +518,13 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 		levels = append(levels, &litestream.CompactionLevel{Level: i + 1, Interval: interval})
 	}
 	s.lsstore = litestream.NewStore([]*litestream.DB{s.lsdb}, levels)
-	s.lsstore.Logger = opts.Logger
+	s.lsstore.Logger = quiet(opts.Logger)
 	s.lsstore.CompactionMonitorEnabled = !opts.noCompactionMonitors
 	s.lsstore.L0Retention = compaction.L0Retention
 	s.lsstore.L0RetentionCheckInterval = compaction.L0RetentionCheckInterval
-	s.lsstore.SnapshotInterval = compaction.SnapshotInterval
+	s.lsstore.SnapshotInterval = noSnapshotOnTheClock
 	s.lsstore.SnapshotRetention = compaction.SnapshotRetention
-	s.lsdb.SetLogger(opts.Logger)
+	s.lsdb.SetLogger(quiet(opts.Logger))
 	s.lsdb.L0Retention = compaction.L0Retention
 	if err := s.lsstore.Open(ctx); err != nil {
 		return nil, fmt.Errorf("sqlitestore: open litestream: %w", err)
@@ -548,13 +558,20 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 		}
 		// The directories of earlier generations are garbage now. A
 		// failure only leaves them for the next writer to remove.
-		if err := removeOtherGenerations(bg, s.objectStore, opts.Prefix, h.Generation); err != nil && bg.Err() == nil {
+		files, size, err := removeOtherGenerations(bg, s.objectStore, opts.Prefix, h.Generation)
+		if err != nil && bg.Err() == nil {
 			s.logger.Warn("failed to remove old replica generations", "error", err)
+		}
+		if files > 0 {
+			s.logger.Info("removed the replicas of earlier generations", "files", files, "bytes", size)
 		}
 		if err := removeOtherOwners(bg, s.objectStore, opts.Prefix, h.Generation); err != nil && bg.Err() == nil {
 			s.logger.Warn("failed to remove the notes of earlier writers", "error", err)
 		}
 	})
+	if !opts.noCompactionMonitors {
+		s.wg.Go(func() { s.snapshotLoop(bg, compaction.SnapshotInterval) })
+	}
 	if opts.FenceCheckInterval > 0 {
 		s.wg.Go(func() { s.watchHead(bg, opts.FenceCheckInterval) })
 	}
@@ -787,7 +804,7 @@ func writeAnchor(ctx context.Context, dbPath string, from *replicaClient, held *
 func restore(ctx context.Context, logger *slog.Logger, client *replicaClient, dbPath string) error {
 	root := client.root
 	src := litestream.NewDB(dbPath)
-	src.Logger = logger
+	src.Logger = quiet(logger)
 	client.spill = filepath.Dir(dbPath)
 	src.Replica = litestream.NewReplicaWithClient(src, client)
 	if err := src.EnsureExists(ctx); err != nil {

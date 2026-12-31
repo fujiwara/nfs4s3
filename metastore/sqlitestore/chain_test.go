@@ -436,8 +436,12 @@ func TestRemoveOtherGenerations(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := removeOtherGenerations(t.Context(), mem, testPrefix, 2); err != nil {
+	removed, size, err := removeOtherGenerations(t.Context(), mem, testPrefix, 2)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if removed != 1 || size != 1 {
+		t.Errorf("the writer 2 says it removed %d files of %d bytes, want 1 of 1", removed, size)
 	}
 	for generation, want := range map[uint64]int{1: 0, 2: 1, 3: 1} {
 		if got := files(t, mem, generationRoot(testPrefix, generation)); got != want {
