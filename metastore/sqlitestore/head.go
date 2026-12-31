@@ -199,11 +199,11 @@ func publishHead(ctx context.Context, store objstore.Store, key string, h head, 
 // A directory of a later generation is that of a process that claimed the
 // store after this one, which may be the writer by now: it is not this
 // one's to remove. See models/takeover.qnt.
-func removeOtherGenerations(ctx context.Context, store objstore.Store, prefix string, keep uint64) error {
+func removeOtherGenerations(ctx context.Context, store objstore.Store, prefix string, keep uint64) (files int, size int64, err error) {
 	root := generationsRoot(prefix)
 	for obj, err := range store.List(ctx, root) {
 		if err != nil {
-			return err
+			return files, size, err
 		}
 		name, _, _ := strings.Cut(strings.TrimPrefix(obj.Key, root), "/")
 		generation, perr := strconv.ParseUint(name, 16, 64)
@@ -211,8 +211,10 @@ func removeOtherGenerations(ctx context.Context, store objstore.Store, prefix st
 			continue
 		}
 		if err := store.Delete(ctx, obj.Key); err != nil {
-			return err
+			return files, size, err
 		}
+		files++
+		size += obj.Size
 	}
-	return nil
+	return files, size, nil
 }

@@ -229,7 +229,7 @@ func (f *Follower) continues(h head) bool {
 // for no listing, of which the following takes a dozen to begin.
 func (f *Follower) follow(ctx context.Context, client *replicaClient, interval time.Duration, onRestored func() error) error {
 	src := litestream.NewDB(f.dbPath)
-	src.Logger = f.logger
+	src.Logger = quiet(f.logger)
 	client.spill = f.opts.Dir
 	// Zero when there is no copy yet.
 	applied, err := litestream.ReadTXIDFile(f.dbPath)

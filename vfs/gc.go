@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -912,7 +913,12 @@ func (fs *FS) gcLoop(ctx context.Context) {
 		case err != nil:
 			fs.opts.Logger.Warn("garbage collection failed", "error", err)
 		default:
-			fs.opts.Logger.Info("garbage collection", "segments", stats.Segments, "bytes", stats.SegmentBytes,
+			// A pass that changed nothing is for someone who debugs.
+			level := slog.LevelDebug
+			if stats.DeletedSegments+stats.DeletedStrays+stats.RepackedSegments+stats.MergedSegments > 0 {
+				level = slog.LevelInfo
+			}
+			fs.opts.Logger.Log(ctx, level, "garbage collection", "segments", stats.Segments, "bytes", stats.SegmentBytes,
 				"live_bytes", stats.LiveBytes, "deleted_segments", stats.DeletedSegments, "deleted_bytes", stats.DeletedBytes,
 				"deleted_strays", stats.DeletedStrays, "repacked_segments", stats.RepackedSegments, "repacked_bytes", stats.RepackedBytes,
 				"small_segments", stats.SmallSegments, "merged_segments", stats.MergedSegments, "merged_bytes", stats.MergedBytes)

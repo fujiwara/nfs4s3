@@ -508,13 +508,13 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 		levels = append(levels, &litestream.CompactionLevel{Level: i + 1, Interval: interval})
 	}
 	s.lsstore = litestream.NewStore([]*litestream.DB{s.lsdb}, levels)
-	s.lsstore.Logger = opts.Logger
+	s.lsstore.Logger = quiet(opts.Logger)
 	s.lsstore.CompactionMonitorEnabled = !opts.noCompactionMonitors
 	s.lsstore.L0Retention = compaction.L0Retention
 	s.lsstore.L0RetentionCheckInterval = compaction.L0RetentionCheckInterval
 	s.lsstore.SnapshotInterval = compaction.SnapshotInterval
 	s.lsstore.SnapshotRetention = compaction.SnapshotRetention
-	s.lsdb.SetLogger(opts.Logger)
+	s.lsdb.SetLogger(quiet(opts.Logger))
 	s.lsdb.L0Retention = compaction.L0Retention
 	if err := s.lsstore.Open(ctx); err != nil {
 		return nil, fmt.Errorf("sqlitestore: open litestream: %w", err)
@@ -548,8 +548,12 @@ func open(ctx context.Context, opts Options, follower *Follower) (_ *Store, err 
 		}
 		// The directories of earlier generations are garbage now. A
 		// failure only leaves them for the next writer to remove.
-		if err := removeOtherGenerations(bg, s.objectStore, opts.Prefix, h.Generation); err != nil && bg.Err() == nil {
+		files, size, err := removeOtherGenerations(bg, s.objectStore, opts.Prefix, h.Generation)
+		if err != nil && bg.Err() == nil {
 			s.logger.Warn("failed to remove old replica generations", "error", err)
+		}
+		if files > 0 {
+			s.logger.Info("removed the replicas of earlier generations", "files", files, "bytes", size)
 		}
 		if err := removeOtherOwners(bg, s.objectStore, opts.Prefix, h.Generation); err != nil && bg.Err() == nil {
 			s.logger.Warn("failed to remove the notes of earlier writers", "error", err)
@@ -787,7 +791,7 @@ func writeAnchor(ctx context.Context, dbPath string, from *replicaClient, held *
 func restore(ctx context.Context, logger *slog.Logger, client *replicaClient, dbPath string) error {
 	root := client.root
 	src := litestream.NewDB(dbPath)
-	src.Logger = logger
+	src.Logger = quiet(logger)
 	client.spill = filepath.Dir(dbPath)
 	src.Replica = litestream.NewReplicaWithClient(src, client)
 	if err := src.EnsureExists(ctx); err != nil {

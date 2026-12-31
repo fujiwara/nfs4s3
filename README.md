@@ -337,7 +337,7 @@ Durations are histograms in seconds, sizes are in bytes, and counters are cumula
 
 ### Logs
 
-Logs are written to the standard error output, one JSON object a line (`log/slog`), from `--log-level` (`debug`, `info`, `warn`, `error`; `info` by default) on. That includes the logs of Litestream and the error that ends the process. `--log-format text` writes `key=value` lines instead. The reports of `fsck` and `gc` go to the standard output.
+Logs are written to the standard error output, one JSON object a line (`log/slog`), from `--log-level` (`debug`, `info`, `warn`, `error`; `info` by default) on. That includes the logs of Litestream, of which what it does on the clock (compactions, files that expired) is at `debug`, and the error that ends the process. `--log-format text` writes `key=value` lines instead. The reports of `fsck` and `gc` go to the standard output.
 
 ### Durability
 
