@@ -287,8 +287,8 @@ func TestPipelineOverlaps(t *testing.T) {
 
 // TestPendingSinceWhileTheNextGroupUploads checks what the store reports
 // while one group is answered and the next is on its way: the health check
-// reads it to tell whether commits are stuck. See tla/Pending.tla, whose
-// configuration Pending.before.fails.cfg is the store that failed here.
+// reads it to tell whether commits are stuck. See models/pending.qnt, whose
+// configuration pending_before_fails is the store that failed here.
 func TestPendingSinceWhileTheNextGroupUploads(t *testing.T) {
 	for _, pipeline := range []int{1, 4} {
 		t.Run(fmt.Sprint("pipeline ", pipeline), func(t *testing.T) {

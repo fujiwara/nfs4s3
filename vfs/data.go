@@ -711,7 +711,7 @@ func (fs *FS) commit(ctx context.Context, ino uint64) error {
 // returns when they are in S3, and with them every change that was
 // acknowledged early. Without, it may return when the commit of the flush is
 // applied: that is for a caller whose own commit comes after it, since the
-// commits reach S3 in their order (tla/Save.tla).
+// commits reach S3 in their order (models/save.qnt).
 func (fs *FS) flushFile(ctx context.Context, ino uint64, wait bool) error {
 	persisted := func() error {
 		if !wait {

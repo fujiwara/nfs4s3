@@ -12,7 +12,7 @@ import (
 	"github.com/fujiwara/nfs4s3/vfs"
 )
 
-// The tests of tla/Clients.tla: the record of a client lets it reclaim
+// The tests of models/clients.qnt: the record of a client lets it reclaim
 // after a restart, so it must be gone before another client hears that it
 // was given what the first one held.
 
@@ -103,7 +103,7 @@ func answered(t *testing.T, reply <-chan *result, release func()) {
 	}
 }
 
-// TestGrantWaitsForTheRecordOfAnExpiredClient is Clients.fails.cfg: the
+// TestGrantWaitsForTheRecordOfAnExpiredClient is clients_fails: the
 // lease of a client runs out, and another client asks for what it held
 // while the deletion of its record has not arrived.
 func TestGrantWaitsForTheRecordOfAnExpiredClient(t *testing.T) {
@@ -138,7 +138,7 @@ func TestGrantWaitsForTheRecordOfAnExpiredClient(t *testing.T) {
 	}
 }
 
-// TestGrantWaitsForTheRecordsAfterGrace is Clients.grace.fails.cfg: a
+// TestGrantWaitsForTheRecordsAfterGrace is clients_grace_fails: a
 // client does not come back in the grace period.
 func TestGrantWaitsForTheRecordsAfterGrace(t *testing.T) {
 	stores, metaObjs := heldStores(t)
@@ -174,7 +174,7 @@ func TestGrantWaitsForTheRecordsAfterGrace(t *testing.T) {
 }
 
 // TestRecordOfAClient checks when a client has a record: when it can hold
-// something, and not from its session on. Clients.session.fails.cfg is a
+// something, and not from its session on. clients_session_fails is a
 // client that lost its state and is recorded anew before it has learned so.
 func TestRecordOfAClient(t *testing.T) {
 	stores := newTestStores(t)

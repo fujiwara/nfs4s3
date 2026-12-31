@@ -103,7 +103,7 @@ func TestFollowerPromote(t *testing.T) {
 	}
 }
 
-// TestFollowerOfAnotherGeneration is tla/Takeover.any.fails.cfg: the writer
+// TestFollowerOfAnotherGeneration is takeover_any_fails of models/takeover.qnt: the writer
 // is replaced by another process while the follower does not look, and
 // then the follower takes over. What it followed is of no use, once the new
 // writer has cut its chain: until then its directory continues the one that

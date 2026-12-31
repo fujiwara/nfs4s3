@@ -30,7 +30,7 @@ const (
 // The data does not pass through the server where it can be helped: a
 // segment that the range fills by half or more is copied as an object by
 // the object store, and the new file points into the copy. The rest is
-// read and written like a write. It is a copy of tla/Gc.tla.
+// read and written like a write. It is a copy of models/gc.qnt.
 //
 // A range that reaches beyond the end of src is cut there, as the server of
 // Linux does, though RFC 7862 would have it refused.

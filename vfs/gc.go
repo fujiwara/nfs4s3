@@ -150,7 +150,7 @@ func (f *flights) begin() func() {
 //
 // A clone, which is a flight too, calls it for a segment that exists: it is
 // about to give a file a reference to it that the file did not have, which
-// a run of the GC that is reading the extents may not see (tla/Gc.tla).
+// a run of the GC that is reading the extents may not see (models/gc.qnt).
 // It must be called before the commit of that reference.
 func (f *flights) created(id segment.ID) {
 	f.mu.Lock()
@@ -375,7 +375,7 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 	// segment that was created in between would be unknown to the
 	// answer and yet be among the records, as soon as the first of its
 	// flushes has committed, and be judged while another flush has yet
-	// to commit its reference (tla/Gc.tla).
+	// to commit its reference (models/gc.qnt).
 	for id := range fs.flights.unsettled() {
 		delete(segments, id)
 	}
@@ -440,7 +440,7 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 	// holds, and that file may lose its own right after: the scan of the
 	// extents can have passed the one before the clone and the other
 	// after. Such a segment was noted meanwhile, and is not judged by
-	// this run (tla/Gc.tla). Asked after the freed bytes were read, so
+	// this run (models/gc.qnt). Asked after the freed bytes were read, so
 	// that those are not judged either against extents that were not
 	// seen.
 	for id := range fs.flights.notedSince() {
@@ -450,7 +450,7 @@ func (fs *FS) gc(ctx context.Context, opts GCOptions) (GCStats, error) {
 	// What the snapshots need is asked now, after the extents were read
 	// and before anything is decided: asked earlier, a snapshot that was
 	// made in between would hold what this run takes for garbage
-	// (tla/Snapshot.tla).
+	// (models/snapshot.qnt).
 	pending, held, err := fs.snapshotHolds(ctx)
 	if err != nil {
 		return stats, err
@@ -778,7 +778,7 @@ const (
 
 // repackExtents copies extents into new segments and points the files
 // there. The extents are in the order of their files. It is a move of
-// tla/Gc.tla.
+// models/gc.qnt.
 func (fs *FS) repackExtents(ctx context.Context, extents []repackExtent) (moved, skipped uint64, err error) {
 	defer fs.flights.begin()()
 	records := make([]record, len(extents))

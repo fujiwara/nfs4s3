@@ -1,4 +1,4 @@
-.PHONY: clean test test-linux-client test-linux-export test-linux-mount-helper test-linux-snapshot test-freebsd-client test-macos-client test-pjdfstest test-fuse-pjdfstest test-fuse-samba test-fuse-soak test-fuse-container test-cthon test-nfstest test-xfstests test-fuse-xfstests test-pynfs test-soak test-stress test-tla bench install dist
+.PHONY: clean test test-linux-client test-linux-export test-linux-mount-helper test-linux-snapshot test-freebsd-client test-macos-client test-pjdfstest test-fuse-pjdfstest test-fuse-samba test-fuse-soak test-fuse-container test-cthon test-nfstest test-xfstests test-fuse-xfstests test-pynfs test-soak test-stress test-models bench install dist
 
 nfs4s3: go.* *.go
 	go build -o $@ ./cmd/nfs4s3
@@ -125,9 +125,9 @@ test-fuse-container:
 test-stress:
 	scripts/stress-tests.sh $(STRESS_PACKAGES)
 
-# Model-checks the TLA+ specifications in tla/. Needs Java.
-test-tla:
-	tla/check.sh
+# Checks the models in models/ with goint, which it builds first.
+test-models:
+	models/check.sh
 
 # Runs the pynfs protocol tests against the server. Needs docker.
 test-pynfs:

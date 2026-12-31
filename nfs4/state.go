@@ -183,7 +183,7 @@ type stateTable struct {
 	// forgetting holds the client owners whose state was discarded and
 	// whose record may still be there. Until it is gone, in S3, nobody
 	// may hear that it was given what they held: after a restart they
-	// could take it back. See tla/Clients.tla. The value tells one
+	// could take it back. See models/clients.qnt. The value tells one
 	// discarding from the next.
 	forgetting map[string]uint64
 	forgets    uint64

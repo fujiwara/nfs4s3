@@ -32,7 +32,7 @@ import (
 // does not outlive the server, only the answers to the requests that would
 // do harm a second time do. An operation that failed stores nothing: it
 // changed nothing, and its client was told nothing, so it runs again.
-// tla/Replay.tla is a model of this.
+// models/replay.qnt is a model of this.
 
 // requestTag tells a request from the others that used its slot: its
 // sequence ID and a digest of the encoded request, without the one field

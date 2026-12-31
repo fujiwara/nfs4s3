@@ -623,7 +623,7 @@ func (fs *FS) isEmptyDir(ctx context.Context, ino uint64) (bool, error) {
 // is about to put in the place of another, so that the commit of the flush
 // comes before the commit of the rename. That is how a program saves a
 // document; without it a crash could leave the name with a file that has
-// lost its data, and the old file gone (tla/Save.tla).
+// lost its data, and the old file gone (models/save.qnt).
 //
 // It is called without the locks of the rename, which a flush takes itself.
 // What is written to the file after it has looked is not waited for: that

@@ -521,10 +521,10 @@ $ make test-xfstests      # run xfstests on mounts in the Linux VM
 $ make test-fuse-xfstests # the same on FUSE mounts of servers inside the VM
 $ make test-soak          # the long-running test, SOAK_SECONDS (default 600) for each of its two parts
 $ make test-stress        # the unit tests under load, to find the ones that fail now and then
-$ make test-tla           # model-check the TLA+ specifications in tla/ (needs Java)
+$ make test-models        # check the models in models/
 ```
 
-CI runs `make test` on every push, and `make test-tla` where a pull request changes `tla/`, on `main` and with the long test. The tests with a client, the soak test and the unit tests under load run in the `long test` workflow: once a week on `main`, and when started by hand (`gh workflow run "long test"`, with `-f soak_seconds=N` for another duration).
+CI runs `make test` on every push, and `make test-models` where a pull request changes `models/`, on `main` and with the long test. The tests with a client, the soak test and the unit tests under load run in the `long test` workflow: once a week on `main`, and when started by hand (`gh workflow run "long test"`, with `-f soak_seconds=N` for another duration).
 
 `make test-linux-client` boots an Ubuntu 24.04 cloud image in QEMU, which it downloads into `.cache/` the first time. It needs `docker`, `qemu-system-x86_64` with KVM, `curl` and `python3`, and no root. `CLIENT` chooses another distribution, and with it another kernel: `ubuntu-26.04`, `alma-9`, `alma-10` (AlmaLinux, for the kernels of RHEL) or `al2023` (Amazon Linux 2023). `NFS_VERS=4.2` mounts with NFSv4.2 instead of 4.1, here and in the other tests that run in this virtual machine, and adds checks of holes in files. `make test-freebsd-client` does the same from FreeBSD 15, whose NFSv4.1 client was written independently of the one of Linux; it also needs `xz`.
 
@@ -546,7 +546,7 @@ The tests with a real client start their own S3 server in a container. With `S3_
 
 Failures are also injected below the AWS SDK, into the HTTP requests of the S3 client ([`github.com/fujiwara/s3fault`](https://github.com/fujiwara/s3fault)), to check what the SDK's retries absorb and what they must not do, and through a proxy in front of the S3 server, to check what the commands as a whole make of an S3 that fails; see [ADR 0009](docs/ADR/0009-s3-transport-faults.md).
 
-What depends on an order between concurrent actors or across a crash is also a model in TLA+, which TLC checks over every order of the steps: becoming the writer of the metadata, how commits reach S3, the garbage collection, the records of clients, and a request that a client sends again after a restart; see [tla/](tla/README.md).
+What depends on an order between concurrent actors or across a crash is also a model in Quint, which goint checks over every order of the steps: becoming the writer of the metadata, how commits reach S3, the garbage collection, the records of clients, and a request that a client sends again after a restart; see [models/](models/README.md).
 
 It also runs scripted scenarios with a crash, and with a failure of S3, at every request the scenario makes (`TestExplore` in `vfs`; see [ADR 0008](docs/ADR/0008-crash-point-exploration.md)). A failure names its point, which can be run alone:
 

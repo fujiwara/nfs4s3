@@ -147,7 +147,7 @@ func commitTen(t *testing.T, s *Store, prefix string) {
 // TestChain checks a writer that takes over without copying the database:
 // its directory continues the one before, a writer after it reads both, and
 // the directories before go only when the directory of the writer has a
-// snapshot and the head no longer names them. See tla/Takeover.tla,
+// snapshot and the head no longer names them. See models/takeover.qnt,
 // RemoveEarly and CutEarly.
 func TestChain(t *testing.T) {
 	store := newSnapshotHold()
@@ -427,7 +427,7 @@ func headLast2(t *testing.T, store objstore.Store) uint64 {
 
 // TestRemoveOtherGenerations checks that a writer removes the directories
 // before its own, and not that of a process that claimed the store after
-// it. See tla/Takeover.tla, RemoveAny.
+// it. See models/takeover.qnt, RemoveAny.
 func TestRemoveOtherGenerations(t *testing.T) {
 	mem := objstore.NewMemory()
 	for generation := uint64(1); generation <= 3; generation++ {

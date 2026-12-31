@@ -1,0 +1,42 @@
+# Checks the models in models/. They read nothing of the code, so they run
+# where they or what runs them changed, on main, and from the long test.
+# The modules that take longest have a job each.
+name: models
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - "models/**"
+      - ".github/workflows/models.yml"
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  models:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: takeover
+            run: "^takeover_"
+          - name: gc and snapshot
+            run: "^(gc|snapshot)_"
+          - name: the other modules
+            run: "^(clients|early|lazy|pending|replay|save)_"
+    name: models (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUN: ${{ matrix.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.27"
+
+      - name: Check the models
+        run: models/check.sh --run "$RUN"

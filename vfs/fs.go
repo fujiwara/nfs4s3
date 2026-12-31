@@ -692,7 +692,7 @@ func (fs *FS) persisted(ctx context.Context) error {
 // durable waits until every change that a reader of the metadata can see
 // by now is in S3. It is for those who read without the locks that the
 // ones who change hold until their commit has returned, and then do what a
-// restart cannot take back: see tla/Gc.tla, WaitDurable.
+// restart cannot take back: see models/gc.qnt, WaitDurable.
 func (fs *FS) durable(ctx context.Context) error {
 	if fs.syncer != nil {
 		return fs.syncer.Sync(ctx)

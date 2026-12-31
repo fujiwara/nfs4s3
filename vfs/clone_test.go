@@ -246,8 +246,8 @@ func TestCloneRandom(t *testing.T) {
 	}
 }
 
-// TestCloneAgainstGC is the sequence of tla/Gc.clone.fails.cfg and of
-// Gc.clone.once.fails.cfg: a run of the garbage collection has read the
+// TestCloneAgainstGC is the sequence of gc_clone_fails of models/gc.qnt and of
+// gc_clone_once_fails: a run of the garbage collection has read the
 // extents of a file when that file is made a clone of another one, which
 // is removed before the run reads its extents. The run saw no reference
 // to the segment, and must leave it alone all the same.

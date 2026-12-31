@@ -1,0 +1,101 @@
+# yaml-language-server: $schema=https://raw.githubusercontent.com/ymmt2005/goint/main/goint.schema.json
+models:
+  - module: clients_base  # 6392 states
+  - module: clients_fails
+    breaks: unbroken
+  - module: clients_grace_fails
+    breaks: unbroken
+  - module: clients_session_fails
+    breaks: unbroken
+  - module: early_base  # 135 states
+  - module: early_fails
+    breaks: waitedDurable
+  - module: gc_applied_fails
+    breaks: noDangling
+  - module: gc_base  # 1258522 states
+  - module: gc_clone  # 319702 states
+  - module: gc_clone_fails
+    breaks: noDangling
+  - module: gc_clone_once_fails
+    breaks: noDangling
+  - module: gc_copy  # 102604 states
+  - module: gc_copy_fails
+    breaks: noDangling
+  - module: gc_early_fails
+    breaks: noDangling
+  - module: gc_fails
+    breaks: noDangling
+  - module: gc_gone  # 4699810 states
+  - module: gc_gone_fails
+    breaks: current
+  - module: gc_grace  # 4119438 states
+  - module: gc_move  # 59164 states
+  - module: gc_move_fails
+    breaks: current
+  - module: lazy_base  # 1103 states
+  - module: lazy_fails
+    breaks: syncDurable
+  - module: lazy_joins_fails
+    breaks: syncDurable
+  - module: pending_before_fails
+    breaks: [shown, notLate, answeredIsGone]
+  - module: pending_base  # 67 states
+  - module: pending_fails
+    breaks: answeredIsGone
+  - module: replay_base  # 11777 states
+  - module: replay_drain  # 12313 states
+  - module: replay_fails
+    breaks: [replyMatches, effectOnce]
+  - module: save_base  # 45 states
+  - module: save_fails
+    breaks: oldOrNew
+  - module: save_uploaded_fails
+    breaks: oldOrNew
+  - module: snapshot_base  # 6757495 states
+  - module: snapshot_copy  # 4403153 states
+  - module: snapshot_early_fails
+    breaks: snapshotWhole
+  - module: snapshot_holds_fails
+    breaks: snapshotWhole
+  - module: snapshot_manifest_fails
+    breaks: copyWhole
+  - module: snapshot_margin_fails
+    breaks: copyWhole
+  - module: snapshot_pending_fails
+    breaks: snapshotWhole
+  - module: takeover_any_fails
+    breaks: ackedDurable
+  - module: takeover_blind_fails
+    breaks: ackedDurable
+  - module: takeover_base  # 1551739 states
+    temporal: generationGrows
+  - module: takeover_chain  # 8334860 states
+    temporal: generationGrows
+  - module: takeover_chain_cut_fails
+    breaks: ackedDurable
+  - module: takeover_chain_pipeline  # 1473057 states
+    temporal: generationGrows
+  - module: takeover_chain_remove_fails
+    breaks: ackedDurable
+  - module: takeover_chain_standby  # 10440990 states
+    temporal: generationGrows
+  - module: takeover_dropseal_fails
+    breaks: ackedDurable
+  - module: takeover_early_fails
+    breaks: ackedDurable
+  - module: takeover_fails
+    breaks: ackedDurable
+  - module: takeover_noseal_fails
+    breaks: ackedDurable
+  - module: takeover_pipeline  # 3015101 states
+    temporal: generationGrows
+  - module: takeover_removeany_fails
+    breaks: ackedDurable
+  - module: takeover_seal  # 1639076 states
+    temporal: generationGrows
+  - module: takeover_stale_fails
+    breaks: ackedDurable
+  - module: takeover_standby  # 6780761 states
+    temporal: generationGrows
+  - module: takeover_standby_pipeline  # 728505 states
+    temporal: generationGrows

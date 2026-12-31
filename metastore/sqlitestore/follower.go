@@ -260,7 +260,7 @@ func (f *Follower) take(h head) bool {
 // catchUp applies what the copy has not got of the replica and makes it the
 // database of a writer. l is what the replica holds, listed after its
 // directory was sealed: then nothing is added to it, and what is there is
-// what a restore would read. See tla/Takeover.tla: looking before the seal
+// what a restore would read. See models/takeover.qnt: looking before the seal
 // loses what the writer acknowledged in between.
 func (f *Follower) catchUp(ctx context.Context, from *replicaClient, l *listing) error {
 	if !l.sealed {
