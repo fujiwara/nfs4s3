@@ -22,6 +22,10 @@ import (
 
 // Config configures a Server. Zero fields take the defaults.
 type Config struct {
+	// noLeaseCheck is for a test that makes the leases run out itself:
+	// the server does not look at them on the clock.
+	noLeaseCheck bool
+
 	// MaxRead and MaxWrite are the largest READ and WRITE, in bytes.
 	// Default 1 MiB.
 	MaxRead  uint32
@@ -487,6 +491,9 @@ func (s *Server) Serve(ctx context.Context, l net.Listener) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
+		if s.cfg.noLeaseCheck {
+			return
+		}
 		ticker := time.NewTicker(min(max(s.cfg.LeaseTime/10, 100*time.Millisecond), 5*time.Second))
 		defer ticker.Stop()
 		for {

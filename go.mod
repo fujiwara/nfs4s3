@@ -13,6 +13,7 @@ require (
 	github.com/fujiwara/s3fault v0.0.3
 	github.com/hanwen/go-fuse/v2 v2.12.1
 	github.com/superfly/ltx v0.5.3
+	github.com/ymmt2005/goint v0.4.0
 	go.opentelemetry.io/contrib/bridges/prometheus v0.73.0
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetrichttp v1.48.0

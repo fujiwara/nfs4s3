@@ -223,6 +223,8 @@ The properties:
 
 All three are the server as it was, and each is a test in `nfs4/records_test.go`.
 
+The server is also tested against the runs that goint chooses from `clients_base` (`TestRecordsFollowTheModel`, [ADR 0071](../docs/ADR/0071-a-model-tests-the-server.md)). For that the model says which locks the server must refuse (`//goint:refuses`) and whether a reclaim is granted (`//goint:answer`), and `historyStep` is the steps of the test: a client does something only when no record is to be deleted, since the server answers no request before.
+
 - `clients_fails`: the lease of client a runs out and its state goes, in memory. The deletion of its record waits for S3, outside the lock of the state table. Client b is given the lock and answered. The server goes away, and the next one finds the record of a, which takes the lock back.
 - `clients_session_fails`: a loses the lock to b, properly. Then a comes back and makes a session, which recorded it, and the server goes away before a has asked for anything. For the next server a is a client like b.
 
