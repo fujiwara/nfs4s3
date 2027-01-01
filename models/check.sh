@@ -10,7 +10,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-version=69d57d40f83e6a5c445c074494e6fe89592940db
+version=1009bc87c525e8e2f38e35fc21ee48bccd9728b5 # v0.4.0
 
 goint=${GOINT:-}
 if [[ -z $goint ]]; then
