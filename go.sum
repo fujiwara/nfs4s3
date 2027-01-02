@@ -197,6 +197,8 @@ github.com/wasilibs/go-re2 v1.3.0 h1:LFhBNzoStM3wMie6rN2slD1cuYH2CGiHpvNL3UtcsMw
 github.com/wasilibs/go-re2 v1.3.0/go.mod h1:AafrCXVvGRJJOImMajgJ2M7rVmWyisVK7sFshbxnVrg=
 github.com/wasilibs/nottinygc v0.4.0 h1:h1TJMihMC4neN6Zq+WKpLxgd9xCFMw7O9ETLwY2exJQ=
 github.com/wasilibs/nottinygc v0.4.0/go.mod h1:oDcIotskuYNMpqMF23l7Z8uzD4TC0WXHK8jetlB3HIo=
+github.com/ymmt2005/goint v0.4.0 h1:3rvwd3JUgZqR8e7ANg3zAuJqxNmI68j2ICPI9ICnXtE=
+github.com/ymmt2005/goint v0.4.0/go.mod h1:lL7beRIx+Vg75uYuU1KBpc45Gyuw/sLBB/1WqhdPRb0=
 go.opentelemetry.io/auto/sdk v1.2.2 h1:ErNn7NW2t1F9CFBLb9iyPMyLRbcEd07l5m/StCe9AEE=
 go.opentelemetry.io/auto/sdk v1.2.2/go.mod h1:Ca3X8ec6gdTYjAirla//dnp05ECtQPfN4Ut74OJLVsQ=
 go.opentelemetry.io/contrib/bridges/prometheus v0.73.0 h1:6Lf0eW/d3X3Fw0t3GxAtAe/JN04d0a3qZ1ZBIo2fvTo=

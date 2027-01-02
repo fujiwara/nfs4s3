@@ -97,6 +97,7 @@ module clients {
   /// A client tries to take back the lock, and learns from the answer.
   action reclaim(c: str): bool = {
     val granted = grace and reclaimable.contains(c) and holder == Nobody
+    //goint:answer granted
     all {
       confirmed.exclude(complete).contains(c),
       claim.get(c) == "stale",
@@ -137,7 +138,10 @@ module clients {
 
   /// A client is given the lock.
   action lock(c: str): bool = all {
+    confirmed.contains(c),
+    //goint:refuses the client has not said that it has nothing more to reclaim
     complete.contains(c),
+    //goint:refuses the grace period
     not(grace),
     Gate implies forgetting == Set(),
     claim.get(c) == "none",
@@ -146,6 +150,7 @@ module clients {
     //@breaks oneHolder
     //@- holder == Nobody,
     //@+ true,
+    //goint:refuses another client holds the lock
     holder == Nobody,
     holder' = c,
     claim' = claim.set(c, "holds"),
@@ -205,6 +210,22 @@ module clients {
 
   action step = any {
     { nondet c = Clients.oneOf() any { connect(c), reclaim(c), finish(c), lock(c), unlock(c), expire(c), forget(c) } },
+    graceEnd,
+    crash,
+  }
+
+  /// The steps for a test of the server. The server answers no request
+  /// while the record of a client is to be deleted: a request waits for
+  /// that, whatever it asks for. So a test can make a client do something
+  /// only when no record is.
+  action historyInit = init
+
+  action historyStep = any {
+    all {
+      forgetting == Set(),
+      { nondet c = Clients.oneOf() any { connect(c), reclaim(c), finish(c), lock(c), unlock(c) } },
+    },
+    { nondet c = Clients.oneOf() any { expire(c), forget(c) } },
     graceEnd,
     crash,
   }

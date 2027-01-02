@@ -726,7 +726,7 @@ The inline threshold decides the size of the metadata database, and with it the 
 
 ## How correctness is checked
 
-Decisions that depend on an order between concurrent actors, or across a crash, are modelled before they are written or changed ([ADR 0017](ADR/0017-tla-models.md)), in Quint ([ADR 0069](ADR/0069-models-in-quint.md)). Each model states what must hold as properties, and keeps the ways that are wrong as configurations and mutants that must fail. A sequence that a model finds becomes a test of that sequence. The models are described in [models/README.md](../models/README.md).
+Decisions that depend on an order between concurrent actors, or across a crash, are modelled before they are written or changed ([ADR 0017](ADR/0017-tla-models.md)), in Quint ([ADR 0069](ADR/0069-models-in-quint.md)). Each model states what must hold as properties, and keeps the ways that are wrong as configurations and mutants that must fail. A sequence that a model finds becomes a test of that sequence. The server is also made to take the runs that the checker chooses from the model of the client records, and is compared with the model after every step ([ADR 0071](ADR/0071-a-model-tests-the-server.md)). The models are described in [models/README.md](../models/README.md).
 
 | Model | Of |
 | --- | --- |
