@@ -25,17 +25,18 @@ import (
 
 // CLI is the command line of nfs4s3.
 type CLI struct {
-	Bucket           string `help:"S3 bucket that holds the file system." env:"NFS4S3_BUCKET"`
-	FSID             string `name:"fs-id" help:"ID of the file system, which is its key prefix in the bucket." env:"NFS4S3_FS_ID"`
-	Region           string `help:"AWS region of the bucket. Default: from the AWS configuration." env:"NFS4S3_REGION"`
-	Endpoint         string `help:"Endpoint URL of an S3 compatible server." env:"NFS4S3_ENDPOINT"`
-	PathStyle        bool   `help:"Use path-style addressing, which most S3 compatible servers need." env:"NFS4S3_PATH_STYLE"`
-	S3MaxConnections int    `name:"s3-max-connections" help:"How many connections to S3 there may be at a time. Requests that find them all in use wait. 0 is the default of the AWS SDK, which is 2048." default:"128" env:"NFS4S3_S3_MAX_CONNECTIONS"`
-	Dir              string `help:"Local directory for the working copy of the metadata. Its content is replaced at every start. Default: a directory per file system in the user's cache directory." env:"NFS4S3_DIR" type:"path"`
-	Takeover         bool   `help:"Take the file system over although its server has not stopped, which stops it if it still runs. Without it, a command that needs the file system for itself fails when the server before it left without stopping, unless that was on this node (--node-id) and its process is gone." env:"NFS4S3_TAKEOVER"`
-	NodeID           string `name:"node-id" help:"A name for where this server runs, such as a UUID kept on the host. A server that was killed can be started again where the name is the same, without --takeover: there the start can see that the process is gone. Default: the name of the host." env:"NFS4S3_NODE_ID"`
-	LogLevel         string `help:"Log level." default:"info" enum:"debug,info,warn,error" env:"NFS4S3_LOG_LEVEL"`
-	LogFormat        string `help:"Log format. Logs go to the standard error output." default:"json" enum:"json,text" env:"NFS4S3_LOG_FORMAT"`
+	Bucket           string        `help:"S3 bucket that holds the file system." env:"NFS4S3_BUCKET"`
+	FSID             string        `name:"fs-id" help:"ID of the file system, which is its key prefix in the bucket." env:"NFS4S3_FS_ID"`
+	Region           string        `help:"AWS region of the bucket. Default: from the AWS configuration." env:"NFS4S3_REGION"`
+	Endpoint         string        `help:"Endpoint URL of an S3 compatible server." env:"NFS4S3_ENDPOINT"`
+	PathStyle        bool          `help:"Use path-style addressing, which most S3 compatible servers need." env:"NFS4S3_PATH_STYLE"`
+	S3IdleTimeout    time.Duration `name:"s3-idle-timeout" help:"How long a connection to S3 that no request uses is kept for the next one. Shorter than the time after which the server closes such a connection, which is 6s for AWS S3." default:"5s" env:"NFS4S3_S3_IDLE_TIMEOUT"`
+	S3MaxConnections int           `name:"s3-max-connections" help:"How many connections to S3 there may be at a time. Requests that find them all in use wait. 0 is the default of the AWS SDK, which is 2048." default:"128" env:"NFS4S3_S3_MAX_CONNECTIONS"`
+	Dir              string        `help:"Local directory for the working copy of the metadata. Its content is replaced at every start. Default: a directory per file system in the user's cache directory." env:"NFS4S3_DIR" type:"path"`
+	Takeover         bool          `help:"Take the file system over although its server has not stopped, which stops it if it still runs. Without it, a command that needs the file system for itself fails when the server before it left without stopping, unless that was on this node (--node-id) and its process is gone." env:"NFS4S3_TAKEOVER"`
+	NodeID           string        `name:"node-id" help:"A name for where this server runs, such as a UUID kept on the host. A server that was killed can be started again where the name is the same, without --takeover: there the start can see that the process is gone. Default: the name of the host." env:"NFS4S3_NODE_ID"`
+	LogLevel         string        `help:"Log level." default:"info" enum:"debug,info,warn,error" env:"NFS4S3_LOG_LEVEL"`
+	LogFormat        string        `help:"Log format. Logs go to the standard error output." default:"json" enum:"json,text" env:"NFS4S3_LOG_FORMAT"`
 
 	Init     InitCmd     `cmd:"" help:"Create an empty file system."`
 	Serve    ServeCmd    `cmd:"" help:"Serve the file system over NFSv4.1 and NFSv4.2."`
@@ -330,6 +331,9 @@ func watchStandby(meter metric.Meter, f *sqlitestore.Follower) (func(), error) {
 // openObjects opens the bucket. onAttempt, if not nil, is told about every
 // HTTP request.
 func (cli *CLI) openObjects(ctx context.Context, onAttempt func(objstore.Attempt)) (*s3store.Store, error) {
+	if cli.S3IdleTimeout < 0 {
+		return nil, errors.New("--s3-idle-timeout must not be negative")
+	}
 	if cli.S3MaxConnections < 0 {
 		return nil, errors.New("--s3-max-connections must not be negative")
 	}
@@ -339,6 +343,7 @@ func (cli *CLI) openObjects(ctx context.Context, onAttempt func(objstore.Attempt
 		Endpoint:       cli.Endpoint,
 		UsePathStyle:   cli.PathStyle,
 		MaxConnections: cli.S3MaxConnections,
+		IdleTimeout:    cli.S3IdleTimeout,
 		OnAttempt:      onAttempt,
 	})
 }

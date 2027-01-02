@@ -302,6 +302,7 @@ The write verifier is random at every start. A client that sees it change sends 
 - The write buffer is bounded by `--buffer-limit` (256 MiB), in memory. Above all of it an unstable write is answered with `NFS4ERR_DELAY`, and the client tries again. Nothing spills to the local disk.
 - An upload or a download of a segment that fails is answered with `NFS4ERR_DELAY`, after the retries of the S3 client. A missing segment or a wrong checksum is `NFS4ERR_IO`.
 - Connections to S3 are bounded (`--s3-max-connections`, 128); requests beyond wait. Nothing holds a connection while it waits for another ([ADR 0025](ADR/0025-restore-requests.md)).
+- A connection to S3 that no request uses is given up after `--s3-idle-timeout` (5 s), before the server closes it: a write that is sent as the server closes its connection fails, and is not sent again without the caller knowing ([ADR 0072](ADR/0072-idle-connections-to-s3.md)).
 
 ### Copies
 
