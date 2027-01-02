@@ -47,6 +47,13 @@ type Config struct {
 	// the default of the SDK, 2048.
 	MaxConnections int
 
+	// IdleTimeout is how long a connection that no request uses is kept
+	// for the next one. It must be shorter than the time after which
+	// the server closes such a connection: a request that is sent as
+	// the server closes its connection fails, and a write is not sent
+	// again by the HTTP client. Default 5 seconds.
+	IdleTimeout time.Duration
+
 	// WrapTransport, if set, is given the HTTP transport of the client
 	// and returns the one to use. Tests inject failures with it.
 	WrapTransport func(http.RoundTripper) http.RoundTripper
@@ -59,6 +66,10 @@ type Config struct {
 
 // DefaultResponseTimeout is the default of Config.ResponseTimeout.
 const DefaultResponseTimeout = 30 * time.Second
+
+// DefaultIdleTimeout is the default of Config.IdleTimeout: AWS S3 closes a
+// connection that was idle for 6 seconds.
+const DefaultIdleTimeout = 5 * time.Second
 
 // Store is an objstore.Store backed by an S3 general purpose bucket. Credentials come
 // from the default AWS credential chain.
@@ -95,6 +106,10 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 		tr.ResponseHeaderTimeout = cfg.ResponseTimeout
 		if tr.ResponseHeaderTimeout <= 0 {
 			tr.ResponseHeaderTimeout = DefaultResponseTimeout
+		}
+		tr.IdleConnTimeout = cfg.IdleTimeout
+		if tr.IdleConnTimeout <= 0 {
+			tr.IdleConnTimeout = DefaultIdleTimeout
 		}
 		if cfg.MaxConnections > 0 {
 			tr.MaxConnsPerHost = cfg.MaxConnections
