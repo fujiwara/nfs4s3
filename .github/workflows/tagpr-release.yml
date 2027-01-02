@@ -33,6 +33,9 @@ jobs:
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27"
+          # The test workflow runs on the same commit and saves the cache
+          # under the same key; what is built here must not take its place.
+          cache: false
         if: ${{ steps.tagpr.outputs.tag != '' || github.event_name == 'workflow_dispatch' }}
       # The licenses of what the binary is built from, for the archives.
       - name: Generate CREDITS
