@@ -1,5 +1,18 @@
 # Changelog
 
+## [v0.0.4](https://github.com/fujiwara/nfs4s3/compare/v0.0.3...v0.0.4) - 2027-01-02
+
+- Show Litestream the directory of the writer alone by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/118
+- Write the models in Quint and check them with goint by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/120
+- Quiet log of a server that is well, and metadata snapshots that are not all at 00:00 UTC by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/123
+- Check the models with goint 0.4.0 by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/127
+- Bump the aws-sdk-go-v2 group with 4 updates by @dependabot[bot] in https://github.com/fujiwara/nfs4s3/pull/125
+- Test the server against the runs of the model of the client records by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/128
+- Give up an idle connection to S3 before the server closes it by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/129
+- Keep the Go cache of CI for the test workflow by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/130
+- Bump github.com/aws/smithy-go from 1.33.0 to 1.33.1 by @dependabot[bot] in https://github.com/fujiwara/nfs4s3/pull/126
+- Bump Songmu/tagpr from 1.22.0 to 1.22.1 by @dependabot[bot] in https://github.com/fujiwara/nfs4s3/pull/124
+
 ## [v0.0.3](https://github.com/fujiwara/nfs4s3/compare/v0.0.2...v0.0.3) - 2026-12-29
 
 - Make the packages public and serve on stores that the caller opens by @fujiwara in https://github.com/fujiwara/nfs4s3/pull/71
