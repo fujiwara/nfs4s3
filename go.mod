@@ -8,7 +8,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/config v1.34.4
 	github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager v0.6.11
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.119.4
-	github.com/aws/smithy-go v1.33.0
+	github.com/aws/smithy-go v1.33.1
 	github.com/benbjohnson/litestream v0.5.21
 	github.com/fujiwara/s3fault v0.0.3
 	github.com/hanwen/go-fuse/v2 v2.12.1
