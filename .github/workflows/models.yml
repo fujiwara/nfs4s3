@@ -37,6 +37,10 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27"
+          # What is built here is goint alone. A cache of that, saved first
+          # under the key that the test workflow shares, would keep the
+          # cache of everything the tests build from being saved.
+          cache: false
 
       - name: Check the models
         run: models/check.sh --run "$RUN"
